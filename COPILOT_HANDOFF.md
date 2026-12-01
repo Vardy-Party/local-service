@@ -47,10 +47,10 @@ flowchart LR
 | File | Purpose |
 |---|---|
 | `VardyParty.LocalService/Program.cs` | DI, CORS, Playwright first-run install, `/health`, `/play`, `/v2` |
-| `VardyParty.LocalService/ScrapePluginResolver.cs` | Typed plugin resolution by `StrategyId` |
+| `VardyParty.LocalService/StrategyPlugins.cs` | Loads plugin DLLs copied beside the host and calls `Register`, `StreamAsync`, and `Begin` |
 | `VardyParty.LocalService/Discovery/*` | UDP / mDNS / firewall helpers |
 | `VardyParty.LocalService/appsettings.json` | Playwright + Chrome options + Auth0 placeholders |
-| `VardyParty.LocalService/Auth/` | Auth0 JWT + stream-viewer policy for `/play` and `/mp` |
+| `VardyParty.LocalService/Auth/` | Auth0 JWT + stream-viewer policy for `/play` and `/v2` |
 
 ### Package restore
 
@@ -72,7 +72,7 @@ dotnet nuget add source "C:\path\to\Strategies\artifacts\nuget" --name strategie
 |---|---|---|
 | `GET` | `/health` | Anonymous — `{ status, version, capabilities }` — `version` is the LocalService package semver |
 | `GET` | `/play/{*url}?stream=` | Auth0 Bearer required — V1/FB via Playwright (`V1ScrapePlugin`) |
-| `POST` | `/mp` | Auth0 Bearer required — V2/MP via installed Chrome (`V2ScrapePlugin`) |
+| `POST` | `/v2` | Auth0 Bearer required — V2 via installed Chrome (v2 plugin DLL, NDJSON) |
 
 Error responses for unhandled execution failures return a stable `{ "error": "..." }` object only.
 Exception type/message stay in server logs.
@@ -82,11 +82,11 @@ scrape plugin registration, and browser install so `WebApplicationFactory` tests
 
 ## Client routing
 
-`LocalServicePlayClient.ResolveAsync` chooses `/play` vs `/mp` from catalog
-`resolutionStrategy` / `source` and advertised capabilities (`mp.chrome`). When it uses `/mp`,
-`PlayResult` preserves `RewrittenSegments` and `Streams` from `MpPlayResult`.
-
-Prefer explicit `ResolveMpAsync` when you need the full MP payload (browser info, script URLs, etc.).
+`LocalServicePlayClient.ResolveAsync` chooses `GET /play` vs `POST /v2` from catalog
+`resolutionStrategy` / `source`. Strategy `v2`, or source `mp` when strategy is omitted, posts
+NDJSON to `/v2` and copies `RewrittenSegments` and `Streams` onto `PlayResult`. An explicit `v1`
+or `fb` strategy stays on `GET /play`. `SupportsV2ChromeAsync` is true for `v2.chrome` and the
+legacy name `mp.chrome`.
 
 ## How to run locally
 

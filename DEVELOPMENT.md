@@ -180,7 +180,7 @@ The service reads configuration from `appsettings.json` and platform-specific ov
 
 ### Auth0 (required)
 
-LocalService validates the same Auth0 access tokens the Client already sends on `/play` and `/mp`
+LocalService validates the same Auth0 access tokens the Client already sends on `/play` and `/v2`
 (via `Auth0ApiTokenHandler`). `/health` stays anonymous for LAN discovery.
 
 | Setting | Purpose |
