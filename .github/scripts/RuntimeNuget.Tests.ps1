@@ -1,4 +1,4 @@
-BeforeAll {
+﻿BeforeAll {
     . (Join-Path $PSScriptRoot 'RuntimeNuget.ps1')
 
     function New-FixtureDeps {
@@ -63,10 +63,29 @@ Describe 'Strategy plugins stay out of the public runtime nupkg' {
             $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
             try {
                 $names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+                $readmeEntry = $zip.GetEntry('README.md')
+                $readmeStream = $readmeEntry.Open()
+                try {
+                    $reader = New-Object IO.StreamReader($readmeStream)
+                    try { $readmeText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                }
+                finally { $readmeStream.Dispose() }
+                $nuspecEntry = $zip.GetEntry('VardyParty.LocalService.Runtime.win-x64.nuspec')
+                $nuspecStream = $nuspecEntry.Open()
+                try {
+                    $reader = New-Object IO.StreamReader($nuspecStream)
+                    try { $nuspecText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                }
+                finally { $nuspecStream.Dispose() }
             }
             finally { $zip.Dispose() }
             $names | Should -Contain 'tools/publish/VardyParty.LocalService.dll'
             $names | Should -Not -Contain 'tools/publish/VardyParty.LocalService.V1.dll'
+            $names | Should -Contain 'README.md'
+            $readmeText | Should -Match '\*\*Version:\*\* 1\.1\.30'
+            $readmeText | Should -Match 'Not an end-user installer'
+            $readmeText | Should -Not -Match 'install-service-windows'
+            $nuspecText | Should -Match '<readme>README\.md</readme>'
 
             $restored = Join-Path $dir 'restored'
             Expand-RuntimeNupkg -Nupkg $nupkg -Destination $restored
@@ -84,6 +103,60 @@ Describe 'Strategy plugins stay out of the public runtime nupkg' {
 
             Add-PluginAssemblies -PublishDir $restored -PluginNupkg $plugin -AssemblyNames @('VardyParty.LocalService.V1.dll')
             [IO.File]::ReadAllBytes((Join-Path $restored 'VardyParty.LocalService.V1.dll')) | Should -Be @([byte]9, [byte]9)
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            if ($nupkg) { Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+Describe 'Runtime package README' {
+    It 'embeds version and changelog without install steps' {
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = $null
+        $changelog = Join-Path $dir 'changelog.md'
+        try {
+            $deps = @{
+                targets   = @{
+                    '.NETCoreApp,Version=v11.0/win-x64' = @{
+                        'VardyParty.LocalService/1.1.32' = @{
+                            runtime = @{ 'VardyParty.LocalService.dll' = @{} }
+                        }
+                    }
+                }
+                libraries = @{
+                    'VardyParty.LocalService/1.1.32' = @{ type = 'project' }
+                }
+            }
+            $deps | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $dir 'VardyParty.LocalService.deps.json') -Encoding utf8
+            [IO.File]::WriteAllBytes((Join-Path $dir 'VardyParty.LocalService.dll'), [byte[]](1, 2, 3))
+            Set-Content -LiteralPath $changelog -Value "## Changelog`r`n`r`n- **1.1.32** — Package README only." -Encoding utf8
+
+            $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("readme-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+            New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.linux-x64' -Version '1.1.32' -OutputPath $nupkg -ChangelogPath $changelog
+
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
+            try {
+                $entry = $zip.GetEntry('README.md')
+                $stream = $entry.Open()
+                try {
+                    $reader = New-Object IO.StreamReader($stream)
+                    try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                }
+                finally { $stream.Dispose() }
+            }
+            finally { $zip.Dispose() }
+
+            $text | Should -Match '# VardyParty\.LocalService\.Runtime\.linux-x64'
+            $text | Should -Match '\*\*Version:\*\* 1\.1\.32'
+            $text | Should -Match 'RID .linux-x64.'
+            $text | Should -Match '## Changelog'
+            $text | Should -Match '1\.1\.32'
+            $text | Should -Not -Match 'Install as a background service'
+            $text | Should -Not -Match 'dotnet add package'
         }
         finally {
             Remove-Item -LiteralPath $dir -Recurse -Force

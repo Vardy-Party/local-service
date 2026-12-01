@@ -1,4 +1,4 @@
-# Runtime NuGet contract between public local-service and private M3U8-resolver.
+﻿# Runtime NuGet contract between public local-service and private M3U8-resolver.
 #
 # local-service publishes one nupkg per RID:
 #   VardyParty.LocalService.Runtime.<rid>
@@ -105,18 +105,53 @@ function Assert-PublishHasNoStrategyPlugins {
     }
 }
 
+function New-RuntimePackageReadme {
+    param(
+        [Parameter(Mandatory)][string]$PackageId,
+        [Parameter(Mandatory)][string]$Version,
+        [string]$ChangelogPath
+    )
+
+    $rid = if ($PackageId -match '^VardyParty\.LocalService\.Runtime\.(.+)$') { $Matches[1] } else { 'unknown' }
+    $readme = @"
+# $PackageId
+
+**Version:** $Version
+
+Self-contained LocalService host for RID ``$rid``. Strategy plugin assemblies are not included.
+
+Packaging input for the private release pipeline (M3U8-resolver). Not an end-user installer.
+"@
+    if (-not [string]::IsNullOrWhiteSpace($ChangelogPath) -and (Test-Path -LiteralPath $ChangelogPath)) {
+        $changelog = (Get-Content -LiteralPath $ChangelogPath -Raw).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($changelog)) {
+            $readme = "$readme`r`n`r`n$changelog"
+        }
+    }
+    return $readme.TrimEnd() + "`r`n"
+}
+
 function New-RuntimeNupkg {
     param(
         [Parameter(Mandatory)][string]$PublishDir,
         [Parameter(Mandatory)][string]$PackageId,
         [Parameter(Mandatory)][string]$Version,
-        [Parameter(Mandatory)][string]$OutputPath
+        [Parameter(Mandatory)][string]$OutputPath,
+        [string]$ChangelogPath
     )
 
     Assert-PublishHasNoStrategyPlugins -PublishDir $PublishDir
     $outDir = Split-Path -Parent $OutputPath
     if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
     if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force }
+
+    if ([string]::IsNullOrWhiteSpace($ChangelogPath)) {
+        $repoRoot = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')
+        $defaultChangelog = Join-Path $repoRoot 'packaging/RUNTIME_CHANGELOG.md'
+        if (Test-Path -LiteralPath $defaultChangelog) { $ChangelogPath = $defaultChangelog }
+    }
+
+    $readme = New-RuntimePackageReadme -PackageId $PackageId -Version $Version -ChangelogPath $ChangelogPath
 
     $nuspec = @"
 <?xml version="1.0" encoding="utf-8"?>
@@ -125,7 +160,8 @@ function New-RuntimeNupkg {
     <id>$PackageId</id>
     <version>$Version</version>
     <authors>VardyParty</authors>
-    <description>Self-contained VardyParty Local Service host for one RID. Strategy plugin assemblies are not included.</description>
+    <description>Self-contained VardyParty Local Service host for one RID. Strategy plugin assemblies are not included. Packaging input only — not an end-user installer.</description>
+    <readme>README.md</readme>
     <repository type="git" url="https://github.com/Vardy-Party/local-service" />
   </metadata>
 </package>
@@ -134,9 +170,14 @@ function New-RuntimeNupkg {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::Open($OutputPath, [IO.Compression.ZipArchiveMode]::Create)
     try {
+        $utf8 = [Text.UTF8Encoding]::new($false)
         $nuspecEntry = $zip.CreateEntry("$PackageId.nuspec", [IO.Compression.CompressionLevel]::Optimal)
-        $writer = New-Object IO.StreamWriter($nuspecEntry.Open(), [Text.UTF8Encoding]::new($false))
+        $writer = New-Object IO.StreamWriter($nuspecEntry.Open(), $utf8)
         try { $writer.Write($nuspec) } finally { $writer.Dispose() }
+
+        $readmeEntry = $zip.CreateEntry('README.md', [IO.Compression.CompressionLevel]::Optimal)
+        $readmeWriter = New-Object IO.StreamWriter($readmeEntry.Open(), $utf8)
+        try { $readmeWriter.Write($readme) } finally { $readmeWriter.Dispose() }
 
         $root = (Resolve-Path -LiteralPath $PublishDir).Path.TrimEnd('\', '/')
         foreach ($file in Get-ChildItem -LiteralPath $PublishDir -Recurse -File) {
