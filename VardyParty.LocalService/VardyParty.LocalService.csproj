@@ -5,7 +5,7 @@
     <RuntimeIdentifiers>win-x64;linux-x64;linux-arm64;osx-x64</RuntimeIdentifiers>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.1.30</Version>
+    <Version>1.1.31</Version>
     <UserSecretsId>vardyparty-localservice-auth0</UserSecretsId>
   </PropertyGroup>
 
