@@ -1017,6 +1017,9 @@ if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
             "architectures:`n  - build-on: [amd64]`n    build-for: [arm64]`n`n"
         )
         $yaml = $yaml -replace 'x86_64-linux-gnu', 'aarch64-linux-gnu'
+        # snapcraft.yaml pins the amd64 Playwright host platform; the Pi needs the arm64 Chromium build.
+        $yaml = $yaml -replace 'ubuntu22\.04-x64', 'ubuntu22.04-arm64'
+        if ($yaml -match 'ubuntu22\.04-x64') { throw 'snapcraft.yaml still pins ubuntu22.04-x64 after the arm64 rewrite' }
         $snapYamlBackup = Join-Path $env:TEMP "snapcraft-$stamp.yaml"
         Copy-Item $snapYaml $snapYamlBackup -Force
         try {
