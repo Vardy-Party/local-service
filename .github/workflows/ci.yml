@@ -128,15 +128,18 @@ jobs:
             exit 1
           }
 
-  # Pester tests for .github/scripts (Strategies package auto-update). Same
-  # suite on every OS because the script does path, BOM and line-ending work.
+  # Pester tests for .github/scripts (Runtime NuGet pack helpers and leftover
+  # Strategies pin helpers). Linux + Windows cover path/BOM/line-ending work;
+  # macOS is omitted here because hosted macOS runners often queue out and
+  # cancel (capacity), which was blocking this required check. Host build+test
+  # still runs on macos-latest.
   script-tests:
     name: Script tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
