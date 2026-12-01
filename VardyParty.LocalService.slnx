@@ -3,8 +3,8 @@
         <File Path="COPILOT_HANDOFF.md" />
         <File Path="README.md" />
         <File Path="VardyParty.LocalService.Client.md" />
-        <File Path="docs/MP_CHROME.md" />
-        <File Path="docs/MP_PROTOCOL.md" />
+        <File Path="docs/V2_CHROME.md" />
+        <File Path="docs/V2_PROTOCOL.md" />
         <File Path="DEVELOPMENT.md" />
     </Folder>
     <Folder Name="/MSIX/">
@@ -19,7 +19,7 @@
     </Folder>
     <Folder Name="/Workflows/">
         <File Path=".github/workflows/ci.yml" />
-        <File Path=".github/workflows/main-packaging.yml" />
+        <File Path=".github/workflows/publish-runtime-nugets.yml" />
     </Folder>
     <Project Path="packaging/windows/InstallerBootstrapper/InstallerBootstrapper.csproj" />
     <Project Path="VardyParty.LocalService.Client/VardyParty.LocalService.Client.csproj" />

@@ -63,6 +63,10 @@ function Remove-StrategyPluginAssemblies {
 
     $deps = Get-Content -LiteralPath $depsPath -Raw | ConvertFrom-Json
     $packages = @(Get-StrategyPluginPackages -DepsPath $depsPath)
+    if ($packages.Count -eq 0) {
+        return @()
+    }
+
     $names = @(Get-PluginAssemblyNames -Deps $deps -PackageKeys @($packages.Key))
     $removed = @()
     foreach ($name in $names) {

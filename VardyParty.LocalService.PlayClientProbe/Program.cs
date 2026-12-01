@@ -5,7 +5,7 @@ using System.Text;
 using System.Text.Json;
 using VardyParty.LocalService.V1.Scrape;
 
-// Call LocalService GET /play (V1/FB) or POST /mp (V2), then HlsVideoDataProbe the
+// Call LocalService GET /play (V1/FB) or POST /v2, then HlsVideoDataProbe the
 // returned playlist with soak headers (+ rewritten segments for V2). Also probe
 // bare (no headers) to show why Client CDN checks fail without soak.
 
@@ -81,7 +81,7 @@ using var probeHandler = new SocketsHttpHandler
 using var probeHttp = new HttpClient(probeHandler) { Timeout = TimeSpan.FromMinutes(3) };
 
 Console.WriteLine(useMp
-    ? "=== LocalService /mp → HlsVideoDataProbe ==="
+    ? "=== LocalService /v2 → HlsVideoDataProbe ==="
     : "=== LocalService /play → HlsVideoDataProbe ===");
 Console.WriteLine($"LS:  {baseUrl}");
 Console.WriteLine($"Page: {pageUrl}");
@@ -356,7 +356,7 @@ static void PrintHelp()
             [--cookie "session_token=eyJ...; refresh_token=..."]
 
         Env:
-          VARDY_COOKIE / SESSION_TOKEN   Auth0 access JWT (same as V2ClientProbe)
+          VARDY_COOKIE / SESSION_TOKEN   Auth0 access JWT (same as MpClientProbe)
           LOCAL_SERVICE_BASE             default http://127.0.0.1:5019
           VARDYPARTY_LOOPBACK_AUTH_BYPASS=1 on LocalService skips JWT for loopback probes
 

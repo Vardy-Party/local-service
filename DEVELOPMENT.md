@@ -5,9 +5,9 @@
 - **.NET 11 SDK** (11.0.100 or a later 11.0 feature band). The root `global.json` pins it, and CI reads the same file via `actions/setup-dotnet` `global-json-file`, so a machine that only has SDK 10 gets a clear "install SDK 11" error.
 - **PowerShell** (`pwsh` or Windows PowerShell for Windows)
 - Git
-- **Google Chrome** if you will exercise `POST /mp` (V2/MP). Playwright Chromium is not enough for those pages.
+- **Google Chrome** if you will exercise `POST /v2`. Playwright Chromium is not enough for those pages.
 
-V2/MP local bring-up (headed Chrome, `curl`, chip list, what the client can GET): **[docs/MP_CHROME.md](docs/MP_CHROME.md)**. Protocol vs `GET /play`: **[docs/MP_PROTOCOL.md](docs/MP_PROTOCOL.md)**.
+V2 local bring-up (headed Chrome, `curl`, chip list, what the client can GET): **[docs/V2_CHROME.md](docs/V2_CHROME.md)**. Protocol vs `GET /play`: **[docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md)**.
 
 ## Quick Start
 
@@ -16,23 +16,14 @@ V2/MP local bring-up (headed Chrome, `curl`, chip list, what the client can GET)
 ```bash
 git clone https://github.com/Vardy-Party/local-service.git
 cd local-service
-# Authenticate to GitHub Packages for VardyParty.* strategy NuGets (from Strategies).
-# CI uses repo secrets NUGET_GITHUB_TOKEN + NUGET_GITHUB_USERNAME (read:packages PAT).
-# Locally put the same keys in .env (see .env.example), then:
-#   pwsh ./scripts/ensure-github-packages-auth.ps1
-# Credentials must use source key github-vardy-party (NuGet.config <clear /> drops differently named user sources).
-# Optional: pack Strategies to ../Strategies/artifacts/nuget — run-from-source.ps1 adds that via RestoreAdditionalProjectSources.
 dotnet restore VardyParty.LocalService.slnx
 ```
 
-#### Testing unreleased Strategies packages
+The projects in `VardyParty.LocalService.slnx` restore from nuget.org. The host does not `PackageReference` strategy plugins. A release copies those plugin DLLs next to the host from the versions in [packaging/strategy-plugins.json](packaging/strategy-plugins.json).
 
-The committed `NuGet.config` lists only nuget.org and the GitHub Packages feed, so every committed `<PackageReference>` pin must be a version that is actually published. CI restores from a clean checkout and fails otherwise. Pin only versions that Strategies' `publish-nugets` job pushed. The **Update Strategies packages** workflow does this for you (README, "Strategies package auto-update").
+#### Local NuGet.config for probes
 
-To try a locally packed Strategies build without committing a pin to it, opt in per shell. Either:
-
-- run `pwsh ./scripts/run-from-source.ps1`, which adds `../Strategies/artifacts/nuget` with `RestoreAdditionalProjectSources`; or
-- create a git-ignored `NuGet.local.config` next to `NuGet.config` and restore with it explicitly:
+Probe projects that are not in the solution still pin Strategies packages (`VardyParty.LocalService.V1.Scrape` and similar). Those pins must be versions already on the GitHub Packages feed. To restore one of those projects, authenticate that feed (`github-vardy-party` in `NuGet.config`) or add a local feed:
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -47,11 +38,10 @@ To try a locally packed Strategies build without committing a pin to it, opt in 
 ```
 
 ```powershell
-dotnet restore VardyParty.LocalService.slnx --configfile NuGet.local.config
-dotnet build VardyParty.LocalService.slnx --no-restore
+dotnet restore VardyParty.LocalService.MpHttpProbe/VardyParty.LocalService.MpHttpProbe.csproj --configfile NuGet.local.config
 ```
 
-The offline release script (`scripts/build-local-release.ps1`) already passes `local-nuget` explicitly with `/p:RestoreAdditionalProjectSources=…`, so it doesn't need the committed source. Before you commit a csproj, revert any pin that points at a local-only version.
+The previous host instructions for an **Update Strategies packages** workflow no longer apply. This host does not take those package references. Before you commit a probe csproj, revert any pin that points at a local-only version.
 
 ### 2. Build
 
@@ -173,12 +163,11 @@ dotnet test VardyParty.LocalService.slnx -c Debug --filter "MethodName"
 
 ## Project Structure
 
-- **VardyParty.LocalService** – Thin host: PackageReferences scrape plugins + registers `AddV1ScrapePlugin` / `AddV2ScrapePlugin`
+- **VardyParty.LocalService** – Thin host. It loads strategy plugin DLLs copied beside the executable (see [packaging/strategy-plugins.json](packaging/strategy-plugins.json)). It does not `PackageReference` those plugins.
 - **VardyParty.LocalService.Client** – NuGet client library for connecting to the service
 
 Portable strategy packages (`Abstractions` / `V1` / `V2` / `V1.Scrape` / `V2.Scrape`) are published from
-[Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies) to GitHub Packages. Restore uses `NuGet.config`
-(`github-vardy-party` + optional `../Strategies/artifacts/nuget` local feed).
+[Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies). The private release copies the plugin DLLs next to this host. They are not restored as host package references.
 - **scripts/** – Installation/management scripts for Windows, Linux, macOS
 
 ## Configuration
@@ -278,7 +267,7 @@ scrape-health allowlist) in this order:
 3. LocalService user-secrets (`vardyparty-localservice-auth0`) when Domain/Audience are still missing
 4. Optional `VardyParty.LocalService/appsettings.Local.json` (see `appsettings.Local.json.example`)
 
-Values must match the Client tenant/audience or `/play` and `/mp` return 401/403 while
+Values must match the Client tenant/audience or `/play` and `/v2` return 401/403 while
 `/health` and UDP discovery still succeed.
 
 Which local install/publish entrypoints inject Auth0 into `appsettings.json` (via
@@ -419,9 +408,9 @@ The runtime NuGet version is that value. This repo does not create a GitHub Rele
 > **Caution:** Do not put the bracketed skip-ci token in PR titles, PR bodies, or squash/merge commit messages. If that token appears in any commit message on a push, GitHub skips **all** Actions for the push.
 
 
-`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.0 targets `net11.0` and `netstandard2.1`.
+`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.1 targets `net11.0` and `netstandard2.1`. The public local-service repository does not push that package; the workflow only pushes when it runs as `Vardy-Party/M3U8-resolver`.
 
 **One-time setup**
 
-- `NUGET_GITHUB_TOKEN` with `read:packages` so CI can restore the host's package references. Strategy plugin assemblies are not included in the published nupkg.
+- **Publish runtime NuGets** uses `permissions.packages: write` so `GITHUB_TOKEN` can push `VardyParty.LocalService.Runtime.<rid>`. The host project does not restore strategy plugins, so that job does not need a `read:packages` token for host `PackageReference`s. Strategy plugin assemblies are copied beside the host later and are not included in the published nupkg.
 - Workflow `permissions.packages: write` on **Publish runtime NuGets** so `GITHUB_TOKEN` can push the host packages. This repo does not create tags or GitHub Releases.

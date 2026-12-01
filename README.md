@@ -2,7 +2,7 @@
 
 **For local development setup**, see [DEVELOPMENT.md](./DEVELOPMENT.md).
 
-**V2/MP pages** use a different API than **V1/FB**: [docs/MP_CHROME.md](docs/MP_CHROME.md) (run it on your desktop) and [docs/MP_PROTOCOL.md](docs/MP_PROTOCOL.md) (`POST /mp`).
+**V2 pages** use a different API than **V1/FB**: [docs/V2_CHROME.md](docs/V2_CHROME.md) (run it on your desktop) and [docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md) (`POST /v2`).
 
 ## Install as a background service
 

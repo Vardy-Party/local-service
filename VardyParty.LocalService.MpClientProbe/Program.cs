@@ -3,7 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 
-// Wire-identical to VardyParty.Streaming LocalLanPlayService POST /mp:
+// Wire-identical to VardyParty.Streaming LocalLanPlayService POST /v2:
 //   streamResults=true, X-Vardy-Mp-Stream: 1, Accept: application/x-ndjson
 // then print each NDJSON line with timings, and simulate V2HarvestSession waits
 // (first unlabeled chip vs named siblings that need rewritten samples).
@@ -67,7 +67,7 @@ if (string.IsNullOrWhiteSpace(token))
     return 1;
 }
 
-var mpUrl = $"{baseUrl.TrimEnd('/')}/mp";
+var mpUrl = $"{baseUrl.TrimEnd('/')}/v2";
 var payload = JsonSerializer.Serialize(new
 {
     pageUrl,
@@ -507,18 +507,18 @@ static void PrintHelp()
 {
     Console.WriteLine(
         """
-        Stream POST /mp NDJSON the same way LocalLanPlayService does (not the
+        Stream POST /v2 NDJSON the same way LocalLanPlayService does (not the
         one-shot JSON LocalService.Client path).
 
         Usage:
           # Paste both API cookies from DevTools (Cookie header on the API host)
-          dotnet run --project VardyParty.LocalService.V2ClientProbe -- <match-page-url> `
+          dotnet run --project VardyParty.LocalService.MpClientProbe -- <match-page-url> `
             --cookie "session_token=eyJ...; refresh_token=..." `
             [--base http://127.0.0.1:5019] [--stream "1X EN"]
 
           # or:
           $env:VARDY_COOKIE = "session_token=eyJ...; refresh_token=..."
-          dotnet run --project VardyParty.LocalService.V2ClientProbe -- <match-page-url>
+          dotnet run --project VardyParty.LocalService.MpClientProbe -- <match-page-url>
 
         Env:
           VARDY_COOKIE                   full Cookie header (session_token + refresh_token)

@@ -26,7 +26,7 @@ public static class DiscoveryCapabilities
 
     /// <summary>
     /// Local service can POST scrape outcomes to the Worker stream-health DO
-    /// when the client opts in and supplies match/API context on <c>/play</c>/<c>/mp</c>.
+    /// when the client opts in and supplies match/API context on <c>/play</c>/<c>/v2</c>.
     /// </summary>
     public const string ScrapeHealth = "scrape.health";
 
@@ -36,7 +36,7 @@ public static class DiscoveryCapabilities
         Has(capabilities, PlayStreamQuery);
 
     public static bool SupportsV2Chrome(IEnumerable<string>? capabilities) =>
-        Has(capabilities, V2Chrome);
+        Has(capabilities, V2Chrome) || Has(capabilities, "mp.chrome");
 
     public static bool SupportsComputeHost(IEnumerable<string>? capabilities) =>
         Has(capabilities, ComputeHost);
@@ -45,10 +45,10 @@ public static class DiscoveryCapabilities
         Has(capabilities, ScrapeHealth);
 
     /// <summary>
-    /// True when the service advertises <c>v2</c> (or legacy <c>madplay</c>).
+    /// True when the service advertises <c>v2</c> (or legacy <c>mp</c> / <c>madplay</c>).
     /// </summary>
     public static bool SupportsMp(IEnumerable<string>? capabilities) =>
-        Has(capabilities, Mp) || Has(capabilities, "madplay");
+        Has(capabilities, Mp) || Has(capabilities, "mp") || Has(capabilities, "madplay");
 
     private static bool Has(IEnumerable<string>? capabilities, string name) =>
         capabilities?.Any(c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase)) == true;

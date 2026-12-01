@@ -9,36 +9,34 @@ var client = new LocalServicePlayClient(httpClient);
 var result = await client.ResolveAsync(new PlayRequest
 {
     PageUrl = "https://player.example/match.html",
+    ResolutionStrategy = "v1",
     StreamName = "stream-label-1" // optional → ?stream=stream-label-1
 });
 ```
 
 When `StreamName` is omitted on a multi-stream page, the local service selects the first listed stream.
 
-## V2/MP resolution (`POST /mp`)
+## V2 resolution (`POST /v2`)
 
-V1/FB pages stay on `GET /play/{url}`. V2/MP match pages need installed Chrome.
-`MpPlayRequest` / `MpPlayResult` live in `VardyParty.LocalService.Abstractions.Models` (Abstractions 0.2.0+):
+V1/FB pages stay on `GET /play/{url}`. A catalog `resolutionStrategy` of `v2`, or a `source` of `mp` when strategy is omitted, calls `POST /v2`. The host answers with NDJSON (`application/x-ndjson`): one JSON object per line. `ResolveAsync` reads that stream and copies the playlist, `RequestHeaders`, `RewrittenSegments`, and `Streams` onto `PlayResult`.
 
 ```csharp
-using VardyParty.LocalService.Abstractions.Models;
 var client = new LocalServicePlayClient(httpClient);
-if (await client.SupportsMpChromeAsync())
+if (await client.SupportsV2ChromeAsync())
 {
-    var mp = await client.ResolveMpAsync(new MpPlayRequest
+    var result = await client.ResolveAsync(new PlayRequest
     {
         PageUrl = "https://www.example.test/football/match.html",
-        Stream = "Chip A"
+        ResolutionStrategy = "v2",
+        StreamName = "Chip A"
     });
-    // mp.Url = playlist the client can GET
-    // mp.RequestHeaders = iframe Referer / Origin / User-Agent
-    // mp.RewrittenSegments = video/mp2t URLs (do not probe playlist-relative .json)
+    // result.Url = playlist the client can GET
+    // result.RequestHeaders = iframe Referer / Origin / User-Agent
+    // result.RewrittenSegments = video/mp2t URLs (do not probe playlist-relative .json)
+    // result.Streams = chip labels from the NDJSON chips event
 }
 ```
 
-Prefer catalog `resolutionStrategy` / `source` for routing. When `ResolveAsync` selects V2/`POST /mp`,
-the returned `PlayResult` includes `RewrittenSegments` and `Streams` from the MP payload so callers
-do not need a separate `ResolveMpAsync` just to keep playback data. Use `ResolveMpAsync` when you
-need the full `MpPlayResult` (browser info, script URLs, etc.).
+`SupportsV2ChromeAsync` is true when health advertises `v2.chrome` or the legacy name `mp.chrome`. `v2` and the legacy names `mp` and `madplay` still count as the v2 route capability.
 
-Bring-up on a desktop: [docs/MP_CHROME.md](docs/MP_CHROME.md). Contract: [docs/MP_PROTOCOL.md](docs/MP_PROTOCOL.md).
+Bring-up on a desktop: [docs/V2_CHROME.md](docs/V2_CHROME.md). Contract: [docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md).

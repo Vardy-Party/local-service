@@ -15,41 +15,38 @@ Repository: [Vardy-Party/local-service](https://github.com/Vardy-Party/local-ser
 ```text
 M3U8-resolver/
   VardyParty.LocalService.slnx
-  VardyParty.LocalService/              ASP.NET Core host (LAN discovery, /health, /play, /mp)
+  VardyParty.LocalService/              ASP.NET Core host (LAN discovery, /health, /play, /v2)
   VardyParty.LocalService.Client/       Discover + call the local service (NuGet)
   VardyParty.LocalService.Tests/        CI unit / WebApplicationFactory tests
   VardyParty.LocalService.TestClient/   Manual console probe
-  docs/MP_CHROME.md                     V2/MP Chrome bring-up
-  docs/MP_PROTOCOL.md                   POST /mp contract
+  docs/V2_CHROME.md                     V2 Chrome bring-up
+  docs/V2_PROTOCOL.md                   POST /v2 contract
 ```
 
-V1/FB Playwright scrape and V2/MP system-Chrome scrape live in the separate **Strategies**
-repository and are consumed as NuGet packages from GitHub Packages (`Vardy-Party`):
+V1/FB Playwright scrape and V2 system-Chrome scrape live in the separate **Strategies**
+repository. A release copies those plugin DLLs beside this host ([packaging/strategy-plugins.json](packaging/strategy-plugins.json)). The host does not package-reference them:
 
 | Package | Role |
 |---|---|
 | `VardyParty.LocalService.Abstractions` | Shared models (`MpPlayRequest` / `MpPlayResult`) and plugin contracts |
 | `VardyParty.LocalService.V1` / `.V1.Scrape` | V1/FB strategy + Playwright scrape plugin |
 | `VardyParty.LocalService.V2` / `.V2.Scrape` | V2/MP strategy + system Chrome scrape plugin |
-| `VardyParty.LocalService.Client` | LAN discovery + `/play` / `/mp` client (published from this repo) |
+| `VardyParty.LocalService.Client` | LAN discovery + `GET /play` / `POST /v2` client |
 
 ```mermaid
 flowchart LR
   Client[LocalServicePlayClient]
   Host[LocalService host]
-  V1[V1.Scrape NuGet]
-  V2[V2.Scrape NuGet]
   Client -->|GET /play| Host
-  Client -->|POST /mp| Host
-  Host --> V1
-  Host --> V2
+  Client -->|POST /v2| Host
+  Host --> Plugins[Plugin DLLs beside the host]
 ```
 
 ### Important host files
 
 | File | Purpose |
 |---|---|
-| `VardyParty.LocalService/Program.cs` | DI, CORS, Playwright first-run install, `/health`, `/play`, `/mp` |
+| `VardyParty.LocalService/Program.cs` | DI, CORS, Playwright first-run install, `/health`, `/play`, `/v2` |
 | `VardyParty.LocalService/ScrapePluginResolver.cs` | Typed plugin resolution by `StrategyId` |
 | `VardyParty.LocalService/Discovery/*` | UDP / mDNS / firewall helpers |
 | `VardyParty.LocalService/appsettings.json` | Playwright + Chrome options + Auth0 placeholders |
@@ -100,8 +97,8 @@ dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj
 dotnet test VardyParty.LocalService.Tests/VardyParty.LocalService.Tests.csproj
 ```
 
-See [DEVELOPMENT.md](./DEVELOPMENT.md), [docs/MP_CHROME.md](./docs/MP_CHROME.md), and
-[docs/MP_PROTOCOL.md](./docs/MP_PROTOCOL.md).
+See [DEVELOPMENT.md](./DEVELOPMENT.md), [docs/V2_CHROME.md](./docs/V2_CHROME.md), and
+[docs/V2_PROTOCOL.md](./docs/V2_PROTOCOL.md).
 
 ## Discovery protocol
 

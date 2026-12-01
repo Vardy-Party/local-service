@@ -14,6 +14,18 @@ internal static class StrategyPlugins
 {
     private const string EntryTypeName = "VardyParty.LocalService.Plugins.LocalServicePluginEntry";
 
+    private static readonly Type[] BeginParameterTypes =
+    [
+        typeof(IServiceProvider),
+        typeof(string),
+        typeof(string),
+        typeof(TimeSpan?),
+        typeof(TimeSpan?),
+        typeof(TimeSpan?),
+        typeof(TimeSpan?),
+        typeof(TimeSpan?)
+    ];
+
     public static void Register(IServiceCollection services, IConfiguration configuration)
     {
         var directory = AppContext.BaseDirectory;
@@ -65,25 +77,29 @@ internal static class StrategyPlugins
                 continue;
             }
 
-            var begin = entry.GetMethod("Begin");
+            var begin = entry.GetMethod("Begin", BeginParameterTypes);
             if (begin is null)
             {
+                if (entry.GetMethod("Begin") is not null)
+                {
+                    throw new InvalidOperationException(
+                        $"Plugin {operation} Begin must be Begin(IServiceProvider, string, string, TimeSpan?, TimeSpan?, TimeSpan?, TimeSpan?, TimeSpan?).");
+                }
+
                 return EmptyBegin.Instance;
             }
 
-            var args = begin.GetParameters().Length <= 3
-                ? new object?[] { services, dnsOverHttps, proxy }
-                : new object?[]
-                {
-                    services,
-                    dnsOverHttps,
-                    proxy,
-                    proxy is null ? null : PhonePathBudget.ChipWait,
-                    proxy is null ? null : PhonePathBudget.PlaylistWait,
-                    proxy is null ? null : PhonePathBudget.SegmentWait,
-                    proxy is null ? null : PhonePathBudget.WarmPlaylistWait,
-                    proxy is null ? null : PhonePathBudget.WarmSegmentWait
-                };
+            var args = new object?[]
+            {
+                services,
+                dnsOverHttps,
+                proxy,
+                proxy is null ? null : PhonePathBudget.ChipWait,
+                proxy is null ? null : PhonePathBudget.PlaylistWait,
+                proxy is null ? null : PhonePathBudget.SegmentWait,
+                proxy is null ? null : PhonePathBudget.WarmPlaylistWait,
+                proxy is null ? null : PhonePathBudget.WarmSegmentWait
+            };
             return begin.Invoke(null, args) as IDisposable ?? EmptyBegin.Instance;
         }
 
