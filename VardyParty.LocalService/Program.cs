@@ -196,12 +196,11 @@ if (!skipLanHost)
     browsersPath = Path.GetFullPath(browsersPath);
     Environment.SetEnvironmentVariable("PLAYWRIGHT_BROWSERS_PATH", browsersPath);
 
-    var installBrowserOnStartup = builder.Configuration.GetValue("Playwright:InstallBrowserOnStartup", true);
-    if (!installBrowserOnStartup)
+    if (!PlaywrightBrowserBootstrap.IsInstallOnStartupEnabled(builder.Configuration))
     {
         Console.WriteLine("Playwright browser installation on startup is disabled by configuration.");
     }
-    else if (!Directory.Exists(browsersPath) || !Directory.EnumerateDirectories(browsersPath).Any())
+    else if (PlaywrightBrowserBootstrap.IsBrowserMissing(browsersPath))
     {
         Console.WriteLine($"Playwright Chromium not found at '{browsersPath}' — running first-time install (requires internet access)...");
 
