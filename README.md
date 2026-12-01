@@ -1,105 +1,31 @@
 # VardyParty Local Service
 
-**For local development setup**, see [DEVELOPMENT.md](./DEVELOPMENT.md).
+Public host source for **Runtime NuGet** packages. This repo is not an end-user install path — do not install the service from here for production. Installer releases (MSIX, snap, macOS tarball, GitHub Release) are cut from the private [M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) pipeline using these packages plus Strategies plugins.
 
-**V2 pages** use a different API than **V1/FB**: [docs/V2_CHROME.md](docs/V2_CHROME.md) (run it on your desktop) and [docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md) (`POST /v2`).
-
-## Install as a background service
-
-### Windows (Windows Service installer)
-
-Run from an elevated PowerShell prompt:
-
-```powershell
-./scripts/install-service-windows.ps1
-```
-
-What it does:
-
-- Publishes `VardyParty.LocalService`
-- Installs files to `C:\Program Files\VardyParty\LocalService`
-- Creates/recreates the Windows service
-- Starts the service
-
-Optional custom install directory:
-
-```powershell
-./scripts/install-service-windows.ps1 -InstallDirectory "C:\VardyParty\LocalService"
-```
-
-If you already published and only want to reinstall the service:
-
-```powershell
-./scripts/install-service-windows.ps1 -SkipPublish
-```
-
-### Linux (systemd)
-
-First publish:
-
-```bash
-dotnet publish ./VardyParty.LocalService/VardyParty.LocalService.csproj -c Release
-```
-
-Then install:
-
-```bash
-chmod +x ./local-scripts/install-service-linux.sh
-./local-scripts/install-service-linux.sh
-```
-
-Optional custom publish directory (for example an extracted self-contained release tarball):
-
-```bash
-./local-scripts/install-service-linux.sh /path/to/publish
-```
-
-The script starts the native `VardyParty.LocalService` executable only when the directory is a **self-contained** publish (its `VardyParty.LocalService.runtimeconfig.json` lists `includedFrameworks`, or `libcoreclr.so` is next to the dll), which needs no .NET runtime. For a framework-dependent publish such as the one above it runs `dotnet VardyParty.LocalService.dll` with the `dotnet` found on your `PATH`, even though that publish also contains an apphost; this needs the ASP.NET Core 11 runtime.
-
-### macOS (launchd)
-
-First publish:
-
-```bash
-dotnet publish ./VardyParty.LocalService/VardyParty.LocalService.csproj -c Release
-```
-
-Then install:
-
-```bash
-chmod +x ./local-scripts/install-service-macos.sh
-./local-scripts/install-service-macos.sh
-```
-
-Optional custom publish directory (for example the extracted `VardyParty.LocalService-osx-x64-<version>.tar.gz` release asset, which is self-contained):
-
-```bash
-./local-scripts/install-service-macos.sh /path/to/publish
-```
-
-Like the Linux script, it launches the native `VardyParty.LocalService` executable only for a **self-contained** publish (`includedFrameworks` in the runtimeconfig, or `libcoreclr.dylib` next to the dll), which needs no .NET runtime. For a framework-dependent publish it runs `dotnet VardyParty.LocalService.dll` with the `dotnet` on your `PATH`, which needs the ASP.NET Core 11 runtime.
-
-A tarball downloaded with a browser carries the Gatekeeper quarantine attribute, and launchd may refuse to start the (not notarized) executable until you clear it on the extracted folder:
-
-```bash
-xattr -dr com.apple.quarantine /path/to/publish
-```
-
-## Runtime notes
-
-- Linux service unit name: `vardyparty-local-service`
-- macOS launchd label: `com.vardyparty.localservice`
-- Windows service name default: `VardyPartyLocalService`
-- Service host integration is enabled in app startup:
-  - `UseWindowsService()` on Windows
-  - `UseSystemd()` on Linux
-
-## Installer Bootstrapper
-
-The project provides a Windows installer helper, the InstallerBootstrapper. See [docs/BOOTSTRAPPER.md](./docs/BOOTSTRAPPER.md) for details about what the bootstrapper does, how it affects the MSIX and build, firewall rule lifecycle, and guidance on why we keep it.
+**Local development:** [DEVELOPMENT.md](./DEVELOPMENT.md).  
+**V2 protocol / Chrome:** [docs/V2_CHROME.md](docs/V2_CHROME.md), [docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md).
 
 ## Packages
 
-This repo builds and tests the host. After CI succeeds on `main`, **Publish runtime NuGets** pushes `VardyParty.LocalService.Runtime.<rid>` to this repo's GitHub Packages feed. Those packages do not include Strategy plugin assemblies. This repo does not create installer releases, and Strategies does not start a build here.
+After CI succeeds on `main`, **Publish runtime NuGets** pushes:
 
-[Vardy-Party/M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) builds the installer release from these packages and the Strategies packages.
+`VardyParty.LocalService.Runtime.<rid>` → GitHub Packages (`win-x64`, `linux-x64`, `linux-arm64`, `osx-x64`)
+
+Each package is a self-contained host for one RID. Strategy plugin assemblies are **not** included.
+
+## Consume into an installer (MSIX / snap / etc.)
+
+1. Authenticate to `https://nuget.pkg.github.com/Vardy-Party/index.json` with a token that has `read:packages`.
+2. Download `VardyParty.LocalService.Runtime.<rid>` at the host version you want to ship.
+3. Expand the nupkg and use `tools/publish/` as the self-contained publish directory.
+4. Overlay Strategy plugin DLLs from the Strategies packages on the same feed (pins live in M3U8-resolver `packaging/strategy-plugins.json`).
+5. Feed that directory into your installer builder:
+   - **Windows:** MSIX from the win-x64 tree
+   - **Linux:** snap from the linux RID tree (`snap/snapcraft.yaml` in this repo is the template M3U8 stamps)
+   - **macOS:** tarball / launchd packaging from the osx-x64 tree
+
+Private M3U8-resolver does this with `scripts/install-published-runtime.ps1` and the `release-from-public-runtime` workflow. Do not treat `dotnet add package` as the product install path — these packages are packaging inputs only.
+
+## Changelog
+
+See [packaging/RUNTIME_CHANGELOG.md](packaging/RUNTIME_CHANGELOG.md) (also embedded in each Runtime nupkg README).

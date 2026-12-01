@@ -153,9 +153,12 @@ Describe 'Runtime package README' {
             $text | Should -Match '# VardyParty\.LocalService\.Runtime\.linux-x64'
             $text | Should -Match '\*\*Version:\*\* 1\.1\.32'
             $text | Should -Match 'RID .linux-x64.'
+            $text | Should -Match 'Consume into an installer'
+            $text | Should -Match 'tools/publish/'
             $text | Should -Match '## Changelog'
             $text | Should -Match '1\.1\.32'
             $text | Should -Not -Match 'Install as a background service'
+            $text | Should -Not -Match 'install-service-windows'
             $text | Should -Not -Match 'dotnet add package'
         }
         finally {

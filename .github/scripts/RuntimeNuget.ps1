@@ -120,7 +120,17 @@ function New-RuntimePackageReadme {
 
 Self-contained LocalService host for RID ``$rid``. Strategy plugin assemblies are not included.
 
-Packaging input for the private release pipeline (M3U8-resolver). Not an end-user installer.
+Packaging input only — not an end-user installer. Do not install a Windows/Linux/macOS service from this package.
+
+## Consume into an installer (MSIX / snap / etc.)
+
+1. Authenticate to ``https://nuget.pkg.github.com/Vardy-Party/index.json`` (token with ``read:packages``).
+2. Download this package at version ``$Version``.
+3. Expand the nupkg; use ``tools/publish/`` as the self-contained host tree.
+4. Overlay Strategy plugin DLLs from the Strategies packages on the same feed (pins in private M3U8-resolver ``packaging/strategy-plugins.json``).
+5. Package that directory as an installer for this RID (MSIX on win-x64, snap on linux, tarball on osx).
+
+Private [M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) does this via ``scripts/install-published-runtime.ps1`` and ``release-from-public-runtime``.
 "@
     if (-not [string]::IsNullOrWhiteSpace($ChangelogPath) -and (Test-Path -LiteralPath $ChangelogPath)) {
         $changelog = (Get-Content -LiteralPath $ChangelogPath -Raw).Trim()
