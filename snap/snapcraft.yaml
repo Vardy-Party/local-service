@@ -40,9 +40,13 @@ apps:
     daemon: simple
     restart-condition: always
     environment:
+      ASPNETCORE_CONTENTROOT: $SNAP/opt/vardyparty-local-service
+      Discovery__ManageFirewallRules: "false"
+      Chrome__ExecutablePath: $SNAP/opt/vardyparty-local-service/chrome-launcher
+      Playwright__InstallBrowserOnStartup: "true"
       DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: ubuntu22.04-x64
       PLAYWRIGHT_DRIVER_SEARCH_PATH: $SNAP/opt/vardyparty-local-service
-      LD_LIBRARY_PATH: $SNAP/usr/lib:$SNAP/usr/lib/x86_64-linux-gnu:$SNAP/lib:$SNAP/lib/x86_64-linux-gnu
     plugs:
       - network
       - network-bind

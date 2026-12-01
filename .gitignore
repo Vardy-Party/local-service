@@ -23,5 +23,12 @@ appsettings.Local.json
 Thumbs.db
 /artifacts
 
+# Local Snapcraft build output
+/snap/local-service/
+/snap/parts/
+/snap/prime/
+/snap/stage/
+/snap/*.snap
+
 ## Local-only NuGet sources for unreleased Strategies packs (see DEVELOPMENT.md)
 NuGet.local.config
