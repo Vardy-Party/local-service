@@ -191,7 +191,9 @@ Describe 'Runtime package README' {
             finally { $zip.Dispose() }
 
             $text | Should -Match 'Package README: consume-into-installer guidance \+ changelog'
-            $text | Should -Match '\*\*1\.1\.32\*\*'
+            $text | Should -Match '\*\*Unreleased\*\*'
+            $text | Should -Match '\*\*1\.1\.31\*\*'
+            $text | Should -Match 'M3U8-resolver release'
             $text | Should -Match 'Consume into an installer'
         }
         finally {
