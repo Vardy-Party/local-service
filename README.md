@@ -3,7 +3,8 @@
 Public host source for **Runtime NuGet** packages. This repo is not an end-user install path — do not install the service from here for production. Installer releases (MSIX, snap, macOS tarball, GitHub Release) are cut from the private [M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) pipeline using these packages plus Strategies plugins.
 
 **Local development:** [DEVELOPMENT.md](./DEVELOPMENT.md).  
-**V2 protocol / Chrome:** [docs/V2_CHROME.md](docs/V2_CHROME.md), [docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md).
+**V2 protocol / Chrome:** [docs/V2_CHROME.md](docs/V2_CHROME.md), [docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md).  
+**Related packaging docs:** [docs/BOOTSTRAPPER.md](docs/BOOTSTRAPPER.md), [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
 
 ## Packages
 

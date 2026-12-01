@@ -1,4 +1,4 @@
-﻿# Runtime NuGet contract between public local-service and private M3U8-resolver.
+# Runtime NuGet contract between public local-service and private M3U8-resolver.
 #
 # local-service publishes one nupkg per RID:
 #   VardyParty.LocalService.Runtime.<rid>
@@ -157,8 +157,10 @@ function New-RuntimeNupkg {
 
     if ([string]::IsNullOrWhiteSpace($ChangelogPath)) {
         $repoRoot = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')
-        $defaultChangelog = Join-Path $repoRoot 'packaging/RUNTIME_CHANGELOG.md'
-        if (Test-Path -LiteralPath $defaultChangelog) { $ChangelogPath = $defaultChangelog }
+        $ChangelogPath = Join-Path $repoRoot 'packaging/RUNTIME_CHANGELOG.md'
+    }
+    if (-not (Test-Path -LiteralPath $ChangelogPath)) {
+        throw "Runtime changelog not found: $ChangelogPath"
     }
 
     $readme = New-RuntimePackageReadme -PackageId $PackageId -Version $Version -ChangelogPath $ChangelogPath
