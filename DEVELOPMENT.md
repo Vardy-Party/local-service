@@ -301,6 +301,23 @@ Windows SDK, WSL+snapcraft for Pi (`-SkipPi` to skip), `.env` Auth0 +
 higher version supersedes Client latest; re-run the M3U8-resolver release for R2 helpers.
 (`build-release-msix-pair.ps1` forwards here.)
 
+#### Snap env (classic)
+
+`snap/snapcraft.yaml` sets the following for the `service` daemon (Linux only; Windows and macOS installs are unaffected):
+
+| Variable | Why |
+| --- | --- |
+| `ASPNETCORE_CONTENTROOT` | A snap daemon's cwd is not the payload dir; without it `appsettings.json` (Auth0 injected at release) and `appsettings.Local.json` are not found |
+| `Discovery__ManageFirewallRules=false` | Disables `FirewallRuleService` for the snap on **every** OS the yaml is used on (not Windows-only). The Linux ufw / firewall-cmd / iptables paths are skipped, so HTTP 5019-5573 and UDP 40129-40189 must already be reachable through the host firewall for LAN discovery |
+| `Chrome__ExecutablePath` | Points `/v2` at `$SNAP/opt/vardyparty-local-service/chrome-launcher`. Nothing in this repo creates that file; the payload must supply it, otherwise `/v2` has no working Chrome (an explicit missing path overrides system Chrome auto-detection) |
+| `Playwright__InstallBrowserOnStartup=true` | Maps to `Playwright:InstallBrowserOnStartup` (default `true`, so a no-op today). Set explicitly so a future default change does not silently alter the snap |
+| `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` | Runs .NET without ICU culture data (no ICU dependency in the snap) |
+| `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` | `ubuntu22.04-x64` in the yaml (amd64). `build-local-release.ps1` rewrites it to `ubuntu22.04-arm64` for the Pi snap; any other arm64 build must do the same |
+| `PLAYWRIGHT_DRIVER_SEARCH_PATH` | Playwright driver ships inside the payload |
+
+`LD_LIBRARY_PATH` is no longer set (the earlier snap yaml set it to the snap's multiarch lib dir). Playwright's Chromium is downloaded to `$SNAP_COMMON`, outside the snap.
+
+This yaml is only the template for `build-local-release.ps1`. M3U8-resolver's `release-from-public-runtime` workflow builds from its **own** `snap/snapcraft.yaml`; syncing this file there needs the same arm64 `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` rewrite and removal of that workflow's `grep -q "LD_LIBRARY_PATH:.*${LIB_MULTIARCH}"` check.
 ## Troubleshooting
 
 ### LAN Clients Cannot Discover Service (After Windows Update)
