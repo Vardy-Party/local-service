@@ -1,8 +1,19 @@
-# MP vs V1/FB play protocol
+# V2 vs V1/FB play protocol
 
 LocalService exposes two play APIs. Mobile, TV, and desktop clients call the desktop machine; only the desktop runs a browser.
 
-Strategy selection is **catalog-driven** (`resolutionStrategy` / `source`): **v1** / **fb** → `GET /play`, **v2** / **mp** → `POST /mp`. Do not route plug-ins by host sniffing.
+Strategy selection is **catalog-driven** (`resolutionStrategy` / `source`): **v1** / **fb** → `GET /play`, **v2** / **mp** → `POST /v2`. Do not route plug-ins by host sniffing.
+
+```mermaid
+flowchart LR
+  catalog[Catalog fields]
+  catalog --> strategy{resolutionStrategy}
+  strategy -->|v1 or fb| play["GET /play"]
+  strategy -->|v2| post["POST /v2 NDJSON"]
+  strategy -->|omitted| source{source}
+  source -->|mp| post
+  source -->|fb or empty| play
+```
 
 ## V1 / FB pages — unchanged
 
@@ -20,14 +31,16 @@ Playwright launches bundled Chromium, clicks a play button, returns:
 }
 ```
 
-Capability: `play.stream` (and `mp` for multi-stream chip pages that still use Playwright `/play`).
+Capability: `play.stream` (and `v2` for multi-stream chip pages that still use Playwright `/play`). Clients also accept the legacy capability name `mp`.
 
-## V2 / MP match pages — new
+## V2 match pages
 
 ```http
-POST /mp
+POST /v2
 Authorization: Bearer <Auth0 access token>
 Content-Type: application/json
+Accept: application/x-ndjson
+X-Vardy-Mp-Stream: 1
 ```
 
 ```json
@@ -43,11 +56,15 @@ Content-Type: application/json
 | `pageUrl` | yes | Absolute `http(s)` match URL from the API |
 | `stream` | no | Chip label (e.g. `Chip A`) or 0-based index. Omitted = autoplay / first chip |
 | `listOnly` | no | Return chip names without waiting for `.m3u8` |
-| `streamResults` | no | Write NDJSON events as each chip playlist is captured. Also accepted as `X-Vardy-Mp-Stream: 1` or `Accept: application/x-ndjson`. |
+| `streamResults` | no | Forwarded to the v2 plugin. The HTTP response after the plugin starts is NDJSON either way. |
 
-Capability advertised on `GET /health`: **`mp.chrome`**.
+Capability advertised on `GET /health`: **`v2.chrome`**. Clients also accept the legacy name `mp.chrome`.
 
-### Response (200)
+Validation failures before the plugin runs (`pageUrl` missing, v2 disabled, plugin not registered) are one JSON object and an HTTP status. Once the plugin starts, the body is `application/x-ndjson`.
+
+### Playlist fields
+
+These fields are carried on the NDJSON `chip` line (and `streams` on the `chips` line). A single JSON object with the same shape is what older callers stored as `PlayResult`.
 
 ```json
 {
@@ -80,7 +97,7 @@ Capability advertised on `GET /health`: **`mp.chrome`**.
 
 `url` + `requestHeaders` are enough for existing `M3U8Response` deserializers. Extra fields are for health and later playback.
 
-### Streaming response (`streamResults` / `X-Vardy-Mp-Stream: 1`)
+### Streaming response
 
 `Content-Type: application/x-ndjson`. One JSON object per line, flushed as Chrome captures it. Page 2 stays open; chips after the first use a short warm wait.
 
@@ -98,7 +115,7 @@ Capability advertised on `GET /health`: **`mp.chrome`**.
 | `done` | Chrome is finished |
 | `error` | Failed before harvest (`statusCode` 404 / 409 / 422) |
 
-Clients that omit the stream flag still receive one JSON body after the first chip only. The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-result`.
+The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-result`.
 
 ### Status codes
 
@@ -135,7 +152,7 @@ Clients that omit the stream flag still receive one JSON body after the first ch
 
 - Generating the next rewritten segment URL (hosts and decoy extensions rotate in page JS).
 - Playing the origin playlist’s listed segments as MPEG-TS.
-- A LAN HLS proxy (`http://<desktop>:5019/mp/hls/…`) if TV players cannot use rewritten URLs. Not in this drop; `/mp` hands the playlist back instead.
+- A LAN HLS proxy if TV players cannot use rewritten URLs. Not in this drop; `/v2` hands the playlist back instead.
 
 ## How LocalService implements the browser step
 
@@ -148,7 +165,7 @@ Clients that omit the stream flag still receive one JSON body after the first ch
 
 ## POST /dns
 
-Same stream-viewer Auth0 requirement as `POST /mp`.
+Same stream-viewer Auth0 requirement as `POST /v2`.
 
 ```http
 POST /dns
@@ -165,10 +182,10 @@ Content-Type: application/json
 | `enabled` | yes | `true` enables DoH. `false` uses system DNS. |
 | `resolver` | when `enabled` is true | IP address. The launch template is `https://{ip}/dns-query`. |
 
-This closes the long-lived Playwright browser so the next `GET /play` launches with that template. `POST /mp` does not read this preference; each `/mp` request applies DoH only from `X-Vardy-Doh` and `X-Vardy-Doh-Resolver` on that request. When `X-Vardy-Pop-Proxy` is accepted on a relayed `/play` or `/mp` call, that pop proxy wins: do not pass `--dns-over-https-mode` or `--dns-over-https-templates` on that launch.
+This closes the long-lived Playwright browser so the next `GET /play` launches with that template. `POST /v2` does not read this preference; each `/v2` request applies DoH only from `X-Vardy-Doh` and `X-Vardy-Doh-Resolver` on that request. When `X-Vardy-Pop-Proxy` is accepted on a relayed `/play` or `/v2` call, that pop proxy wins: do not pass `--dns-over-https-mode` or `--dns-over-https-templates` on that launch.
 
 ## Client routing
 
-Prefer catalog fields: `resolutionStrategy: "v2"` or `source: "mp"` → `POST /mp` when `GET /health` includes `mp.chrome`. Otherwise → `GET /play/{url}` for `v1` / `fb`.
+Prefer catalog fields: `resolutionStrategy: "v2"` or `source: "mp"` → `POST /v2` when `GET /health` includes `v2.chrome` (legacy `mp.chrome` still counts). Otherwise → `GET /play/{url}` for `v1` / `fb`.
 
-Strategy packages (`Abstractions`, `V1`, `V2`) live in [Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies) and expose `IPlaybackTransportPlugin` for hosts and Client. URL host sniffing is not used for plug-in choice.
+Strategy packages (`Abstractions`, `V1`, `V2`) live in [Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies). The host does not package-reference them. [packaging/strategy-plugins.json](../packaging/strategy-plugins.json) names the DLLs a release copies beside the host. URL host sniffing is not used for plug-in choice.

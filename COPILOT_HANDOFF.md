@@ -15,45 +15,42 @@ Repository: [Vardy-Party/local-service](https://github.com/Vardy-Party/local-ser
 ```text
 M3U8-resolver/
   VardyParty.LocalService.slnx
-  VardyParty.LocalService/              ASP.NET Core host (LAN discovery, /health, /play, /mp)
+  VardyParty.LocalService/              ASP.NET Core host (LAN discovery, /health, /play, /v2)
   VardyParty.LocalService.Client/       Discover + call the local service (NuGet)
   VardyParty.LocalService.Tests/        CI unit / WebApplicationFactory tests
   VardyParty.LocalService.TestClient/   Manual console probe
-  docs/MP_CHROME.md                     V2/MP Chrome bring-up
-  docs/MP_PROTOCOL.md                   POST /mp contract
+  docs/V2_CHROME.md                     V2 Chrome bring-up
+  docs/V2_PROTOCOL.md                   POST /v2 contract
 ```
 
-V1/FB Playwright scrape and V2/MP system-Chrome scrape live in the separate **Strategies**
-repository and are consumed as NuGet packages from GitHub Packages (`Vardy-Party`):
+V1/FB Playwright scrape and V2 system-Chrome scrape live in the separate **Strategies**
+repository. A release copies those plugin DLLs beside this host ([packaging/strategy-plugins.json](packaging/strategy-plugins.json)). The host does not package-reference them:
 
 | Package | Role |
 |---|---|
 | `VardyParty.LocalService.Abstractions` | Shared models (`MpPlayRequest` / `MpPlayResult`) and plugin contracts |
 | `VardyParty.LocalService.V1` / `.V1.Scrape` | V1/FB strategy + Playwright scrape plugin |
 | `VardyParty.LocalService.V2` / `.V2.Scrape` | V2/MP strategy + system Chrome scrape plugin |
-| `VardyParty.LocalService.Client` | LAN discovery + `/play` / `/mp` client (published from this repo) |
+| `VardyParty.LocalService.Client` | LAN discovery + `GET /play` / `POST /v2` client |
 
 ```mermaid
 flowchart LR
   Client[LocalServicePlayClient]
   Host[LocalService host]
-  V1[V1.Scrape NuGet]
-  V2[V2.Scrape NuGet]
   Client -->|GET /play| Host
-  Client -->|POST /mp| Host
-  Host --> V1
-  Host --> V2
+  Client -->|POST /v2| Host
+  Host --> Plugins[Plugin DLLs beside the host]
 ```
 
 ### Important host files
 
 | File | Purpose |
 |---|---|
-| `VardyParty.LocalService/Program.cs` | DI, CORS, Playwright first-run install, `/health`, `/play`, `/mp` |
-| `VardyParty.LocalService/ScrapePluginResolver.cs` | Typed plugin resolution by `StrategyId` |
+| `VardyParty.LocalService/Program.cs` | DI, CORS, Playwright first-run install, `/health`, `/play`, `/v2` |
+| `VardyParty.LocalService/StrategyPlugins.cs` | Loads plugin DLLs copied beside the host and calls `Register`, `StreamAsync`, and `Begin` |
 | `VardyParty.LocalService/Discovery/*` | UDP / mDNS / firewall helpers |
 | `VardyParty.LocalService/appsettings.json` | Playwright + Chrome options + Auth0 placeholders |
-| `VardyParty.LocalService/Auth/` | Auth0 JWT + stream-viewer policy for `/play` and `/mp` |
+| `VardyParty.LocalService/Auth/` | Auth0 JWT + stream-viewer policy for `/play` and `/v2` |
 
 ### Package restore
 
@@ -75,7 +72,7 @@ dotnet nuget add source "C:\path\to\Strategies\artifacts\nuget" --name strategie
 |---|---|---|
 | `GET` | `/health` | Anonymous — `{ status, version, capabilities }` — `version` is the LocalService package semver |
 | `GET` | `/play/{*url}?stream=` | Auth0 Bearer required — V1/FB via Playwright (`V1ScrapePlugin`) |
-| `POST` | `/mp` | Auth0 Bearer required — V2/MP via installed Chrome (`V2ScrapePlugin`) |
+| `POST` | `/v2` | Auth0 Bearer required — V2 via installed Chrome (v2 plugin DLL, NDJSON) |
 
 Error responses for unhandled execution failures return a stable `{ "error": "..." }` object only.
 Exception type/message stay in server logs.
@@ -85,11 +82,11 @@ scrape plugin registration, and browser install so `WebApplicationFactory` tests
 
 ## Client routing
 
-`LocalServicePlayClient.ResolveAsync` chooses `/play` vs `/mp` from catalog
-`resolutionStrategy` / `source` and advertised capabilities (`mp.chrome`). When it uses `/mp`,
-`PlayResult` preserves `RewrittenSegments` and `Streams` from `MpPlayResult`.
-
-Prefer explicit `ResolveMpAsync` when you need the full MP payload (browser info, script URLs, etc.).
+`LocalServicePlayClient.ResolveAsync` chooses `GET /play` vs `POST /v2` from catalog
+`resolutionStrategy` / `source`. Strategy `v2`, or source `mp` when strategy is omitted, posts
+NDJSON to `/v2` and copies `RewrittenSegments` and `Streams` onto `PlayResult`. An explicit `v1`
+or `fb` strategy stays on `GET /play`. `SupportsV2ChromeAsync` is true for `v2.chrome` and the
+legacy name `mp.chrome`.
 
 ## How to run locally
 
@@ -100,8 +97,8 @@ dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj
 dotnet test VardyParty.LocalService.Tests/VardyParty.LocalService.Tests.csproj
 ```
 
-See [DEVELOPMENT.md](./DEVELOPMENT.md), [docs/MP_CHROME.md](./docs/MP_CHROME.md), and
-[docs/MP_PROTOCOL.md](./docs/MP_PROTOCOL.md).
+See [DEVELOPMENT.md](./DEVELOPMENT.md), [docs/V2_CHROME.md](./docs/V2_CHROME.md), and
+[docs/V2_PROTOCOL.md](./docs/V2_PROTOCOL.md).
 
 ## Discovery protocol
 

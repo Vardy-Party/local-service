@@ -92,6 +92,49 @@ Describe 'Strategy plugins stay out of the public runtime nupkg' {
     }
 }
 
+Describe 'A publish with no strategy packages' {
+    It 'removes nothing and packs the host DLL' {
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = $null
+        try {
+            $deps = @{
+                targets   = @{
+                    '.NETCoreApp,Version=v11.0/win-x64' = @{
+                        'VardyParty.LocalService/1.1.30' = @{
+                            runtime = @{ 'VardyParty.LocalService.dll' = @{} }
+                        }
+                    }
+                }
+                libraries = @{
+                    'VardyParty.LocalService/1.1.30' = @{ type = 'project' }
+                }
+            }
+            $deps | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $dir 'VardyParty.LocalService.deps.json') -Encoding utf8
+            [IO.File]::WriteAllBytes((Join-Path $dir 'VardyParty.LocalService.dll'), [byte[]](1, 2, 3))
+
+            $removed = @(Remove-StrategyPluginAssemblies -PublishDir $dir)
+            $removed | Should -BeNullOrEmpty
+            Test-Path (Join-Path $dir 'VardyParty.LocalService.dll') | Should -BeTrue
+
+            $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("host-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+            New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.win-x64' -Version '1.1.30' -OutputPath $nupkg
+
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
+            try {
+                $names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            }
+            finally { $zip.Dispose() }
+            $names | Should -Contain 'tools/publish/VardyParty.LocalService.dll'
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            if ($nupkg) { Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
 Describe 'Assert-LocalServiceDispatch' {
     It 'accepts a local-service Actions run URL and a 40-hex SHA' {
         $sha = 'a' * 40

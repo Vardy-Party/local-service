@@ -1,5 +1,5 @@
+using System.Text;
 using System.Text.Json;
-using VardyParty.LocalService.Abstractions.Models;
 using VardyParty.LocalService.Client.Discovery;
 using VardyParty.LocalService.Client.Models;
 
@@ -79,89 +79,77 @@ public sealed class LocalServicePlayClient
 
         await RefreshCapabilitiesIfNeededAsync(cancellationToken);
 
-        if (V2.StreamStrategy.UseMpEndpoint(request.ResolutionStrategy, request.Source, _cachedCapabilities))
+        if (UsesV2(request))
         {
-            var mp = await ResolveMpWithRetryAsync(
+            return await ResolveOnEndpointAsync(
                 baseUrl,
-                new MpPlayRequest { PageUrl = request.PageUrl, Stream = request.StreamName },
+                (url, token) => CallV2EndpointAsync(url, request, token),
                 cancellationToken);
-            if (mp is null)
-            {
-                return null;
-            }
-
-            return new PlayResult
-            {
-                Url = mp.Url,
-                Error = mp.Error,
-                RequestHeaders = mp.RequestHeaders,
-                Timings = mp.Timings,
-                RewrittenSegments = mp.RewrittenSegments,
-                Streams = mp.Streams
-            };
         }
 
         var effectiveRequest = DiscoveryCapabilities.SupportsPlayStreamQuery(_cachedCapabilities)
             ? request
             : new PlayRequest { PageUrl = request.PageUrl };
 
-        var result = await CallPlayEndpointAsync(baseUrl, effectiveRequest, cancellationToken);
-        if (result != null)
-        {
-            return result;
-        }
-
-        InvalidateDiscoveryCache();
-        baseUrl = await ResolveBaseUrlAsync(cancellationToken);
-        if (string.IsNullOrWhiteSpace(baseUrl))
-        {
-            return null;
-        }
-
-        return await CallPlayEndpointAsync(baseUrl, effectiveRequest, cancellationToken);
+        return await ResolveOnEndpointAsync(
+            baseUrl,
+            (url, token) => CallPlayEndpointAsync(url, effectiveRequest, token),
+            cancellationToken);
     }
 
-    public async Task<bool> SupportsMpChromeAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Catalog <c>v2</c> (and legacy source <c>mp</c> when strategy is omitted) uses <c>POST /v2</c>.
+    /// An explicit <c>v1</c> or <c>fb</c> strategy stays on <c>GET /play</c>.
+    /// </summary>
+    internal static bool UsesV2(PlayRequest request)
     {
-        await RefreshCapabilitiesIfNeededAsync(cancellationToken);
-        return DiscoveryCapabilities.SupportsMpChrome(_cachedCapabilities);
-    }
-
-    public async Task<MpPlayResult?> ResolveMpAsync(MpPlayRequest request, CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(request.PageUrl))
+        var strategy = request.ResolutionStrategy?.Trim();
+        if (IsV2Name(strategy))
         {
-            return null;
+            return true;
         }
 
-        var baseUrl = await ResolveBaseUrlAsync(cancellationToken);
-        if (string.IsNullOrWhiteSpace(baseUrl))
+        if (IsV1Name(strategy))
         {
-            return null;
+            return false;
         }
 
-        return await ResolveMpWithRetryAsync(baseUrl, request, cancellationToken);
+        return IsV2Name(request.Source);
     }
 
-    private async Task<MpPlayResult?> ResolveMpWithRetryAsync(
+    private static bool IsV2Name(string? value) =>
+        string.Equals(value, "v2", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(value, "mp", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsV1Name(string? value) =>
+        string.Equals(value, "v1", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(value, "fb", StringComparison.OrdinalIgnoreCase);
+
+    private async Task<PlayResult?> ResolveOnEndpointAsync(
         string baseUrl,
-        MpPlayRequest request,
+        Func<string, CancellationToken, Task<PlayResult?>> call,
         CancellationToken cancellationToken)
     {
-        var result = await CallMpEndpointAsync(baseUrl, request, cancellationToken);
+        var result = await call(baseUrl, cancellationToken);
         if (result != null)
         {
             return result;
         }
 
         InvalidateDiscoveryCache();
-        var retryBase = await ResolveBaseUrlAsync(cancellationToken);
-        if (string.IsNullOrWhiteSpace(retryBase))
+        var refreshed = await ResolveBaseUrlAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(refreshed))
         {
             return null;
         }
 
-        return await CallMpEndpointAsync(retryBase, request, cancellationToken);
+        return await call(refreshed, cancellationToken);
+    }
+
+    public async Task<bool> SupportsV2ChromeAsync(CancellationToken cancellationToken = default)
+    {
+        await RefreshCapabilitiesIfNeededAsync(cancellationToken);
+        return DiscoveryCapabilities.SupportsV2Chrome(_cachedCapabilities);
     }
 
     private async Task<bool> CheckHealthAsync(string baseUrl, CancellationToken cancellationToken)
@@ -253,38 +241,6 @@ public sealed class LocalServicePlayClient
         return null;
     }
 
-    private async Task<MpPlayResult?> CallMpEndpointAsync(
-        string baseUrl,
-        MpPlayRequest request,
-        CancellationToken cancellationToken)
-    {
-        var url = $"{baseUrl.TrimEnd('/')}/mp";
-        try
-        {
-            var json = JsonSerializer.Serialize(request, JsonOptions);
-            using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
-            using var response = await _httpClient.PostAsync(url, content, cancellationToken);
-            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            var parsed = JsonSerializer.Deserialize<MpPlayResult>(body, JsonOptions);
-            if (!response.IsSuccessStatusCode)
-            {
-                return new MpPlayResult
-                {
-                    Error = parsed?.Error ?? $"Local service returned HTTP {(int)response.StatusCode}",
-                    Timings = parsed?.Timings,
-                    Streams = parsed?.Streams,
-                    Browser = parsed?.Browser
-                };
-            }
-
-            return parsed;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     private async Task<PlayResult?> CallPlayEndpointAsync(
         string baseUrl,
         PlayRequest request,
@@ -317,6 +273,183 @@ public sealed class LocalServicePlayClient
         {
             return null;
         }
+    }
+
+    private async Task<PlayResult?> CallV2EndpointAsync(
+        string baseUrl,
+        PlayRequest request,
+        CancellationToken cancellationToken)
+    {
+        var path = $"{baseUrl.TrimEnd('/')}/v2";
+        var payload = JsonSerializer.Serialize(new
+        {
+            pageUrl = request.PageUrl,
+            stream = string.IsNullOrWhiteSpace(request.StreamName) ? null : request.StreamName.Trim(),
+            streamResults = true
+        });
+        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = content };
+        message.Headers.TryAddWithoutValidation("X-Vardy-Mp-Stream", "1");
+        message.Headers.Accept.ParseAdd("application/x-ndjson");
+
+        try
+        {
+            using var response = await _httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            var status = (int)response.StatusCode;
+            using var body = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            using var reader = new StreamReader(body);
+            PlayResult? playlist = null;
+            List<string>? streams = null;
+            while (true)
+            {
+                var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                var parsed = ParseV2Line(status, line);
+                if (parsed.Result.Streams is { Count: > 0 })
+                {
+                    streams = parsed.Result.Streams;
+                }
+
+                if (parsed.IsErrorEvent)
+                {
+                    parsed.Result.Streams ??= streams;
+                    return parsed.Result;
+                }
+
+                if (!string.IsNullOrWhiteSpace(parsed.Result.Url))
+                {
+                    parsed.Result.Streams ??= streams;
+                    playlist = parsed.Result;
+                }
+                else if (!response.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(parsed.Result.Error) && playlist is null)
+                {
+                    parsed.Result.Streams ??= streams;
+                    playlist = parsed.Result;
+                }
+            }
+
+            if (playlist is not null)
+            {
+                playlist.Streams ??= streams;
+                return playlist;
+            }
+
+            return new PlayResult
+            {
+                Error = response.IsSuccessStatusCode
+                    ? "no playlist event"
+                    : $"Local service returned HTTP {status}",
+                Streams = streams
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static V2Line ParseV2Line(int status, string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var type = root.TryGetProperty("type", out var typeElement) && typeElement.ValueKind == JsonValueKind.String
+                ? typeElement.GetString()
+                : null;
+            var headers = ReadStringMap(root, "requestHeaders");
+            var rewritten = ReadStringList(root, "rewrittenSegments");
+            var streams = ReadStringList(root, "streams");
+            PlayTimings? timings = null;
+            if (root.TryGetProperty("timings", out var timingsElement) && timingsElement.ValueKind == JsonValueKind.Object)
+            {
+                timings = new PlayTimings
+                {
+                    Start = timingsElement.TryGetProperty("start", out var start) && start.TryGetInt64(out var startValue) ? startValue : 0,
+                    Total = timingsElement.TryGetProperty("total", out var total) && total.TryGetInt64(out var totalValue) ? totalValue : 0
+                };
+            }
+
+            var error = root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind == JsonValueKind.String
+                ? errorElement.GetString()
+                : null;
+            var isError = string.Equals(type, "error", StringComparison.OrdinalIgnoreCase);
+            if (isError && string.IsNullOrWhiteSpace(error))
+            {
+                error = $"Local service returned HTTP {status}";
+            }
+
+            return new V2Line(
+                isError,
+                new PlayResult
+                {
+                    Url = root.TryGetProperty("url", out var url) && url.ValueKind == JsonValueKind.String ? url.GetString() : null,
+                    Error = error,
+                    RequestHeaders = headers,
+                    RewrittenSegments = rewritten,
+                    Streams = streams,
+                    Timings = timings
+                });
+        }
+        catch (JsonException)
+        {
+            return new V2Line(false, new PlayResult { Error = $"Local service returned HTTP {status}" });
+        }
+    }
+
+    private static Dictionary<string, string>? ReadStringMap(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out var element) || element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in element.EnumerateObject())
+        {
+            if (property.Value.ValueKind == JsonValueKind.String)
+            {
+                map[property.Name] = property.Value.GetString() ?? "";
+            }
+        }
+
+        return map.Count == 0 ? null : map;
+    }
+
+    private static List<string>? ReadStringList(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out var element) || element.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var values = element.EnumerateArray()
+            .Select(item => item.ValueKind == JsonValueKind.String ? item.GetString() : null)
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value!)
+            .ToList();
+        return values.Count == 0 ? null : values;
+    }
+
+    private readonly struct V2Line
+    {
+        public V2Line(bool isErrorEvent, PlayResult result)
+        {
+            IsErrorEvent = isErrorEvent;
+            Result = result;
+        }
+
+        public bool IsErrorEvent { get; }
+        public PlayResult Result { get; }
     }
 
     private async Task<string?> ResolveBaseUrlAsync(CancellationToken cancellationToken)

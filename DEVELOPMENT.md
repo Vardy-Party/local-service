@@ -5,9 +5,9 @@
 - **.NET 11 SDK** (11.0.100 or a later 11.0 feature band). The root `global.json` pins it, and CI reads the same file via `actions/setup-dotnet` `global-json-file`, so a machine that only has SDK 10 gets a clear "install SDK 11" error.
 - **PowerShell** (`pwsh` or Windows PowerShell for Windows)
 - Git
-- **Google Chrome** if you will exercise `POST /mp` (V2/MP). Playwright Chromium is not enough for those pages.
+- **Google Chrome** if you will exercise `POST /v2`. Playwright Chromium is not enough for those pages.
 
-V2/MP local bring-up (headed Chrome, `curl`, chip list, what the client can GET): **[docs/MP_CHROME.md](docs/MP_CHROME.md)**. Protocol vs `GET /play`: **[docs/MP_PROTOCOL.md](docs/MP_PROTOCOL.md)**.
+V2 local bring-up (headed Chrome, `curl`, chip list, what the client can GET): **[docs/V2_CHROME.md](docs/V2_CHROME.md)**. Protocol vs `GET /play`: **[docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md)**.
 
 ## Quick Start
 
@@ -16,23 +16,14 @@ V2/MP local bring-up (headed Chrome, `curl`, chip list, what the client can GET)
 ```bash
 git clone https://github.com/Vardy-Party/local-service.git
 cd local-service
-# Authenticate to GitHub Packages for VardyParty.* strategy NuGets (from Strategies).
-# CI uses repo secrets NUGET_GITHUB_TOKEN + NUGET_GITHUB_USERNAME (read:packages PAT).
-# Locally put the same keys in .env (see .env.example), then:
-#   pwsh ./scripts/ensure-github-packages-auth.ps1
-# Credentials must use source key github-vardy-party (NuGet.config <clear /> drops differently named user sources).
-# Optional: pack Strategies to ../Strategies/artifacts/nuget — run-from-source.ps1 adds that via RestoreAdditionalProjectSources.
 dotnet restore VardyParty.LocalService.slnx
 ```
 
-#### Testing unreleased Strategies packages
+The projects in `VardyParty.LocalService.slnx` restore from nuget.org. The host does not `PackageReference` strategy plugins. A release copies those plugin DLLs next to the host from the versions in [packaging/strategy-plugins.json](packaging/strategy-plugins.json).
 
-The committed `NuGet.config` lists only nuget.org and the GitHub Packages feed, so every committed `<PackageReference>` pin must be a version that is actually published. CI restores from a clean checkout and fails otherwise. Pin only versions that Strategies' `publish-nugets` job pushed. The **Update Strategies packages** workflow does this for you (README, "Strategies package auto-update").
+#### Local NuGet.config for probes
 
-To try a locally packed Strategies build without committing a pin to it, opt in per shell. Either:
-
-- run `pwsh ./scripts/run-from-source.ps1`, which adds `../Strategies/artifacts/nuget` with `RestoreAdditionalProjectSources`; or
-- create a git-ignored `NuGet.local.config` next to `NuGet.config` and restore with it explicitly:
+Probe projects that are not in the solution still pin Strategies packages (`VardyParty.LocalService.V1.Scrape` and similar). Those pins must be versions already on the GitHub Packages feed. To restore one of those projects, authenticate that feed (`github-vardy-party` in `NuGet.config`) or add a local feed:
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -47,11 +38,10 @@ To try a locally packed Strategies build without committing a pin to it, opt in 
 ```
 
 ```powershell
-dotnet restore VardyParty.LocalService.slnx --configfile NuGet.local.config
-dotnet build VardyParty.LocalService.slnx --no-restore
+dotnet restore VardyParty.LocalService.MpHttpProbe/VardyParty.LocalService.MpHttpProbe.csproj --configfile NuGet.local.config
 ```
 
-The offline release script (`scripts/build-local-release.ps1`) already passes `local-nuget` explicitly with `/p:RestoreAdditionalProjectSources=…`, so it doesn't need the committed source. Before you commit a csproj, revert any pin that points at a local-only version.
+The previous host instructions for an **Update Strategies packages** workflow no longer apply. This host does not take those package references. Before you commit a probe csproj, revert any pin that points at a local-only version.
 
 ### 2. Build
 
@@ -173,12 +163,11 @@ dotnet test VardyParty.LocalService.slnx -c Debug --filter "MethodName"
 
 ## Project Structure
 
-- **VardyParty.LocalService** – Thin host: PackageReferences scrape plugins + registers `AddV1ScrapePlugin` / `AddV2ScrapePlugin`
+- **VardyParty.LocalService** – Thin host. It loads strategy plugin DLLs copied beside the executable (see [packaging/strategy-plugins.json](packaging/strategy-plugins.json)). It does not `PackageReference` those plugins.
 - **VardyParty.LocalService.Client** – NuGet client library for connecting to the service
 
 Portable strategy packages (`Abstractions` / `V1` / `V2` / `V1.Scrape` / `V2.Scrape`) are published from
-[Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies) to GitHub Packages. Restore uses `NuGet.config`
-(`github-vardy-party` + optional `../Strategies/artifacts/nuget` local feed).
+[Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies). The private release copies the plugin DLLs next to this host. They are not restored as host package references.
 - **scripts/** – Installation/management scripts for Windows, Linux, macOS
 
 ## Configuration
@@ -191,7 +180,7 @@ The service reads configuration from `appsettings.json` and platform-specific ov
 
 ### Auth0 (required)
 
-LocalService validates the same Auth0 access tokens the Client already sends on `/play` and `/mp`
+LocalService validates the same Auth0 access tokens the Client already sends on `/play` and `/v2`
 (via `Auth0ApiTokenHandler`). `/health` stays anonymous for LAN discovery.
 
 | Setting | Purpose |
@@ -246,9 +235,7 @@ Without Domain/Audience the host refuses to start (except `Testing` with auth by
 
 ### Release packaging (MSIX / Snap / macOS)
 
-`Main Packaging` merges Auth0 into `VardyParty.LocalService/appsettings.json` **before**
-`dotnet publish` (same approach as Client CD). Values come from Actions secrets — never
-commit real Domain/Audience to source.
+Installer packaging, Auth0 injection, and signing run in M3U8-resolver from the published host packages and the Strategies packages. This repo does not hold those secrets and does not create the GitHub Release. Values are applied to the published `appsettings.json` at release time — never commit real Domain/Audience to source.
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -268,7 +255,7 @@ copy .env.example .env   # fill Auth0 (+ scrape-health hosts + optional signing 
 pwsh scripts/sync-github-secrets-from-env.ps1
 ```
 
-Then re-run **Main Packaging**.
+Then run **Release from public runtime** on M3U8-resolver.
 
 ### Local from-source Auth0
 
@@ -280,7 +267,7 @@ scrape-health allowlist) in this order:
 3. LocalService user-secrets (`vardyparty-localservice-auth0`) when Domain/Audience are still missing
 4. Optional `VardyParty.LocalService/appsettings.Local.json` (see `appsettings.Local.json.example`)
 
-Values must match the Client tenant/audience or `/play` and `/mp` return 401/403 while
+Values must match the Client tenant/audience or `/play` and `/v2` return 401/403 while
 `/health` and UDP discovery still succeed.
 
 Which local install/publish entrypoints inject Auth0 into `appsettings.json` (via
@@ -299,7 +286,7 @@ Offline local release (Actions paused): `pwsh ./scripts/build-local-release.ps1`
 Builds and publishes:
 - Strategies NuGet → GitHub Packages (`dotnet nuget push`; PAT needs `write:packages`)
 - LocalService Windows MSIX + Pi arm64 snap → R2 `vardyparty-installers` **and** a
-  GitHub Release on this repo
+  GitHub Release on M3U8-resolver
 - Client Windows MSIX + Android APK → GitHub Release on Client (`/releases/latest`)
   + R2 `client-release-latest.json` snapshot
 
@@ -311,7 +298,7 @@ Needs siblings `Strategies`, `VardyParty-Client`, `VardyParty-API` (for `wrangle
 Windows SDK, WSL+snapcraft for Pi (`-SkipPi` to skip), `.env` Auth0 +
 `NUGET_GITHUB_TOKEN`, Client `certs/vardyparty.pfx`. Outputs under
 `artifacts/local-release/<timestamp>/`. When Actions returns, official CD with a
-higher version supersedes Client latest; re-run Main Packaging for R2 helpers.
+higher version supersedes Client latest; re-run the M3U8-resolver release for R2 helpers.
 (`build-release-msix-pair.ps1` forwards here.)
 
 ## Troubleshooting
@@ -405,33 +392,25 @@ netstat -ano | findstr :PORT_NUMBER
 
 See [README.md](./README.md) for service installation on production systems.
 
-For release packaging, see [ci.yml](.github/workflows/ci.yml) and [main-packaging.yml](.github/workflows/main-packaging.yml).
+This repo does not build installers. CI is [ci.yml](.github/workflows/ci.yml). Host packages are [publish-runtime-nugets.yml](.github/workflows/publish-runtime-nugets.yml). Installer releases are cut from those packages in M3U8-resolver.
 
-## Versioning and GitHub Releases
+## Versioning
 
 **Source of truth:** `<Version>` in `VardyParty.LocalService/VardyParty.LocalService.csproj`.
-Installer pipelines (MSIX / Snap stamp / release tag) all read that value. Do not bump it in feature PRs unless you intentionally want a minor/major jump.
+The runtime NuGet version is that value. This repo does not create a GitHub Release.
 
-**Ship a new version number (same idea as Client “Bump Display Version”):**
+**Ship a new version number:**
 
 1. Actions → **Bump Display Version** → Run workflow on `main` → choose major / minor / **patch**.
-2. The workflow bumps the csproj and `snap/snapcraft.yaml` and pushes straight to `main` (no PR — Actions cannot create PRs with the default token). That push runs **CI**, which starts **Main Packaging** via `workflow_run` (do not also dispatch packaging by hand — that cancels/duplicates the run).
-3. Packaging creates GitHub Release `v{Version}`. When the tag is **new**, it then auto-bumps patch on `main` with `[skip ci]` for the *next* cycle.
-4. If the current Version already has a tag, Main Packaging **soft-skips** (green, no packages). Run Bump Display Version first when you need a new number on the download page.
+2. The workflow bumps the csproj and `snap/snapcraft.yaml` and pushes straight to `main`. Branch protection on this repo rejects that direct push, so land the version change through a pull request when the push is blocked.
+3. CI on `main` builds and tests. **Publish runtime NuGets** then pushes `VardyParty.LocalService.Runtime.<rid>`.
 
-**Scheme (product merges while Version is already ahead of the latest tag):**
-
-1. Merge a PR to `main` → CI runs → on success, Main Packaging builds Windows/Linux/macOS installers.
-2. The `Create GitHub Release` job attaches those artifacts to a GitHub Release tagged `v{Version}` (e.g. `v1.0.6`).
-3. If that tag did not already exist, the same job bumps the **patch** (`1.0.6` → `1.0.7`), updates `snap/snapcraft.yaml` to match, and pushes a commit whose message includes the skip-ci directive to `main` so the next merge releases the next number (no double-bump on packaging re-runs).
-
-> **Caution:** Do not put the bracketed skip-ci token in PR titles, PR bodies, or squash/merge commit messages. If that token appears in any commit message on a push, GitHub skips **all** Actions for the push — CI never runs, and Main Packaging (triggered after CI) never starts. Only the automated post-release bump commit should use that token.
+> **Caution:** Do not put the bracketed skip-ci token in PR titles, PR bodies, or squash/merge commit messages. If that token appears in any commit message on a push, GitHub skips **all** Actions for the push.
 
 
-`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.0 targets `net11.0` and `netstandard2.1`.
+`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.1 targets `net11.0` and `netstandard2.1`. The public local-service repository does not push that package; the workflow only pushes when it runs as `Vardy-Party/M3U8-resolver`.
 
 **One-time setup**
 
-- Workflow `permissions.contents: write` (already set in Main Packaging and Bump Display Version) so `GITHUB_TOKEN` can create tags/releases and push bump commits to `main`.
-- If `main` is branch-protected, allow `github-actions[bot]` (or a PAT stored as a secret and used for checkout/push) to push version-bump commits.
-- Optional: create tag `v1.0.6` manually only if you need a historical Release before the next packaging run; otherwise the first successful Main Packaging after merge creates it.
+- **Publish runtime NuGets** uses `permissions.packages: write` so `GITHUB_TOKEN` can push `VardyParty.LocalService.Runtime.<rid>`. The host project does not restore strategy plugins, so that job does not need a `read:packages` token for host `PackageReference`s. Strategy plugin assemblies are copied beside the host later and are not included in the published nupkg.
+- Workflow `permissions.packages: write` on **Publish runtime NuGets** so `GITHUB_TOKEN` can push the host packages. This repo does not create tags or GitHub Releases.

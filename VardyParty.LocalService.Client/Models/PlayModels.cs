@@ -1,5 +1,3 @@
-using VardyParty.LocalService.Abstractions.Models;
-
 namespace VardyParty.LocalService.Client.Models;
 
 public sealed class PlayResult
@@ -10,13 +8,13 @@ public sealed class PlayResult
     public PlayTimings? Timings { get; set; }
 
     /// <summary>
-    /// V2/MP rewritten segment URLs when <see cref="LocalServicePlayClient.ResolveAsync"/>
-    /// routes through <c>POST /mp</c>. Empty/null for V1 <c>/play</c> responses.
+    /// V2 rewritten segment URLs when <see cref="LocalServicePlayClient.ResolveAsync"/>
+    /// routes through <c>POST /v2</c>. Empty/null for V1 <c>/play</c> responses.
     /// </summary>
     public List<string>? RewrittenSegments { get; set; }
 
     /// <summary>
-    /// V2/MP chip/stream labels when routed through <c>POST /mp</c>.
+    /// V2 chip/stream labels when routed through <c>POST /v2</c>.
     /// </summary>
     public List<string>? Streams { get; set; }
 }
@@ -31,12 +29,19 @@ public sealed class PlayRequest
     public string? StreamName { get; set; }
 
     /// <summary>
-    /// Catalog <c>resolutionStrategy</c> (<c>v1</c> / <c>v2</c>). Drives <c>/play</c> vs <c>/mp</c>.
+    /// Catalog <c>resolutionStrategy</c> (<c>v1</c> / <c>v2</c>). Drives <c>GET /play</c> vs <c>POST /v2</c>.
     /// </summary>
     public string? ResolutionStrategy { get; set; }
 
     /// <summary>
     /// Catalog <c>source</c> (<c>fb</c> / <c>mp</c>) when strategy is omitted.
+    /// <c>mp</c> selects <c>POST /v2</c>.
     /// </summary>
     public string? Source { get; set; }
+}
+
+public sealed class PlayTimings
+{
+    public long Start { get; set; }
+    public long Total { get; set; }
 }

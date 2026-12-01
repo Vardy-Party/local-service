@@ -3,9 +3,9 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 
-// Wire-identical to VardyParty.Streaming LocalLanPlayService POST /mp:
+// Wire-identical to VardyParty.Streaming LocalLanPlayService POST /v2:
 //   streamResults=true, X-Vardy-Mp-Stream: 1, Accept: application/x-ndjson
-// then print each NDJSON line with timings, and simulate MpHarvestSession waits
+// then print each NDJSON line with timings, and simulate V2HarvestSession waits
 // (first unlabeled chip vs named siblings that need rewritten samples).
 
 if (args.Length == 0 || args[0] is "-h" or "--help")
@@ -67,7 +67,7 @@ if (string.IsNullOrWhiteSpace(token))
     return 1;
 }
 
-var mpUrl = $"{baseUrl.TrimEnd('/')}/mp";
+var mpUrl = $"{baseUrl.TrimEnd('/')}/v2";
 var payload = JsonSerializer.Serialize(new
 {
     pageUrl,
@@ -184,10 +184,10 @@ using (response)
         var delta = at - previousAt;
         previousAt = at;
 
-        MpLine? ev;
+        V2Line? ev;
         try
         {
-            ev = JsonSerializer.Deserialize<MpLine>(line, jsonOpts);
+            ev = JsonSerializer.Deserialize<V2Line>(line, jsonOpts);
         }
         catch (JsonException ex)
         {
@@ -507,7 +507,7 @@ static void PrintHelp()
 {
     Console.WriteLine(
         """
-        Stream POST /mp NDJSON the same way LocalLanPlayService does (not the
+        Stream POST /v2 NDJSON the same way LocalLanPlayService does (not the
         one-shot JSON LocalService.Client path).
 
         Usage:
@@ -534,7 +534,7 @@ static void PrintHelp()
         """);
 }
 
-sealed class MpLine
+sealed class V2Line
 {
     public string Type { get; set; } = "";
     public int? StatusCode { get; set; }
