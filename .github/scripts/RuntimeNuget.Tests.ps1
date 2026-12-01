@@ -24,6 +24,42 @@ BeforeAll {
         $deps | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding utf8
         return $path
     }
+
+    function Get-ZipEntryText {
+        param(
+            [Parameter(Mandatory)][IO.Compression.ZipArchive]$Zip,
+            [Parameter(Mandatory)][string]$EntryName
+        )
+        $entry = $Zip.GetEntry($EntryName)
+        $entry | Should -Not -BeNullOrEmpty -Because "nupkg must contain '$EntryName'"
+        $stream = $entry.Open()
+        try {
+            $reader = New-Object IO.StreamReader($stream)
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        finally { $stream.Dispose() }
+    }
+
+    function New-MinimalPublishDir {
+        param(
+            [Parameter(Mandatory)][string]$Dir,
+            [string]$Version = '1.1.32'
+        )
+        $deps = @{
+            targets   = @{
+                '.NETCoreApp,Version=v11.0/win-x64' = @{
+                    "VardyParty.LocalService/$Version" = @{
+                        runtime = @{ 'VardyParty.LocalService.dll' = @{} }
+                    }
+                }
+            }
+            libraries = @{
+                "VardyParty.LocalService/$Version" = @{ type = 'project' }
+            }
+        }
+        $deps | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Dir 'VardyParty.LocalService.deps.json') -Encoding utf8
+        [IO.File]::WriteAllBytes((Join-Path $Dir 'VardyParty.LocalService.dll'), [byte[]](1, 2, 3))
+    }
 }
 
 Describe 'Strategy plugins stay out of the public runtime nupkg' {
@@ -42,6 +78,7 @@ Describe 'Strategy plugins stay out of the public runtime nupkg' {
     It 'removes the plugin DLL and packs a nupkg without it' {
         $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
         New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = $null
         try {
             New-FixtureDeps $dir | Out-Null
             [IO.File]::WriteAllBytes((Join-Path $dir 'VardyParty.LocalService.dll'), [byte[]](1, 2, 3))
@@ -63,10 +100,17 @@ Describe 'Strategy plugins stay out of the public runtime nupkg' {
             $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
             try {
                 $names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+                $readmeText = Get-ZipEntryText -Zip $zip -EntryName 'README.md'
+                $nuspecText = Get-ZipEntryText -Zip $zip -EntryName 'VardyParty.LocalService.Runtime.win-x64.nuspec'
             }
             finally { $zip.Dispose() }
             $names | Should -Contain 'tools/publish/VardyParty.LocalService.dll'
             $names | Should -Not -Contain 'tools/publish/VardyParty.LocalService.V1.dll'
+            $names | Should -Contain 'README.md'
+            $readmeText | Should -Match '\*\*Version:\*\* 1\.1\.30'
+            $readmeText | Should -Match 'Not an end-user installer'
+            $readmeText | Should -Not -Match 'install-service-windows'
+            $nuspecText | Should -Match '<readme>README\.md</readme>'
 
             $restored = Join-Path $dir 'restored'
             Expand-RuntimeNupkg -Nupkg $nupkg -Destination $restored
@@ -92,26 +136,100 @@ Describe 'Strategy plugins stay out of the public runtime nupkg' {
     }
 }
 
+Describe 'Runtime package README' {
+    It 'embeds version and changelog without install steps' {
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = $null
+        $changelog = Join-Path $dir 'changelog.md'
+        try {
+            New-MinimalPublishDir -Dir $dir -Version '1.1.32'
+            Set-Content -LiteralPath $changelog -Value "## Changelog`r`n`r`n- **1.1.32** — Package README only." -Encoding utf8
+
+            $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("readme-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+            New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.linux-x64' -Version '1.1.32' -OutputPath $nupkg -ChangelogPath $changelog
+
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
+            try {
+                $text = Get-ZipEntryText -Zip $zip -EntryName 'README.md'
+            }
+            finally { $zip.Dispose() }
+
+            $text | Should -Match '# VardyParty\.LocalService\.Runtime\.linux-x64'
+            $text | Should -Match '\*\*Version:\*\* 1\.1\.32'
+            $text | Should -Match 'RID .linux-x64.'
+            $text | Should -Match 'Consume into an installer'
+            $text | Should -Match 'tools/publish/'
+            $text | Should -Match '## Changelog'
+            $text | Should -Match '1\.1\.32'
+            $text | Should -Not -Match 'Install as a background service'
+            $text | Should -Not -Match 'install-service-windows'
+            $text | Should -Not -Match 'dotnet add package'
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            if ($nupkg) { Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'resolves packaging/RUNTIME_CHANGELOG.md when ChangelogPath is omitted' {
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = $null
+        try {
+            New-MinimalPublishDir -Dir $dir -Version '1.1.32'
+
+            $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("readme-default-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+            New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.osx-x64' -Version '1.1.32' -OutputPath $nupkg
+
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
+            try {
+                $text = Get-ZipEntryText -Zip $zip -EntryName 'README.md'
+            }
+            finally { $zip.Dispose() }
+
+            $text | Should -Match 'Package README: consume-into-installer guidance \+ changelog'
+            $text | Should -Match '\*\*Unreleased\*\*'
+            $text | Should -Match '\*\*1\.1\.31\*\*'
+            $text | Should -Match 'M3U8-resolver release'
+            $text | Should -Match 'Consume into an installer'
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            if ($nupkg) { Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'throws when an explicit ChangelogPath is missing' {
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = $null
+        try {
+            New-MinimalPublishDir -Dir $dir -Version '1.1.32'
+            $missing = Join-Path $dir 'does-not-exist.md'
+            $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("readme-missing-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+            {
+                New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.linux-x64' -Version '1.1.32' -OutputPath $nupkg -ChangelogPath $missing
+            } | Should -Throw -ExpectedMessage '*Runtime changelog not found*'
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            if ($nupkg -and (Test-Path -LiteralPath $nupkg)) {
+                Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
 Describe 'A publish with no strategy packages' {
     It 'removes nothing and packs the host DLL' {
         $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
         New-Item -ItemType Directory -Path $dir | Out-Null
         $nupkg = $null
         try {
-            $deps = @{
-                targets   = @{
-                    '.NETCoreApp,Version=v11.0/win-x64' = @{
-                        'VardyParty.LocalService/1.1.30' = @{
-                            runtime = @{ 'VardyParty.LocalService.dll' = @{} }
-                        }
-                    }
-                }
-                libraries = @{
-                    'VardyParty.LocalService/1.1.30' = @{ type = 'project' }
-                }
-            }
-            $deps | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $dir 'VardyParty.LocalService.deps.json') -Encoding utf8
-            [IO.File]::WriteAllBytes((Join-Path $dir 'VardyParty.LocalService.dll'), [byte[]](1, 2, 3))
+            New-MinimalPublishDir -Dir $dir -Version '1.1.30'
 
             $removed = @(Remove-StrategyPluginAssemblies -PublishDir $dir)
             $removed | Should -BeNullOrEmpty

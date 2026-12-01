@@ -390,20 +390,18 @@ netstat -ano | findstr :PORT_NUMBER
 
 ## Contributing
 
-See [README.md](./README.md) for service installation on production systems.
+See [README.md](./README.md) for how Runtime packages are consumed into installers. Production installers are not built or released from this repo.
 
 This repo does not build installers. CI is [ci.yml](.github/workflows/ci.yml). Host packages are [publish-runtime-nugets.yml](.github/workflows/publish-runtime-nugets.yml). Installer releases are cut from those packages in M3U8-resolver.
 
 ## Versioning
 
-**Source of truth:** `<Version>` in `VardyParty.LocalService/VardyParty.LocalService.csproj`.
-The runtime NuGet version is that value. This repo does not create a GitHub Release.
+**Stored in:** `<Version>` in `VardyParty.LocalService/VardyParty.LocalService.csproj` (kept in sync with `snap/snapcraft.yaml`).
+The Runtime NuGet version is that value. This repo does **not** cut GitHub Releases and does **not** own the bump decision.
 
-**Ship a new version number:**
+**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / Strategies pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages.
 
-1. Actions → **Bump Display Version** → Run workflow on `main` → choose major / minor / **patch**.
-2. The workflow bumps the csproj and `snap/snapcraft.yaml` and pushes straight to `main`. Branch protection on this repo rejects that direct push, so land the version change through a pull request when the push is blocked.
-3. CI on `main` builds and tests. **Publish runtime NuGets** then pushes `VardyParty.LocalService.Runtime.<rid>`.
+When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets** pushes the new host packages (`--skip-duplicate`, so an unchanged version will not overwrite an existing feed entry).
 
 > **Caution:** Do not put the bracketed skip-ci token in PR titles, PR bodies, or squash/merge commit messages. If that token appears in any commit message on a push, GitHub skips **all** Actions for the push.
 
