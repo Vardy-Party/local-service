@@ -1,8 +1,9 @@
 ## Changelog
 
-Version numbers are cut by the private M3U8-resolver release (it bumps `<Version>` here when shipping). Do not bump host version in product PRs on this repo.
+Version numbers are cut by the private M3U8-resolver release (it bumps `<Version>` here when shipping). Do not bump host version in product PRs on this repo. The one exception is 1.1.32, bumped by hand in this repo to publish all four RIDs for the first time; M3U8-resolver's next patch bump starts from 1.1.32.
 
-- **Unreleased** — Package README: consume-into-installer guidance + changelog (no service install steps).
-- **Unreleased** — New `Playwright:InstallBrowserOnStartup` setting (default `true`); set `false` to skip the first-run Chromium install.
+- **1.1.32** — First release published for all four RIDs (`win-x64`, `linux-x64`, `linux-arm64`, `osx-x64`); 1.1.31 was `win-x64` only.
+- **1.1.32** — Package README: consume-into-installer guidance + changelog (no service install steps).
+- **1.1.32** — New `Playwright:InstallBrowserOnStartup` setting (default `true`); set `false` to skip the first-run Chromium install.
 - **1.1.31** — Public `win-x64` Runtime package published via CI.
 - **1.1.30** — First `Runtime.<rid>` host packages (plugins excluded).

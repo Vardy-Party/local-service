@@ -37,9 +37,7 @@ jobs:
           - name: Build + Test (windows-latest)
             os: windows-latest
             publish_rid: ""
-          - name: Build + Test (macos-latest)
-            os: macos-latest
-            publish_rid: ""
+          # macOS runs in the separate build-and-test-macos job (see below).
           # A different machine from ubuntu-latest. Same matrix, ARM runner.
           - name: Build + Test (ubuntu-24.04-arm)
             os: ubuntu-24.04-arm
@@ -127,6 +125,142 @@ jobs:
           if ($failed) {
             exit 1
           }
+
+  # macOS host build + test, split out of the build-and-test matrix.
+  #
+  # Hosted macOS runners are scarce: a job can sit in the queue until GitHub
+  # cancels it after 15 minutes, which blocked PR #10 and #6 although nothing was
+  # wrong with the code. Policy (enforced by the macos-build-gate job below):
+  #   - the macOS build/test RAN and FAILED  -> the gate fails (blocks the PR)
+  #   - the job timed out / was cancelled in the runner queue, or was skipped
+  #     -> the gate passes (does not block the PR)
+  # continue-on-error keeps a failed or cancelled macOS job from turning the
+  # whole workflow run red by itself; the gate is the single place that decides.
+  # The steps are a copy of the build-and-test matrix job with publish_rid empty;
+  # keep the two in sync. The check name is unchanged so existing references
+  # to "Build + Test (macos-latest)" still match.
+  build-and-test-macos:
+    name: Build + Test (macos-latest)
+    runs-on: macos-latest
+    continue-on-error: true
+    outputs:
+      # Set by the last step. Empty when the job never started (queue timeout).
+      status: ${{ steps.final.outputs.status }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Authenticate GitHub Packages (NuGet.config)
+        shell: bash
+        env:
+          NUGET_USER: ${{ secrets.NUGET_GITHUB_USERNAME }}
+          NUGET_TOKEN: ${{ secrets.NUGET_GITHUB_TOKEN }}
+        run: |
+          if [ -z "${NUGET_TOKEN}" ]; then
+            dotnet nuget disable source github-vardy-party --configfile NuGet.config
+            exit 0
+          fi
+          # Write credentials into the repo NuGet.config that restore actually uses.
+          # User-level `dotnet nuget add source` is wiped by <clear /> in NuGet.config.
+          USERNAME="${NUGET_USER:-x-access-token}"
+          dotnet nuget update source github-vardy-party \
+            --username "${USERNAME}" \
+            --password "${NUGET_TOKEN}" \
+            --store-password-in-clear-text \
+            --configfile NuGet.config
+
+      - name: Restore
+        run: dotnet restore VardyParty.LocalService.slnx
+
+      - name: Build
+        shell: pwsh
+        env:
+          PUBLISH_RID: ""
+        run: |
+          # Linux matrix legs build LocalService for that RID. The solution build
+          # also compiles InstallerBootstrapper, which is hardcoded to win-x64.
+          if ($env:PUBLISH_RID) {
+            dotnet build VardyParty.LocalService/VardyParty.LocalService.csproj -c Release -r $env:PUBLISH_RID --self-contained true
+          } else {
+            dotnet build VardyParty.LocalService.slnx -c Release --no-restore
+          }
+
+      - name: Test
+        shell: pwsh
+        env:
+          PUBLISH_RID: ""
+        run: |
+          # Only real test projects (exclude *TestClient*). Aggregate failures so a
+          # later green project cannot mask an earlier failed suite (Win/mac FS order
+          # previously hid Playwright.Tests failures behind TestClient exit 0).
+          $testProjects = Get-ChildItem -Recurse -Filter *.csproj | Where-Object {
+            $_.Name -match '\.Tests\.csproj$' -or $_.Name -match '(?<![A-Za-z])Tests?\.csproj$'
+          }
+
+          if (-not $testProjects) {
+            Write-Host 'No test projects found. Skipping tests.'
+            exit 0
+          }
+
+          $failed = $false
+          foreach ($project in $testProjects) {
+            Write-Host "Running tests in $($project.FullName)"
+            # Live Integration tests hit third-party match URLs / need browsers;
+            # keep them opt-in via Category=Integration (and RUN_LIVE_V1_SCRAPE_TESTS=1 in the Strategies repo).
+            # Linux legs did not build the test projects; let dotnet test compile them.
+            $noBuild = @()
+            if (-not $env:PUBLISH_RID) { $noBuild = @('--no-build') }
+            dotnet test $project.FullName -c Release @noBuild --verbosity normal --filter "Category!=Integration"
+            if ($LASTEXITCODE -ne 0) {
+              $failed = $true
+            }
+          }
+
+          if ($failed) {
+            exit 1
+          }
+
+      # Always runs once the job has started, so the gate can tell a real failure
+      # from a job that never ran. (Job-level continue-on-error can report the
+      # job as success to needs.*.result, so the gate also reads this output.)
+      - name: Record macOS job status
+        id: final
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: echo "status=${JOB_STATUS}" >> "$GITHUB_OUTPUT"
+
+  # Gate for the macOS job. Add "macOS build gate" (not "Build + Test
+  # (macos-latest)") to the required status checks in repo settings
+  # (Settings > Branches / Rulesets) so a real macOS failure blocks the PR
+  # while a runner-queue timeout or cancellation does not.
+  macos-build-gate:
+    name: macOS build gate
+    if: always()
+    needs: [build-and-test-macos]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fail only when the macOS build ran and failed
+        shell: bash
+        env:
+          NEEDS_RESULT: ${{ needs.build-and-test-macos.result }}
+          JOB_STATUS: ${{ needs.build-and-test-macos.outputs.status }}
+        run: |
+          echo "build-and-test-macos result='${NEEDS_RESULT}' recorded status='${JOB_STATUS}'"
+          if [ "${NEEDS_RESULT}" = "failure" ] || [ "${JOB_STATUS}" = "failure" ]; then
+            echo "::error::macOS build or tests failed."
+            exit 1
+          fi
+          # success, cancelled (queue timeout), skipped: do not block the PR.
+          echo "macOS job did not fail (success, cancelled in the runner queue, or skipped)."
 
   # Pester tests for .github/scripts (Runtime NuGet pack helpers and leftover
   # Strategies pin helpers). Linux + Windows cover path/BOM/line-ending work;
