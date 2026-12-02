@@ -65,12 +65,12 @@ if (Test-Path -LiteralPath $authScript) {
     & $authScript -RepoRoot $repoRoot | Out-Null
 }
 
-# Sibling Strategies local packs (optional) so a just-built V2.Scrape can restore before GH Packages auth works.
-$strategiesLocal = Join-Path (Split-Path $repoRoot -Parent) 'Strategies\artifacts\nuget'
+# Sibling plugins (Strategies) local packs (optional) so a just-built V2.Scrape can restore before GH Packages auth works.
+$pluginsLocal = Join-Path (Split-Path $repoRoot -Parent) 'Strategies\artifacts\nuget'
 $restoreExtra = @()
-if (Test-Path -LiteralPath $strategiesLocal) {
-    $restoreExtra += "/p:RestoreAdditionalProjectSources=$strategiesLocal"
-    Write-Host "  NuGet: also using strategies-local at $strategiesLocal" -ForegroundColor DarkGray
+if (Test-Path -LiteralPath $pluginsLocal) {
+    $restoreExtra += "/p:RestoreAdditionalProjectSources=$pluginsLocal"
+    Write-Host "  NuGet: also using plugins-local at $pluginsLocal" -ForegroundColor DarkGray
 }
 
 $runArgs = @(

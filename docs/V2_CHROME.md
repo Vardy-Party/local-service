@@ -4,7 +4,7 @@ LocalService has a **second play protocol** for **V2** match pages. **V1/FB** pa
 
 Playwright-launched Chromium sets `navigator.webdriver`. Live V2 pages then wipe the tab to `about:blank` before any `.m3u8` is requested. This path `Process.Start`s real Chrome and attaches **Network-only CDP** (not Playwright `ConnectOverCDP`). `--remote-debugging-port` would otherwise imply `--enable-automation`; `/v2` passes `--exclude-switches=enable-automation`.
 
-Read this file to run the work on a desktop. The request/response contract is in [V2_PROTOCOL.md](./V2_PROTOCOL.md). The plugin DLLs that implement the browser step are copied beside the host from [packaging/strategy-plugins.json](../packaging/strategy-plugins.json). The host project does not package-reference them.
+Read this file to run the work on a desktop. The request/response contract is in [V2_PROTOCOL.md](./V2_PROTOCOL.md). The plugin DLLs that implement the browser step are copied beside the host from [packaging/plugins.json](../packaging/plugins.json). The host project does not package-reference them.
 
 ## What you need locally
 

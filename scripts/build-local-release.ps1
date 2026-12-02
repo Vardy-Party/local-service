@@ -6,16 +6,16 @@
   Build-only: nothing is published.
 
 .DESCRIPTION
-  Run it from a ``local-service`` checkout that sits next to a ``Strategies`` checkout
+  Run it from a ``local-service`` checkout that sits next to the plugins repo checkout
   (the directory must be named exactly ``Strategies``; Linux file systems are case
-  sensitive). The script packs Strategies from that checkout into ``local-nuget/`` and
+  sensitive). The script packs plugins from that checkout into ``local-nuget/`` and
   overlays those local plugin DLLs onto the published host, so what you install is the
-  host from this checkout plus the Strategies binaries you just built.
+  host from this checkout plus the plugin binaries you just built.
 
     1. Fail-fast preflight (Auth0, snapcraft; on Windows also the PFX and Windows SDK)
     2. Patch-bump LocalService Version (+ Client ApplicationDisplayVersion on Windows)
-    3. Pack the Strategies plugins named in ``packaging/strategy-plugins.json`` into
-       ``local-nuget/`` (the Strategies checkout is not modified).
+    3. Pack the plugins named in ``packaging/plugins.json`` into
+       ``local-nuget/`` (the plugins repo checkout is not modified).
     4. Build installers with Auth0/appsettings injected; the plugin DLLs are copied
        next to the host in the win-x64 layout and in the snap payload.
     5. Write provenance.json (repo SHAs, plugin versions, artifact hashes) next to the
@@ -29,15 +29,17 @@
   This script is build-only: it never uploads to R2 or GitHub Releases and never pushes
   NuGet packages to GitHub Packages (or any feed), so it needs no write token. Public
   installer and package publishing live in CI and the M3U8-resolver release, from the
-  published Runtime + Strategies packages.
+  published Runtime + plugin packages.
 
   The LocalService / Client Version bumps are left dirty for review; commit them before
   the M3U8-resolver release so the tag points at the same versions.
 
-.PARAMETER SkipStrategiesPack
-  Do not pack Strategies. The plugins then come from the newest earlier pack in
+  The old switch names -StrategiesRepo and -SkipStrategiesPack are kept as aliases.
+
+.PARAMETER SkipPluginsPack
+  Do not pack plugins. The plugins then come from the newest earlier pack in
   `local-nuget/`, else from the GitHub Packages feed at the version in
-  `packaging/strategy-plugins.json` (a read-only download that needs a token with
+  `packaging/plugins.json` (a read-only download that needs a token with
   `read:packages` in `NUGET_GITHUB_TOKEN`).
 
 .PARAMETER SkipSnap
@@ -65,23 +67,25 @@
   pwsh ./scripts/build-local-release.ps1
 
 .EXAMPLE
-  # Windows: all installers, Strategies packed from ../Strategies
+  # Windows: all installers, plugins packed from ../Strategies
   pwsh ./scripts/build-local-release.ps1
 
 .EXAMPLE
   # Resume after the Windows MSIX already succeeded (retry snap -> Client)
-  pwsh ./scripts/build-local-release.ps1 -SkipVersionBump -SkipStrategiesPack -SkipLocalServiceWindows
+  pwsh ./scripts/build-local-release.ps1 -SkipVersionBump -SkipPluginsPack -SkipLocalServiceWindows
 #>
 [CmdletBinding()]
 param(
     [string]$ClientRepo = '',
-    [string]$StrategiesRepo = '',
+    [Alias('StrategiesRepo')]
+    [string]$PluginsRepo = '',
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [switch]$SkipClient,
     [switch]$SkipLocalService,
     [switch]$SkipLocalServiceWindows,
-    [switch]$SkipStrategiesPack,
+    [Alias('SkipStrategiesPack')]
+    [switch]$SkipPluginsPack,
     [switch]$SkipVersionBump,
     [Alias('SkipPi')]
     [switch]$SkipSnap,
@@ -143,10 +147,10 @@ function Resolve-SiblingRepo([string]$explicit, [string[]]$candidates) {
     throw "Could not find sibling repo among: $($candidates -join ', '). Pass an explicit path."
 }
 
-# The host does not PackageReference the Strategies plugins. The plugin ids come from
-# packaging/strategy-plugins.json, the same manifest scripts/install-published-runtime.ps1
+# The host does not PackageReference the plugins. The plugin ids come from
+# packaging/plugins.json, the same manifest scripts/install-published-runtime.ps1
 # reads, and their lib DLLs are copied next to the published host.
-$pluginManifestPath = Join-Path $repoRoot 'packaging/strategy-plugins.json'
+$pluginManifestPath = Join-Path $repoRoot 'packaging/plugins.json'
 
 # RuntimeNuget.ps1 turns on strict mode for the scope it is dot-sourced into. This
 # script is not strict-mode clean, so switch it back off after loading the helpers
@@ -154,9 +158,9 @@ $pluginManifestPath = Join-Path $repoRoot 'packaging/strategy-plugins.json'
 . (Join-Path $repoRoot '.github/scripts/RuntimeNuget.ps1')
 Set-StrictMode -Off
 
-function Get-StrategyPluginManifest {
+function Get-PluginManifest {
     $plugins = @(Get-Content -LiteralPath $pluginManifestPath -Raw | ConvertFrom-Json)
-    if ($plugins.Count -eq 0) { throw "No strategy plugins listed in $pluginManifestPath." }
+    if ($plugins.Count -eq 0) { throw "No plugins listed in $pluginManifestPath." }
     return $plugins
 }
 
@@ -176,11 +180,11 @@ function Find-PriorLocalNupkg([string]$packageId) {
     return @($candidates | Sort-Object Sort -Descending | Select-Object -First 1 -ExpandProperty File)[0]
 }
 
-function Add-LocalStrategyPlugins {
+function Add-LocalPlugins {
     <#
       Copies the plugin lib DLLs next to a freshly published host. Source per plugin:
-        1. the pack built from the sibling Strategies checkout in this run
-        2. with -SkipStrategiesPack, the newest earlier pack in local-nuget
+        1. the pack built from the sibling plugins checkout in this run
+        2. with -SkipPluginsPack, the newest earlier pack in local-nuget
         3. otherwise the manifest version from the GitHub Packages feed
            (needs NUGET_GITHUB_TOKEN with read:packages)
       Returns the "id version (source)" lines that were shipped.
@@ -190,16 +194,16 @@ function Add-LocalStrategyPlugins {
     $shipped = [System.Collections.Generic.List[string]]::new()
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ("vp-plugins-" + [guid]::NewGuid().ToString('n'))
     try {
-        foreach ($plugin in Get-StrategyPluginManifest) {
+        foreach ($plugin in Get-PluginManifest) {
             $nupkg = $null
             $source = $null
             $version = $plugin.version
-            if ($builtStrategyNupkgs.ContainsKey($plugin.id)) {
-                $nupkg = $builtStrategyNupkgs[$plugin.id]
-                $version = $publishedStrategyVersions[$plugin.id]
-                $source = 'built from Strategies checkout'
+            if ($builtPluginNupkgs.ContainsKey($plugin.id)) {
+                $nupkg = $builtPluginNupkgs[$plugin.id]
+                $version = $publishedPluginVersions[$plugin.id]
+                $source = 'built from plugins checkout'
             }
-            elseif ($SkipStrategiesPack -and ($prior = Find-PriorLocalNupkg $plugin.id)) {
+            elseif ($SkipPluginsPack -and ($prior = Find-PriorLocalNupkg $plugin.id)) {
                 $nupkg = $prior.FullName
                 $version = $prior.BaseName.Substring($plugin.id.Length + 1)
                 $source = 'prior local-nuget pack'
@@ -208,7 +212,7 @@ function Add-LocalStrategyPlugins {
                 $token = $env:NUGET_GITHUB_TOKEN
                 if ([string]::IsNullOrWhiteSpace($token)) { $token = Get-DotEnvValue $envFile 'NUGET_GITHUB_TOKEN' }
                 if ([string]::IsNullOrWhiteSpace($token)) {
-                    throw "No local pack for $($plugin.id) and no NUGET_GITHUB_TOKEN (read:packages) to fetch $($plugin.version) from the feed. Run without -SkipStrategiesPack so it is packed from the Strategies checkout."
+                    throw "No local pack for $($plugin.id) and no NUGET_GITHUB_TOKEN (read:packages) to fetch $($plugin.version) from the feed. Run without -SkipPluginsPack so it is packed from the plugins checkout."
                 }
                 $nupkg = Join-Path $scratch "$($plugin.id).$($plugin.version).nupkg"
                 Save-GitHubNuGetPackage -Id $plugin.id -Version $plugin.version -OutFile $nupkg -Token $token
@@ -388,26 +392,29 @@ function Require-Ok([bool]$ok, [string]$message) {
 
 # Sibling repos (Client only matters for the Windows builds; on Linux it is
 # auto-skipped, so a Linux-only checkout does not fail on a missing sibling)
+$clientRepoCandidates = @('VardyParty-Client', 'Client')
+$clientRepoLookupFailed = $false
 if (-not $SkipClient) {
     try {
-        $ClientRepo = Resolve-SiblingRepo $ClientRepo @('VardyParty-Client', 'Client')
+        $ClientRepo = Resolve-SiblingRepo $ClientRepo $clientRepoCandidates
         Require-Ok $true "Client repo: $ClientRepo"
     }
     catch {
+        $clientRepoLookupFailed = $true
         Require-Ok $false "Client repo: $($_.Exception.Message)"
     }
 }
 
-# Strategies is only needed to pack the plugins (skipped with -SkipStrategiesPack, which
+# The plugins repo checkout is only needed to pack the plugins (skipped with -SkipPluginsPack, which
 # falls back to earlier local-nuget packs or the feed). The sibling directory must be
-# named exactly "Strategies" (case-sensitive on Linux) unless -StrategiesRepo is given.
-if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
+# named exactly "Strategies" (case-sensitive on Linux) unless -PluginsRepo is given.
+if (-not $SkipLocalService -and -not $SkipPluginsPack) {
     try {
-        $StrategiesRepo = Resolve-SiblingRepo $StrategiesRepo @('Strategies')
-        Require-Ok $true "Strategies repo: $StrategiesRepo"
+        $PluginsRepo = Resolve-SiblingRepo $PluginsRepo @('Strategies')
+        Require-Ok $true "Plugins repo: $PluginsRepo"
     }
     catch {
-        Require-Ok $false "Strategies repo: $($_.Exception.Message)"
+        Require-Ok $false "Plugins repo: $($_.Exception.Message)"
     }
 }
 
@@ -415,43 +422,60 @@ if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
 $provenanceShas = [ordered]@{
     localservice = Get-GitHeadSha $repoRoot
     client       = if ($ClientRepo) { Get-GitHeadSha $ClientRepo } else { $null }
-    strategies   = if ($StrategiesRepo) { Get-GitHeadSha $StrategiesRepo } else { $null }
+    plugins      = if ($PluginsRepo) { Get-GitHeadSha $PluginsRepo } else { $null }
 }
-Write-Host ("  SHAs  LS={0} Client={1} Strategies={2}" -f `
+Write-Host ("  SHAs  LS={0} Client={1} Plugins={2}" -f `
         (Get-GitShortSha $repoRoot), `
         $(if ($ClientRepo) { Get-GitShortSha $ClientRepo } else { 'n/a' }), `
-        $(if ($StrategiesRepo) { Get-GitShortSha $StrategiesRepo } else { 'n/a' })) -ForegroundColor DarkGray
+        $(if ($PluginsRepo) { Get-GitShortSha $PluginsRepo } else { 'n/a' })) -ForegroundColor DarkGray
 
 # PFX — Windows MSIX signing only; Linux runs skip it (no PFX file, no prompt)
 $needsWindowsSigning = $IsWindowsHost -and ((-not $SkipLocalService -and -not $SkipLocalServiceWindows) -or (-not $SkipClient))
 if ($needsWindowsSigning) {
     if ([string]::IsNullOrWhiteSpace($PfxPath)) {
-        $PfxPath = Join-Path $ClientRepo 'certs\vardyparty.pfx'
+        # The default PFX lives in the Client repo, even when -SkipClient skips the
+        # Client build (the local-service MSIX is still signed with it).
+        # A failed Client repo lookup above is already reported; do not repeat it.
+        if (-not $clientRepoLookupFailed) {
+            try {
+                $pfxClientRepo = Resolve-SiblingRepo $ClientRepo $clientRepoCandidates
+                $PfxPath = Join-Path $pfxClientRepo 'certs\vardyparty.pfx'
+            }
+            catch {
+                Require-Ok $false "PFX file: no -PfxPath given and the Client repo that holds the default PFX was not found, pass -PfxPath or a valid -ClientRepo ($($_.Exception.Message))"
+            }
+        }
     }
-    Require-Ok (Test-Path -LiteralPath $PfxPath) "PFX file: $PfxPath"
+    $pfxFound = -not [string]::IsNullOrWhiteSpace($PfxPath) -and (Test-Path -LiteralPath $PfxPath)
+    if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+        Require-Ok $pfxFound "PFX file: $PfxPath"
+    }
 
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = $env:WINDOWS_CERT_PASSWORD }
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = $env:MSIX_CERT_PASSWORD }
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = Get-DotEnvValue $envFile 'WINDOWS_CERT_PASSWORD' }
-    if ([string]::IsNullOrWhiteSpace($PfxPassword) -and (Test-Path -LiteralPath $PfxPath)) {
-        Write-Host ''
-        $secure = Read-Host -AsSecureString 'PFX password (WINDOWS_CERT_PASSWORD)'
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-        $PfxPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-    if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
-        Require-Ok $false 'PFX password missing (set WINDOWS_CERT_PASSWORD in .env or enter at prompt)'
-    }
-    else {
-        try {
-            $pfx = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($PfxPath, $PfxPassword)
-            $env:MSIX_CERT_PASSWORD = $PfxPassword
-            $env:WINDOWS_CERT_PASSWORD = $PfxPassword
-            Require-Ok $true "PFX opens (thumbprint $($pfx.Thumbprint))"
+    # Without the file the password is moot: the missing file is already reported above.
+    if ($pfxFound) {
+        if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
+            Write-Host ''
+            $secure = Read-Host -AsSecureString 'PFX password (WINDOWS_CERT_PASSWORD)'
+            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+            $PfxPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
         }
-        catch {
-            Require-Ok $false "PFX password rejected: $($_.Exception.Message)"
+        if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
+            Require-Ok $false 'PFX password missing (set WINDOWS_CERT_PASSWORD in .env or enter at prompt)'
+        }
+        else {
+            try {
+                $pfx = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($PfxPath, $PfxPassword)
+                $env:MSIX_CERT_PASSWORD = $PfxPassword
+                $env:WINDOWS_CERT_PASSWORD = $PfxPassword
+                Require-Ok $true "PFX opens (thumbprint $($pfx.Thumbprint))"
+            }
+            catch {
+                Require-Ok $false "PFX password rejected: $($_.Exception.Message)"
+            }
         }
     }
 }
@@ -526,7 +550,7 @@ if ($preflightErrors.Count -gt 0) {
     foreach ($e in $preflightErrors) { Write-Host "  - $e" -ForegroundColor Red }
     Write-Host ''
     Write-Host 'Typical sources: this repo''s .env (Auth0, WINDOWS_CERT_PASSWORD),' -ForegroundColor Yellow
-    Write-Host 'Client user-secrets (Windows), snapcraft (in WSL on Windows), sibling Strategies checkout.' -ForegroundColor Yellow
+    Write-Host 'Client user-secrets (Windows), snapcraft (in WSL on Windows), sibling plugins checkout.' -ForegroundColor Yellow
     throw "Preflight failed with $($preflightErrors.Count) issue(s)."
 }
 
@@ -582,30 +606,30 @@ if (-not $bumpedClientDisplay -and -not $SkipClient) {
 }
 $lsVersion = if ($bumpedLocalService) { $bumpedLocalService } else { Get-CsprojVersion $localServiceCsproj }
 
-# ── Strategies pack (local-nuget only; nothing is pushed to any feed) ───────
-# Plugin ids come from packaging/strategy-plugins.json; each is packed from the
-# sibling Strategies checkout at the version its csproj carries (the Strategies
+# ── Plugins pack (local-nuget only; nothing is pushed to any feed) ───────
+# Plugin ids come from packaging/plugins.json; each is packed from the
+# sibling plugins checkout at the version its csproj carries (the plugins
 # checkout is not modified). The host does not reference these packages: the packs are
-# unpacked next to each published host further down (Add-LocalStrategyPlugins).
-$publishedStrategyVersions = @{}
-$builtStrategyNupkgs = @{}
-if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
-    Write-Host "`n=== Strategies NuGet (tip → local-nuget) ===" -ForegroundColor Cyan
+# unpacked next to each published host further down (Add-LocalPlugins).
+$publishedPluginVersions = @{}
+$builtPluginNupkgs = @{}
+if (-not $SkipLocalService -and -not $SkipPluginsPack) {
+    Write-Host "`n=== Plugins NuGet (tip → local-nuget) ===" -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $localNuget | Out-Null
-    $strategiesArtifacts = Join-Path $StrategiesRepo 'artifacts/nuget'
-    New-Item -ItemType Directory -Force -Path $strategiesArtifacts | Out-Null
-    $strategyPacks = foreach ($plugin in Get-StrategyPluginManifest) {
+    $pluginsArtifacts = Join-Path $PluginsRepo 'artifacts/nuget'
+    New-Item -ItemType Directory -Force -Path $pluginsArtifacts | Out-Null
+    $pluginPacks = foreach ($plugin in Get-PluginManifest) {
         @{ Id = $plugin.id; Rel = "$($plugin.id)/$($plugin.id).csproj" }
     }
 
     # Every plugin in the manifest is required: a missing project is an error, not a skip.
-    $missingProjects = @($strategyPacks | Where-Object { -not (Test-Path -LiteralPath (Join-Path $StrategiesRepo $_.Rel)) })
+    $missingProjects = @($pluginPacks | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PluginsRepo $_.Rel)) })
     if ($missingProjects.Count -gt 0) {
-        throw "Strategies checkout $StrategiesRepo is missing: $(($missingProjects | ForEach-Object { $_.Rel }) -join ', ')"
+        throw "Plugins checkout $PluginsRepo is missing: $(($missingProjects | ForEach-Object { $_.Rel }) -join ', ')"
     }
 
-    foreach ($pack in $strategyPacks) {
-        $proj = Join-Path $StrategiesRepo $pack.Rel
+    foreach ($pack in $pluginPacks) {
+        $proj = Join-Path $PluginsRepo $pack.Rel
 
         $packVersion = Get-CsprojVersion $proj
         Write-Host "Pack $($pack.Id) $packVersion (csproj Version as is)" -ForegroundColor DarkGray
@@ -613,14 +637,14 @@ if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
         # Do NOT pass /p:Version= or /p:PackageVersion= — those flow through the ProjectReference
         # graph and stamp every dependency as the leaf package's version (e.g. V1.Scrape 0.1.10
         # declaring V1 >= 0.1.10 while V1 was only 0.1.4 → NU1605 downgrade).
-        & dotnet pack $proj -c $Configuration -o $strategiesArtifacts --nologo
+        & dotnet pack $proj -c $Configuration -o $pluginsArtifacts --nologo
         if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed for $($pack.Id)" }
-        $nupkg = Get-ChildItem -LiteralPath $strategiesArtifacts -Filter "$($pack.Id).$packVersion.nupkg" -File |
+        $nupkg = Get-ChildItem -LiteralPath $pluginsArtifacts -Filter "$($pack.Id).$packVersion.nupkg" -File |
             Select-Object -First 1
         if (-not $nupkg) { throw "Missing nupkg $($pack.Id).$packVersion" }
         Copy-Item $nupkg.FullName $localNuget -Force
-        $publishedStrategyVersions[$pack.Id] = $packVersion
-        $builtStrategyNupkgs[$pack.Id] = (Join-Path $localNuget $nupkg.Name)
+        $publishedPluginVersions[$pack.Id] = $packVersion
+        $builtPluginNupkgs[$pack.Id] = (Join-Path $localNuget $nupkg.Name)
 
     }
 
@@ -672,10 +696,10 @@ elseif (-not $SkipLocalService -and $IsWindowsHost) {
             -o $publishRoot --force @lsStampProps
         if ($LASTEXITCODE -ne 0) { throw 'LocalService win-x64 publish failed' }
 
-        Write-Host 'Adding Strategies plugins to the win-x64 layout' -ForegroundColor Cyan
-        $script:shippedPlugins['win-x64'] = Add-LocalStrategyPlugins -PublishDir $publishRoot
+        Write-Host 'Adding plugins to the win-x64 layout' -ForegroundColor Cyan
+        $script:shippedPlugins['win-x64'] = Add-LocalPlugins -PublishDir $publishRoot
         $scrapeDll = Get-ChildItem $publishRoot -Filter 'VardyParty.LocalService.V2.Scrape.dll' -Recurse -File | Select-Object -First 1
-        if (-not $scrapeDll) { throw 'V2.Scrape.dll missing from publish output after adding the Strategies plugins' }
+        if (-not $scrapeDll) { throw 'V2.Scrape.dll missing from publish output after adding the plugins' }
 
         $msixVersion = ConvertTo-MsixFourPart $lsVersion
         $appRoot = Join-Path $layoutRoot 'VardyParty.LocalService'
@@ -785,8 +809,8 @@ if (-not $SkipLocalService -and -not $SkipSnap) {
             -o $snapPublish --force @lsStampProps
         if ($LASTEXITCODE -ne 0) { throw "LocalService $snapRid publish failed" }
 
-        Write-Host "Adding Strategies plugins to the $snapRid payload" -ForegroundColor Cyan
-        $script:shippedPlugins[$snapRid] = Add-LocalStrategyPlugins -PublishDir $snapPublish
+        Write-Host "Adding plugins to the $snapRid payload" -ForegroundColor Cyan
+        $script:shippedPlugins[$snapRid] = Add-LocalPlugins -PublishDir $snapPublish
 
         $snapDir = Join-Path $repoRoot 'snap'
         $payload = Join-Path $snapDir 'local-service'
@@ -866,7 +890,7 @@ if (-not $SkipLocalService -and -not $SkipSnap) {
 snapcraft pack failed ($snapArchTag snap). It needs root or passwordless sudo for the apt refresh; see DEVELOPMENT.md, 'Linux / WSL builds'.
 
 Retry the snap alone:
-  ./scripts/build-local-release.ps1 -SkipVersionBump -SkipStrategiesPack -SkipLocalServiceWindows
+  ./scripts/build-local-release.ps1 -SkipVersionBump -SkipPluginsPack -SkipLocalServiceWindows
 
 $snapcraftText
 "@
@@ -993,7 +1017,7 @@ if (-not $SkipClient -and -not $SkipAndroid) {
 # Refresh SHAs after bumps (may still be dirty — recorded separately).
 $provenanceShas.localservice = Get-GitHeadSha $repoRoot
 if ($ClientRepo) { $provenanceShas.client = Get-GitHeadSha $ClientRepo }
-if ($StrategiesRepo) { $provenanceShas.strategies = Get-GitHeadSha $StrategiesRepo }
+if ($PluginsRepo) { $provenanceShas.plugins = Get-GitHeadSha $PluginsRepo }
 
 $artifactHashes = [ordered]@{}
 foreach ($pair in @(
@@ -1031,7 +1055,7 @@ $null = Write-ReleaseProvenance -OutDir $outRoot -Payload ([ordered]@{
         clientDisplayVersion = $bumpedClientDisplay
         clientBuild        = $clientBuild
         commits            = $provenanceShas
-        strategyPlugins    = $shippedPlugins
+        plugins            = $shippedPlugins
         artifacts          = $artifactHashes
         dirtyVersionFiles  = $dirtyPaths
         buildOnly          = $true

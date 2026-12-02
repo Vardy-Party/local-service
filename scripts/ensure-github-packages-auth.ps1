@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Ensure NuGet can restore Vardy-Party GitHub Packages (strategy plugins).
+  Ensure NuGet can restore Vardy-Party GitHub Packages (plugins).
 
 .DESCRIPTION
   Repo NuGet.config defines source key `github-vardy-party` and clears parent sources.

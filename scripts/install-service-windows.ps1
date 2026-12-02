@@ -53,7 +53,7 @@ function Invoke-PublishWithAuth0([string]$outputDir) {
         & $authScript -RepoRoot $repoRoot | Out-Null
     }
 
-    $strategiesLocal = Join-Path (Split-Path $repoRoot -Parent) 'Strategies\artifacts\nuget'
+    $pluginsLocal = Join-Path (Split-Path $repoRoot -Parent) 'Strategies\artifacts\nuget'
     $publishArgs = @(
         'publish', $ProjectPath,
         '-c', $Configuration,
@@ -61,8 +61,8 @@ function Invoke-PublishWithAuth0([string]$outputDir) {
         '--self-contained', 'true',
         '-o', $outputDir
     )
-    if (Test-Path -LiteralPath $strategiesLocal) {
-        $publishArgs += "/p:RestoreAdditionalProjectSources=$strategiesLocal"
+    if (Test-Path -LiteralPath $pluginsLocal) {
+        $publishArgs += "/p:RestoreAdditionalProjectSources=$pluginsLocal"
     }
 
     Invoke-VpWithAuth0InjectedAppsettings -RepoRoot $repoRoot -BackupPrefix 'vp-ls-appsettings' -Action {

@@ -62,13 +62,13 @@ BeforeAll {
     }
 }
 
-Describe 'Strategy plugins stay out of the public runtime nupkg' {
+Describe 'Plugins stay out of the public runtime nupkg' {
     It 'lists only VardyParty.LocalService package references' {
         $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
         New-Item -ItemType Directory -Path $dir | Out-Null
         try {
             $path = New-FixtureDeps $dir
-            $packages = @(Get-StrategyPluginPackages -DepsPath $path)
+            $packages = @(Get-PluginPackages -DepsPath $path)
             $packages.Id | Should -Be @('VardyParty.LocalService.V1')
             $packages.Version | Should -Be @('0.1.5')
         }
@@ -86,7 +86,7 @@ Describe 'Strategy plugins stay out of the public runtime nupkg' {
             [IO.File]::WriteAllBytes((Join-Path $dir 'VardyParty.LocalService.V1.pdb'), [byte[]](8))
             [IO.File]::WriteAllBytes((Join-Path $dir 'Microsoft.Playwright.dll'), [byte[]](4))
 
-            $removed = @(Remove-StrategyPluginAssemblies -PublishDir $dir)
+            $removed = @(Remove-PluginAssemblies -PublishDir $dir)
             $removed | Should -Contain 'VardyParty.LocalService.V1.dll'
             Test-Path (Join-Path $dir 'VardyParty.LocalService.V1.dll') | Should -BeFalse
             Test-Path (Join-Path $dir 'VardyParty.LocalService.V1.pdb') | Should -BeFalse
@@ -223,7 +223,7 @@ Describe 'Runtime package README' {
     }
 }
 
-Describe 'A publish with no strategy packages' {
+Describe 'A publish with no plugin packages' {
     It 'removes nothing and packs the host DLL' {
         $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
         New-Item -ItemType Directory -Path $dir | Out-Null
@@ -231,7 +231,7 @@ Describe 'A publish with no strategy packages' {
         try {
             New-MinimalPublishDir -Dir $dir -Version '1.1.30'
 
-            $removed = @(Remove-StrategyPluginAssemblies -PublishDir $dir)
+            $removed = @(Remove-PluginAssemblies -PublishDir $dir)
             $removed | Should -BeNullOrEmpty
             Test-Path (Join-Path $dir 'VardyParty.LocalService.dll') | Should -BeTrue
 
