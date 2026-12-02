@@ -935,8 +935,8 @@ if ($PublishOnly) {
     Write-Host "  Versions: LS=$lsVersion Client=$bumpedClientDisplay build=$clientBuild"
 }
 
-# ── LocalService Windows MSIX ───────────────────────────────────────────────
-if (-not $PublishOnly -and -not $SkipLocalService -and $SkipLocalServiceWindows) {
+# ── LocalService Windows MSIX (Windows only; -SkipLocalServiceWindows is a no-op elsewhere) ──
+if (-not $PublishOnly -and -not $SkipLocalService -and $SkipLocalServiceWindows -and $IsWindowsHost) {
     Write-Host "`n=== LocalService Windows MSIX (skipped — reuse prior artifact) ===" -ForegroundColor Cyan
     $prior = Find-LatestLocalReleaseFile "VardyParty.LocalService-win-x64-$lsVersion.msix"
     if (-not $prior) {
