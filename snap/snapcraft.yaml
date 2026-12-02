@@ -46,7 +46,7 @@ apps:
       Playwright__InstallBrowserOnStartup: "true"
       DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
       # amd64 value. build-local-release.ps1 rewrites it to ubuntu22.04-arm64 for the
-      # linux-arm64 (Pi) snap; any other arm64 build must do the same.
+      # linux-arm64 snap; any other arm64 build must do the same.
       PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: ubuntu22.04-x64
       PLAYWRIGHT_DRIVER_SEARCH_PATH: $SNAP/opt/vardyparty-local-service
     plugs:

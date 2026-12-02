@@ -15,7 +15,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
+    # The caller does not need the feed: return $false quietly when no token is found,
+    # instead of printing how to add one.
+    [switch]$Optional
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,8 +37,20 @@ function Get-DotEnvValue([string]$envFile, [string]$key) {
     return $null
 }
 
+# User-level NuGet config: %APPDATA%\NuGet\NuGet.Config on Windows,
+# ~/.nuget/NuGet/NuGet.Config on Linux and macOS ($env:APPDATA is unset there).
+function Get-UserNuGetConfigPath {
+    if ($IsWindows) {
+        $appData = [Environment]::GetFolderPath('ApplicationData')
+        return Join-Path (Join-Path $appData 'NuGet') 'NuGet.Config'
+    }
+    $userHome = [Environment]::GetFolderPath('UserProfile')
+    if ([string]::IsNullOrWhiteSpace($userHome)) { $userHome = $env:HOME }
+    return Join-Path (Join-Path (Join-Path $userHome '.nuget') 'NuGet') 'NuGet.Config'
+}
+
 function Get-UserNuGetCredential([string]$sourceKey) {
-    $cfgPath = Join-Path $env:APPDATA 'NuGet\NuGet.Config'
+    $cfgPath = Get-UserNuGetConfigPath
     if (-not (Test-Path -LiteralPath $cfgPath)) { return $null }
     [xml]$xml = Get-Content -LiteralPath $cfgPath
     $creds = $xml.configuration.packageSourceCredentials
@@ -68,6 +83,7 @@ if ([string]::IsNullOrWhiteSpace($token)) {
 if ([string]::IsNullOrWhiteSpace($username)) { $username = 'Vardy-Party' }
 
 if ([string]::IsNullOrWhiteSpace($token)) {
+    if ($Optional) { return $false }
     Write-Host @'
 GitHub Packages auth missing for source github-vardy-party.
 
@@ -80,7 +96,7 @@ Then re-run. CI uses the same keys as repo secrets NUGET_GITHUB_*.
     return $false
 }
 
-$userCfg = Join-Path $env:APPDATA 'NuGet\NuGet.Config'
+$userCfg = Get-UserNuGetConfigPath
 if (-not (Test-Path -LiteralPath $userCfg)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $userCfg) | Out-Null
     Set-Content -LiteralPath $userCfg -Value @"

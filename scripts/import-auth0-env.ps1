@@ -157,12 +157,12 @@ function Invoke-VpWithAuth0InjectedAppsettings {
         throw "appsettings not found: $AppsettingsPath"
     }
 
-    $mergeScript = Join-Path $RepoRoot 'scripts\merge-appsettings-auth0.ps1'
+    $mergeScript = Join-Path $RepoRoot 'scripts/merge-appsettings-auth0.ps1'
     if (-not (Test-Path -LiteralPath $mergeScript)) {
         throw "merge script not found: $mergeScript"
     }
 
-    $backup = Join-Path $env:TEMP ("{0}-{1}.json" -f $BackupPrefix, [guid]::NewGuid().ToString('n'))
+    $backup = Join-Path ([IO.Path]::GetTempPath()) ("{0}-{1}.json" -f $BackupPrefix, [guid]::NewGuid().ToString('n'))
     Copy-Item -LiteralPath $AppsettingsPath -Destination $backup -Force
     try {
         & $mergeScript -AppsettingsPath $AppsettingsPath
