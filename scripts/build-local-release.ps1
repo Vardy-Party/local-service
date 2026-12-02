@@ -392,12 +392,15 @@ function Require-Ok([bool]$ok, [string]$message) {
 
 # Sibling repos (Client only matters for the Windows builds; on Linux it is
 # auto-skipped, so a Linux-only checkout does not fail on a missing sibling)
+$clientRepoCandidates = @('VardyParty-Client', 'Client')
+$clientRepoLookupFailed = $false
 if (-not $SkipClient) {
     try {
-        $ClientRepo = Resolve-SiblingRepo $ClientRepo @('VardyParty-Client', 'Client')
+        $ClientRepo = Resolve-SiblingRepo $ClientRepo $clientRepoCandidates
         Require-Ok $true "Client repo: $ClientRepo"
     }
     catch {
+        $clientRepoLookupFailed = $true
         Require-Ok $false "Client repo: $($_.Exception.Message)"
     }
 }
@@ -432,49 +435,47 @@ if ($needsWindowsSigning) {
     if ([string]::IsNullOrWhiteSpace($PfxPath)) {
         # The default PFX lives in the Client repo, even when -SkipClient skips the
         # Client build (the local-service MSIX is still signed with it).
-        $pfxClientRepo = $ClientRepo
-        if ([string]::IsNullOrWhiteSpace($pfxClientRepo)) {
+        # A failed Client repo lookup above is already reported; do not repeat it.
+        if (-not $clientRepoLookupFailed) {
             try {
-                $pfxClientRepo = Resolve-SiblingRepo '' @('VardyParty-Client', 'Client')
+                $pfxClientRepo = Resolve-SiblingRepo $ClientRepo $clientRepoCandidates
+                $PfxPath = Join-Path $pfxClientRepo 'certs\vardyparty.pfx'
             }
             catch {
-                Require-Ok $false "PFX file: no -PfxPath given and the Client repo that holds the default PFX was not found ($($_.Exception.Message))"
+                Require-Ok $false "PFX file: no -PfxPath given and the Client repo that holds the default PFX was not found, pass -PfxPath or a valid -ClientRepo ($($_.Exception.Message))"
             }
         }
-        if (-not [string]::IsNullOrWhiteSpace($pfxClientRepo)) {
-            $PfxPath = Join-Path $pfxClientRepo 'certs\vardyparty.pfx'
-        }
     }
-    $pfxPathKnown = -not [string]::IsNullOrWhiteSpace($PfxPath)
-    if ($pfxPathKnown) {
-        Require-Ok (Test-Path -LiteralPath $PfxPath) "PFX file: $PfxPath"
+    $pfxFound = -not [string]::IsNullOrWhiteSpace($PfxPath) -and (Test-Path -LiteralPath $PfxPath)
+    if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+        Require-Ok $pfxFound "PFX file: $PfxPath"
     }
 
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = $env:WINDOWS_CERT_PASSWORD }
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = $env:MSIX_CERT_PASSWORD }
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = Get-DotEnvValue $envFile 'WINDOWS_CERT_PASSWORD' }
-    if ([string]::IsNullOrWhiteSpace($PfxPassword) -and $pfxPathKnown -and (Test-Path -LiteralPath $PfxPath)) {
-        Write-Host ''
-        $secure = Read-Host -AsSecureString 'PFX password (WINDOWS_CERT_PASSWORD)'
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-        $PfxPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-    if (-not $pfxPathKnown) {
-        # The missing PFX path is already a preflight error above; nothing to open.
-    }
-    elseif ([string]::IsNullOrWhiteSpace($PfxPassword)) {
-        Require-Ok $false 'PFX password missing (set WINDOWS_CERT_PASSWORD in .env or enter at prompt)'
-    }
-    else {
-        try {
-            $pfx = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($PfxPath, $PfxPassword)
-            $env:MSIX_CERT_PASSWORD = $PfxPassword
-            $env:WINDOWS_CERT_PASSWORD = $PfxPassword
-            Require-Ok $true "PFX opens (thumbprint $($pfx.Thumbprint))"
+    # Without the file the password is moot: the missing file is already reported above.
+    if ($pfxFound) {
+        if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
+            Write-Host ''
+            $secure = Read-Host -AsSecureString 'PFX password (WINDOWS_CERT_PASSWORD)'
+            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+            $PfxPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
         }
-        catch {
-            Require-Ok $false "PFX password rejected: $($_.Exception.Message)"
+        if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
+            Require-Ok $false 'PFX password missing (set WINDOWS_CERT_PASSWORD in .env or enter at prompt)'
+        }
+        else {
+            try {
+                $pfx = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($PfxPath, $PfxPassword)
+                $env:MSIX_CERT_PASSWORD = $PfxPassword
+                $env:WINDOWS_CERT_PASSWORD = $PfxPassword
+                Require-Ok $true "PFX opens (thumbprint $($pfx.Thumbprint))"
+            }
+            catch {
+                Require-Ok $false "PFX password rejected: $($_.Exception.Message)"
+            }
         }
     }
 }
