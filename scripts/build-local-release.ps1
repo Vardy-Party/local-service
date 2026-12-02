@@ -1016,6 +1016,7 @@ if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
             '(?ms)^architectures:\s*\r?\n(?:[ \t]*-[^\r\n]*\r?\n)+',
             "architectures:`n  - build-on: [amd64]`n    build-for: [arm64]`n`n"
         )
+        # No-op while the yaml has no multiarch paths; keep so a restored LD_LIBRARY_PATH still gets the right arch.
         $yaml = $yaml -replace 'x86_64-linux-gnu', 'aarch64-linux-gnu'
         # snapcraft.yaml pins the amd64 Playwright host platform; the Pi needs the arm64 Chromium build.
         $yaml = $yaml -replace 'ubuntu22\.04-x64', 'ubuntu22.04-arm64'

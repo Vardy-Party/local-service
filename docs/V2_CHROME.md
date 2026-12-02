@@ -13,6 +13,8 @@ Read this file to run the work on a desktop. The request/response contract is in
 - **Google Chrome** (preferred), or Chromium / Edge
 - A LAN client (phone / TV / desktop app) is optional for the first check — `curl` is enough
 
+The Linux Snap installs the Playwright Chromium build into its persistent common data on first launch. The Snap does not override the host library path, so both Playwright Chromium and the installed `/v2` browser use compatible system libraries.
+
 | OS | Typical Chrome path |
 | --- | --- |
 | Windows | `C:\Program Files\Google\Chrome\Application\chrome.exe` |
@@ -153,6 +155,10 @@ V1/FB and other classic sites: keep using `GET /play/{escapedUrl}`.
 | env `CHROME` | unset | Same override as executable path |
 
 Playwright Chromium is **still** installed for `GET /play`. `/v2` must not launch it.
+
+## Linux Snap
+
+The Snap runs LocalService as a daemon. On first launch it downloads Playwright Chromium (for `GET /play`) into `$SNAP_COMMON/browsers`, which is `/var/snap/vardyparty-local-service/common/browsers`. `POST /v2` still uses a host-installed Google Chrome or Chromium, found by the auto-detection described above; install one on the host, or set `CHROME` / `Chrome:ExecutablePath`.
 
 ## Troubleshooting on your machine
 

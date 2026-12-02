@@ -318,6 +318,7 @@ higher version supersedes Client latest; re-run the M3U8-resolver release for R2
 `LD_LIBRARY_PATH` is no longer set (the earlier snap yaml set it to the snap's multiarch lib dir). Playwright's Chromium is downloaded to `$SNAP_COMMON`, outside the snap.
 
 This yaml is only the template for `build-local-release.ps1`. M3U8-resolver's `release-from-public-runtime` workflow builds from its **own** `snap/snapcraft.yaml`; syncing this file there needs the same arm64 `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` rewrite and removal of that workflow's `grep -q "LD_LIBRARY_PATH:.*${LIB_MULTIARCH}"` check.
+
 ## Troubleshooting
 
 ### LAN Clients Cannot Discover Service (After Windows Update)
