@@ -128,7 +128,7 @@ Packaging input only — not an end-user installer. Do not install a Windows/Lin
 2. Download this package at version ``$Version``.
 3. Expand the nupkg; use ``tools/publish/`` as the self-contained host tree.
 4. Overlay plugin DLLs from the plugin packages on the same feed (pins in private M3U8-resolver ``packaging/strategy-plugins.json``).
-5. Package that directory as an installer for this RID (MSIX on win-x64, snap on linux, tarball on osx).
+5. Package that directory as an installer for this RID (MSIX on win-x64, snap on linux). ``osx-x64`` is no longer published; there is no macOS installer.
 
 Private [M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) does this via ``scripts/install-published-runtime.ps1`` and ``release-from-public-runtime``.
 "@

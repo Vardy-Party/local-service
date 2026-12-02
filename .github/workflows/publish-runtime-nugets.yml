@@ -35,6 +35,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # osx-x64 is left out on purpose: the product does not ship on macOS.
+        # The macOS build gate in ci.yml still builds and reports.
         include:
           - rid: win-x64
             os: windows-latest
