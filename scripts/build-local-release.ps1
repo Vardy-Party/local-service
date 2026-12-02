@@ -55,8 +55,8 @@
   pwsh ./scripts/build-local-release.ps1
 
 .EXAMPLE
-  # Linux / WSL: native snap (no WSL shim), no Windows MSIX
-  pwsh ./scripts/build-local-release.ps1 -SkipLocalServiceWindows -SkipClient
+  # Linux / WSL: native snap, no flags needed (Windows MSIX + Client auto-skip)
+  pwsh ./scripts/build-local-release.ps1
 
 .EXAMPLE
   # Resume after NuGet + Win MSIX already succeeded (retry Pi → Client → publish)
@@ -120,6 +120,14 @@ Set-Location $repoRoot
 # Windows builds MSIX + the Pi arm64 snap via WSL; Linux builds the host snap natively.
 $IsWindowsHost = $IsWindows
 $IsLinuxHost = $IsLinux
+
+if ($IsLinuxHost) {
+    # Windows-specific builds cannot run here; skip them so a bare
+    # `pwsh ./scripts/build-local-release.ps1` just builds the Linux snap.
+    # (Explicit flags still accepted; they are no-ops here.)
+    $SkipClient = $true
+    $SkipLocalServiceWindows = $true
+}
 
 function Get-DotEnvValue([string]$envFile, [string]$key) {
     if (-not (Test-Path -LiteralPath $envFile)) { return $null }
@@ -506,13 +514,16 @@ function Require-Ok([bool]$ok, [string]$message) {
     }
 }
 
-# Sibling repos
-try {
-    $ClientRepo = Resolve-SiblingRepo $ClientRepo @('VardyParty-Client', 'Client')
-    Require-Ok $true "Client repo: $ClientRepo"
-}
-catch {
-    Require-Ok $false "Client repo: $($_.Exception.Message)"
+# Sibling repos (Client only matters for the Windows builds; on Linux it is
+# auto-skipped, so a Linux-only checkout does not fail on a missing sibling)
+if (-not $SkipClient) {
+    try {
+        $ClientRepo = Resolve-SiblingRepo $ClientRepo @('VardyParty-Client', 'Client')
+        Require-Ok $true "Client repo: $ClientRepo"
+    }
+    catch {
+        Require-Ok $false "Client repo: $($_.Exception.Message)"
+    }
 }
 
 if (-not $SkipLocalService -or -not $SkipStrategiesPack) {
