@@ -36,8 +36,10 @@ function Get-DotEnvValue([string]$envFile, [string]$key) {
 
 # User-level NuGet config: %APPDATA%\NuGet\NuGet.Config on Windows,
 # ~/.nuget/NuGet/NuGet.Config on Linux and macOS ($env:APPDATA is unset there).
+# Windows PowerShell 5.1 has no $IsWindows automatic variable, so test the platform
+# through .NET, which works in 5.1 and in pwsh 7.
 function Get-UserNuGetConfigPath {
-    if ($IsWindows) {
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         $appData = [Environment]::GetFolderPath('ApplicationData')
         return Join-Path (Join-Path $appData 'NuGet') 'NuGet.Config'
     }
