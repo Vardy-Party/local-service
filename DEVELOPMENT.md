@@ -449,7 +449,7 @@ This repo does not build installers. CI is [ci.yml](.github/workflows/ci.yml). H
 **Stored in:** `<Version>` in `VardyParty.LocalService/VardyParty.LocalService.csproj` (kept in sync with `snap/snapcraft.yaml`).
 The Runtime NuGet version is that value. This repo does **not** cut GitHub Releases and does **not** own the bump decision.
 
-**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / plugin pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages. The one exception is 1.1.32, bumped by hand to publish all four RIDs for the first time; M3U8-resolver's next patch bump starts from 1.1.32.
+**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / plugin pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages. A hand bump here is allowed only to republish the host when an M3U8-resolver release needs a version tag that is already taken or has no Runtime package; `packaging/RUNTIME_CHANGELOG.md` records which versions were bumped that way, and M3U8-resolver's next patch bump starts from the `<Version>` in `VardyParty.LocalService.csproj`.
 
 When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets** pushes the new host packages (`--skip-duplicate`, so an unchanged version will not overwrite an existing feed entry).
 
