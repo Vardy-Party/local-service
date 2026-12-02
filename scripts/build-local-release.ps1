@@ -1,72 +1,81 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-  Offline local Release: Client Windows MSIX + Android APK + LocalService Windows MSIX
-  + Raspberry Pi (linux-arm64) snap — then publish so example.invalid serves them.
+  Local build of the LocalService installers: Windows MSIX and a Linux snap for the
+  host architecture, plus (Windows only) the Client Windows MSIX and Android APK.
+  Build-only: nothing is published.
 
 .DESCRIPTION
-  While GitHub Actions minutes are paused:
-    1. Fail-fast preflight (PFX, Auth0, validated ``write:packages`` PAT, wrangler, gh)
-    2. Patch-bump LocalService Version + Client ApplicationDisplayVersion
-    3. Patch-bump Strategies packable Versions, pack, and ``dotnet nuget push`` to
-       GitHub Packages (same feed CI uses) — needs a PAT with ``write:packages``
-    4. Retarget LocalService PackageReference pins to those published versions
-    5. Build installers with Auth0/appsettings injected
-    6. Write provenance.json (repo SHAs, pins, artifact hashes)
-    7. Upload LocalService helpers to R2 AND create a GitHub Release on M3U8-resolver
-       targeting the LocalService HEAD commit that matches the stamped Version/pins
-    8. Create a GitHub Release on Client targeting Client HEAD; refresh R2 snapshot
+  Run it from a ``local-service`` checkout that sits next to a ``Strategies`` checkout
+  (the directory must be named exactly ``Strategies``; Linux file systems are case
+  sensitive). The script packs Strategies from that checkout into ``local-nuget/`` and
+  overlays those local plugin DLLs onto the published host, so what you install is the
+  host from this checkout plus the Strategies binaries you just built.
 
-  Publish refuses when version-bearing files are still dirty relative to HEAD, so a
-  GitHub tag cannot point at a commit whose Version/pins disagree with the MSIX/APK.
-  Commit those bumps (LocalService csproj, Client Version.props, Strategies Versions)
-  before -PublishOnly / the publish phase, or pass -AllowDirtyPublish (not recommended).
-  Publish also asserts committed Version/display match artifact versions, stamps
-  InformationalVersion=Version+HEAD on builds, and recreates a release when an
-  existing tag points at the wrong commit.
+    1. Fail-fast preflight (Auth0, snapcraft; on Windows also the PFX and Windows SDK)
+    2. Patch-bump LocalService Version (+ Client ApplicationDisplayVersion on Windows)
+    3. Pack the Strategies plugins named in ``packaging/strategy-plugins.json`` into
+       ``local-nuget/`` (the Strategies checkout is not modified).
+    4. Build installers with Auth0/appsettings injected; the plugin DLLs are copied
+       next to the host in the win-x64 layout and in the snap payload.
+    5. Write provenance.json (repo SHAs, plugin versions, artifact hashes) next to the
+       artifacts. It is a local build record only; nothing consumes it automatically.
 
-  When Actions returns: official CD with a higher version becomes latest; re-upload
-  helpers from Main Packaging as usual.
+  Platforms: on Windows the script builds the Windows MSIX, the Client MSIX/APK and
+  an arm64 snap through WSL. On Linux (including WSL) a bare run builds the native
+  snap for the host architecture (linux-x64 on x86_64, linux-arm64 on aarch64) and
+  skips all Windows work, including the Client MSIX and Android APK.
 
-.PARAMETER SkipPublish
-  Build artifacts only; do not upload R2, GitHub Releases, or NuGet packages.
+  This script is build-only: it never uploads to R2 or GitHub Releases and never pushes
+  NuGet packages to GitHub Packages (or any feed), so it needs no write token. Public
+  installer and package publishing live in CI and the M3U8-resolver release, from the
+  published Runtime + Strategies packages.
 
-.PARAMETER SkipNugetPublish
-  Pack Strategies into local-nuget only (no GitHub Packages push / pin retarget).
+  The LocalService / Client Version bumps are left dirty for review; commit them before
+  the M3U8-resolver release so the tag points at the same versions.
 
-.PARAMETER SkipPi
-  Skip linux-arm64 snap (WSL/snapcraft).
+.PARAMETER SkipStrategiesPack
+  Do not pack Strategies. The plugins then come from the newest earlier pack in
+  `local-nuget/`, else from the GitHub Packages feed at the version in
+  `packaging/strategy-plugins.json` (a read-only download that needs a token with
+  `read:packages` in `NUGET_GITHUB_TOKEN`).
+
+.PARAMETER SkipSnap
+  Skip the Linux snap (WSL/snapcraft on Windows, snapcraft directly on Linux).
+  Alias: -SkipPi.
 
 .PARAMETER SkipLocalServiceWindows
   Skip rebuilding the LocalService Windows MSIX; reuse the newest matching
   ``artifacts/local-release/**/VardyParty.LocalService-win-x64-<version>.msix``
-  for publish (use after a successful Win MSIX when retrying Pi / Client).
+  (use after a successful Win MSIX when retrying the snap / Client). Only meaningful
+  on Windows.
 
 .PARAMETER SkipAndroid
-  Skip Android APK.
+  Skip Android APK. Always skipped on Linux.
 
 .PARAMETER SkipClient
-  Skip Client Windows MSIX + Android + Client GitHub Release.
+  Skip Client Windows MSIX + Android. Forced on Linux (``-SkipClient:`$false`` is
+  ignored there with a notice).
 
 .PARAMETER SkipLocalService
-  Skip LocalService Windows + Pi + LocalService GitHub Release / R2 helpers.
+  Skip the LocalService installers (Windows MSIX and Linux snap).
 
 .EXAMPLE
+  # Linux / WSL: native snap for the host arch, no flags needed
   pwsh ./scripts/build-local-release.ps1
 
 .EXAMPLE
-  # Resume after NuGet + Win MSIX already succeeded (retry Pi → Client → publish)
-  pwsh ./scripts/build-local-release.ps1 -SkipVersionBump -SkipStrategiesPack -SkipLocalServiceWindows
+  # Windows: all installers, Strategies packed from ../Strategies
+  pwsh ./scripts/build-local-release.ps1
 
 .EXAMPLE
-  # Re-publish latest artifacts/local-release folder (R2 + GitHub Releases only)
-  pwsh ./scripts/build-local-release.ps1 -PublishOnly
+  # Resume after the Windows MSIX already succeeded (retry snap -> Client)
+  pwsh ./scripts/build-local-release.ps1 -SkipVersionBump -SkipStrategiesPack -SkipLocalServiceWindows
 #>
 [CmdletBinding()]
 param(
     [string]$ClientRepo = '',
     [string]$StrategiesRepo = '',
-    [string]$ApiRepo = '',
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [switch]$SkipClient,
@@ -74,43 +83,40 @@ param(
     [switch]$SkipLocalServiceWindows,
     [switch]$SkipStrategiesPack,
     [switch]$SkipVersionBump,
-    [switch]$SkipPi,
+    [Alias('SkipPi')]
+    [switch]$SkipSnap,
     [switch]$SkipAndroid,
-    [switch]$SkipPublish,
-    [switch]$SkipNugetPublish,
-    [switch]$PublishOnly,
-    [string]$PublishFromDir = '',
     [string]$PfxPath = '',
     [string]$PfxPassword = '',
     [ValidateSet('local', 'preview', 'production')]
-    [string]$AndroidApi = 'production',
-    # Allow GH/R2 publish while Version.props / csproj pins are still dirty.
-    # Tags will still target HEAD (which will NOT include those bumps) — avoid.
-    [switch]$AllowDirtyPublish
+    [string]$AndroidApi = 'production'
 )
-
-if ($PublishOnly -and [string]::IsNullOrWhiteSpace($PublishFromDir)) {
-    $latest = Get-ChildItem (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')) 'artifacts\local-release') `
-        -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        Select-Object -First 1
-    if (-not $latest) { throw 'PublishOnly: no artifacts/local-release folders found. Pass -PublishFromDir.' }
-    $PublishFromDir = $latest.FullName
-}
-if (-not [string]::IsNullOrWhiteSpace($PublishFromDir)) {
-    $PublishOnly = $true
-}
-if ($PublishOnly) {
-    # Before preflight so NuGet / WSL / PFX checks are skipped.
-    $SkipVersionBump = $true
-    $SkipStrategiesPack = $true
-    $SkipPi = $true
-    $SkipNugetPublish = $true
-}
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 Set-Location $repoRoot
+
+# Same script on Windows, WSL, and native Linux: pwsh 7 runs everywhere.
+# Windows builds MSIX + an arm64 snap via WSL; Linux builds the host-arch snap natively.
+$IsWindowsHost = $IsWindows
+$IsLinuxHost = $IsLinux
+
+if ($IsLinuxHost) {
+    # The Client MSIX/APK cannot be built here, so skip them and let a bare
+    # `pwsh ./scripts/build-local-release.ps1` just build the Linux snap. The Windows
+    # MSIX needs no flag: its branches are already gated on $IsWindowsHost.
+    $SkipClient = $true
+    Write-Host 'Linux host: skipping Client MSIX/APK and LocalService Windows MSIX (building the native snap only).' -ForegroundColor Yellow
+}
+
+# One row per snap target. Windows cross-builds arm64 through WSL; Linux builds
+# the host arch. The checked-in snap/snapcraft.yaml is the amd64 template, so the
+# arm64 row carries the values that replace the template's (multiarch triplet,
+# Playwright host platform).
+$snapTargets = @{
+    amd64 = @{ Rid = 'linux-x64';   SnapArch = 'amd64'; PlaywrightPlatform = 'ubuntu22.04-x64';   Multiarch = 'x86_64-linux-gnu' }
+    arm64 = @{ Rid = 'linux-arm64'; SnapArch = 'arm64'; PlaywrightPlatform = 'ubuntu22.04-arm64'; Multiarch = 'aarch64-linux-gnu' }
+}
 
 function Get-DotEnvValue([string]$envFile, [string]$key) {
     if (-not (Test-Path -LiteralPath $envFile)) { return $null }
@@ -137,109 +143,89 @@ function Resolve-SiblingRepo([string]$explicit, [string[]]$candidates) {
     throw "Could not find sibling repo among: $($candidates -join ', '). Pass an explicit path."
 }
 
-function Get-PackagePin([string]$csprojPath, [string]$packageId) {
-    [xml]$xml = Get-Content -LiteralPath $csprojPath
-    $hit = @($xml.Project.ItemGroup.PackageReference) | Where-Object { $_.Include -eq $packageId } | Select-Object -First 1
-    if (-not $hit) { throw "PackageReference $packageId not found in $csprojPath" }
-    return [string]$hit.Version
+# The host does not PackageReference the Strategies plugins. The plugin ids come from
+# packaging/strategy-plugins.json, the same manifest scripts/install-published-runtime.ps1
+# reads, and their lib DLLs are copied next to the published host.
+$pluginManifestPath = Join-Path $repoRoot 'packaging/strategy-plugins.json'
+
+# RuntimeNuget.ps1 turns on strict mode for the scope it is dot-sourced into. This
+# script is not strict-mode clean, so switch it back off after loading the helpers
+# (Get-NupkgLibAssemblyNames, Add-PluginAssemblies, Save-GitHubNuGetPackage).
+. (Join-Path $repoRoot '.github/scripts/RuntimeNuget.ps1')
+Set-StrictMode -Off
+
+function Get-StrategyPluginManifest {
+    $plugins = @(Get-Content -LiteralPath $pluginManifestPath -Raw | ConvertFrom-Json)
+    if ($plugins.Count -eq 0) { throw "No strategy plugins listed in $pluginManifestPath." }
+    return $plugins
 }
 
-function Set-PackagePin([string]$csprojPath, [string]$packageId, [string]$newVersion) {
-    $text = [IO.File]::ReadAllText($csprojPath)
-    $pattern = "(PackageReference\s+Include=`"$([regex]::Escape($packageId))`"\s+Version=)`"[^`"]+`""
-    if ($text -notmatch $pattern) {
-        throw "Could not find PackageReference $packageId in $csprojPath"
+function Find-PriorLocalNupkg([string]$packageId) {
+    # Newest <id>.<version>.nupkg already in local-nuget (a previous run), by version.
+    if (-not (Test-Path -LiteralPath $localNuget)) { return $null }
+    # "V1.<ver>.nupkg" must not match "V1.Scrape.<ver>.nupkg", so the part after the id
+    # has to start with a digit.
+    $candidates = foreach ($file in Get-ChildItem -LiteralPath $localNuget -Filter "$packageId.*.nupkg" -File) {
+        $version = $file.Name.Substring($packageId.Length + 1, $file.Name.Length - $packageId.Length - 1 - '.nupkg'.Length)
+        $core = ($version -split '[-+]')[0]
+        $parsed = $null
+        if ($version -match '^\d' -and [version]::TryParse($core, [ref]$parsed)) {
+            [pscustomobject]@{ File = $file; Sort = $parsed }
+        }
     }
-    $updated = [regex]::Replace($text, $pattern, "`${1}`"$newVersion`"", 1)
-    [IO.File]::WriteAllText($csprojPath, $updated)
+    return @($candidates | Sort-Object Sort -Descending | Select-Object -First 1 -ExpandProperty File)[0]
 }
 
-function Test-GithubPackagesWriteToken([string]$token) {
+function Add-LocalStrategyPlugins {
     <#
-      Returns @{ Ok=bool; Login=string; Scopes=string; Reason=string }
-      Classic PATs must include write:packages. Fine-grained (empty X-OAuth-Scopes)
-      are accepted only when /user succeeds — Packages: Write must be granted on the org.
+      Copies the plugin lib DLLs next to a freshly published host. Source per plugin:
+        1. the pack built from the sibling Strategies checkout in this run
+        2. with -SkipStrategiesPack, the newest earlier pack in local-nuget
+        3. otherwise the manifest version from the GitHub Packages feed
+           (needs NUGET_GITHUB_TOKEN with read:packages)
+      Returns the "id version (source)" lines that were shipped.
     #>
-    $result = [ordered]@{ Ok = $false; Login = $null; Scopes = $null; Reason = 'empty token' }
-    if ([string]::IsNullOrWhiteSpace($token)) { return [pscustomobject]$result }
-    try {
-        $resp = Invoke-WebRequest -Uri 'https://api.github.com/user' -Headers @{
-            Authorization = "Bearer $token"
-            'User-Agent'  = 'vardyparty-local-release'
-            Accept        = 'application/vnd.github+json'
-        } -UseBasicParsing
-    }
-    catch {
-        $code = $null
-        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
-        $result.Reason = if ($code -eq 401) { 'token invalid or expired (GitHub 401)' } else { "GitHub /user failed: $($_.Exception.Message)" }
-        return [pscustomobject]$result
-    }
-    $login = ($resp.Content | ConvertFrom-Json).login
-    $scopesRaw = $resp.Headers['X-OAuth-Scopes']
-    if ($scopesRaw -is [array]) { $scopesRaw = ($scopesRaw -join ', ') }
-    $scopes = [string]$scopesRaw
-    $result.Login = $login
-    $result.Scopes = $scopes
-    if ([string]::IsNullOrWhiteSpace($scopes)) {
-        # Fine-grained PAT — scope header empty; caller must have Packages Write on Vardy-Party.
-        $result.Ok = $true
-        $result.Reason = "fine-grained as $login (ensure Packages: Write on Vardy-Party)"
-        return [pscustomobject]$result
-    }
-    if ($scopes -match '(?i)(^|,\s*)write:packages(\s*,|$)') {
-        $result.Ok = $true
-        $result.Reason = "classic PAT as $login with write:packages"
-        return [pscustomobject]$result
-    }
-    $result.Reason = "classic PAT as $login lacks write:packages (scopes: $scopes). Create a PAT with write:packages and authorize SSO for Vardy-Party."
-    return [pscustomobject]$result
-}
+    param([Parameter(Mandatory)][string]$PublishDir)
 
-function Set-DotEnvValue([string]$envFile, [string]$key, [string]$value) {
-    $lines = @()
-    $found = $false
-    if (Test-Path -LiteralPath $envFile) {
-        foreach ($line in Get-Content -LiteralPath $envFile) {
-            if ($line -match "^\s*$([regex]::Escape($key))\s*=") {
-                $lines += "$key=$value"
-                $found = $true
+    $shipped = [System.Collections.Generic.List[string]]::new()
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("vp-plugins-" + [guid]::NewGuid().ToString('n'))
+    try {
+        foreach ($plugin in Get-StrategyPluginManifest) {
+            $nupkg = $null
+            $source = $null
+            $version = $plugin.version
+            if ($builtStrategyNupkgs.ContainsKey($plugin.id)) {
+                $nupkg = $builtStrategyNupkgs[$plugin.id]
+                $version = $publishedStrategyVersions[$plugin.id]
+                $source = 'built from Strategies checkout'
             }
-            else { $lines += $line }
+            elseif ($SkipStrategiesPack -and ($prior = Find-PriorLocalNupkg $plugin.id)) {
+                $nupkg = $prior.FullName
+                $version = $prior.BaseName.Substring($plugin.id.Length + 1)
+                $source = 'prior local-nuget pack'
+            }
+            else {
+                $token = $env:NUGET_GITHUB_TOKEN
+                if ([string]::IsNullOrWhiteSpace($token)) { $token = Get-DotEnvValue $envFile 'NUGET_GITHUB_TOKEN' }
+                if ([string]::IsNullOrWhiteSpace($token)) {
+                    throw "No local pack for $($plugin.id) and no NUGET_GITHUB_TOKEN (read:packages) to fetch $($plugin.version) from the feed. Run without -SkipStrategiesPack so it is packed from the Strategies checkout."
+                }
+                $nupkg = Join-Path $scratch "$($plugin.id).$($plugin.version).nupkg"
+                Save-GitHubNuGetPackage -Id $plugin.id -Version $plugin.version -OutFile $nupkg -Token $token
+                $source = 'GitHub Packages feed'
+            }
+            $names = @(Get-NupkgLibAssemblyNames -Nupkg $nupkg)
+            if ($names.Count -eq 0) { throw "No lib assemblies in $($plugin.id) ($nupkg)." }
+            Add-PluginAssemblies -PublishDir $PublishDir -PluginNupkg $nupkg -AssemblyNames $names
+            $line = "$($plugin.id) $version ($source)"
+            $shipped.Add($line)
+            Write-Host "  plugin $line -> $($names -join ', ')" -ForegroundColor DarkGray
         }
     }
-    if (-not $found) { $lines += "$key=$value" }
-    $dir = Split-Path $envFile -Parent
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-    Set-Content -LiteralPath $envFile -Value $lines -Encoding utf8
-}
-
-function Get-NugetPushApiKey([string]$envFile) {
-    $candidates = [System.Collections.Generic.List[object]]::new()
-    if (-not [string]::IsNullOrWhiteSpace($env:NUGET_GITHUB_TOKEN)) {
-        $candidates.Add([pscustomobject]@{ Source = 'env:NUGET_GITHUB_TOKEN'; Token = $env:NUGET_GITHUB_TOKEN.Trim() })
+    finally {
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
     }
-    $fromFile = Get-DotEnvValue $envFile 'NUGET_GITHUB_TOKEN'
-    if (-not [string]::IsNullOrWhiteSpace($fromFile)) {
-        $candidates.Add([pscustomobject]@{ Source = '.env NUGET_GITHUB_TOKEN'; Token = $fromFile.Trim() })
-    }
-    try {
-        $gh = (gh auth token --user Vardy-Party).Trim()
-        if ($gh) { $candidates.Add([pscustomobject]@{ Source = 'gh auth Vardy-Party'; Token = $gh }) }
-    }
-    catch { }
-
-    $lastReason = 'no NUGET_GITHUB_TOKEN candidates'
-    foreach ($c in $candidates) {
-        $probe = Test-GithubPackagesWriteToken $c.Token
-        if ($probe.Ok) {
-            Write-Host "  NuGet push auth: $($c.Source) — $($probe.Reason)" -ForegroundColor DarkGray
-            return $c.Token
-        }
-        $lastReason = "$($c.Source): $($probe.Reason)"
-        Write-Host "  skip $($c.Source): $($probe.Reason)" -ForegroundColor DarkYellow
-    }
-    throw "Need a GitHub PAT with write:packages (SSO for Vardy-Party). $lastReason"
+    return @($shipped)
 }
 
 function Find-SdkTool([string]$exeName) {
@@ -333,74 +319,6 @@ function Write-ReleaseProvenance {
     return $path
 }
 
-function Get-TagCommitSha([string]$repo, [string]$tag) {
-    # Peel annotated tags to the commit SHA the release should target.
-    $sha = (gh api "repos/$repo/commits/$tag" --jq .sha 2>$null)
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) { return $null }
-    return $sha.Trim()
-}
-
-function Publish-GitHubReleaseWithTarget {
-    param(
-        [Parameter(Mandatory)][string]$Repo,
-        [Parameter(Mandatory)][string]$Tag,
-        [Parameter(Mandatory)][string]$TargetCommit,
-        [Parameter(Mandatory)][string]$Title,
-        [Parameter(Mandatory)][string]$Notes,
-        [Parameter(Mandatory)][string[]]$Assets,
-        [switch]$Latest
-    )
-    $assetArgs = @($Assets | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
-    if ($assetArgs.Count -eq 0) { throw "No assets to publish for $Repo $Tag" }
-
-    $exists = $false
-    if (gh release view $Tag --repo $Repo 2>$null) { $exists = $true }
-
-    $currentTarget = $null
-    if ($exists) {
-        $currentTarget = Get-TagCommitSha $Repo $Tag
-    }
-
-    $recreate = $false
-    if ($exists -and $currentTarget -and ($currentTarget.ToLowerInvariant() -ne $TargetCommit.ToLowerInvariant())) {
-        Write-Host "Tag $Tag currently points at $currentTarget; recreating release to target $TargetCommit" -ForegroundColor Yellow
-        $recreate = $true
-    }
-    elseif ($exists -and -not $currentTarget) {
-        Write-Host "Could not resolve current target for $Tag; recreating release at $TargetCommit" -ForegroundColor Yellow
-        $recreate = $true
-    }
-
-    if ($recreate) {
-        gh release delete $Tag --repo $Repo --yes --cleanup-tag
-        if ($LASTEXITCODE -ne 0) { throw "gh release delete $Repo $Tag failed" }
-        $exists = $false
-    }
-
-    if ($exists) {
-        # Wrap: a single path string character-splats under @.
-        gh release upload $Tag @assetArgs --repo $Repo --clobber
-        if ($LASTEXITCODE -ne 0) { throw "gh release upload $Repo $Tag failed" }
-        $editArgs = @('release', 'edit', $Tag, '--repo', $Repo, '--notes', $Notes, '--title', $Title)
-        if ($Latest) { $editArgs += '--latest' }
-        & gh @editArgs
-        if ($LASTEXITCODE -ne 0) { throw "gh release edit $Repo $Tag failed" }
-    }
-    else {
-        $createArgs = @(
-            'release', 'create', $Tag
-        ) + $assetArgs + @(
-            '--repo', $Repo,
-            '--title', $Title,
-            '--notes', $Notes,
-            '--target', $TargetCommit
-        )
-        if ($Latest) { $createArgs += '--latest' }
-        & gh @createArgs
-        if ($LASTEXITCODE -ne 0) { throw "gh release create $Repo $Tag failed" }
-    }
-}
-
 function Get-ProvenancePublishProps([string]$version, [string]$commitSha) {
     if ([string]::IsNullOrWhiteSpace($commitSha)) {
         throw 'Cannot stamp InformationalVersion without a commit SHA (clean HEAD required for publish-quality builds).'
@@ -439,7 +357,8 @@ function Invoke-WithAuth0InjectedAppsettings {
         [string]$AppsettingsPath,
         [scriptblock]$Action
     )
-    $backup = Join-Path $env:TEMP ("vp-appsettings-{0}.json" -f [guid]::NewGuid().ToString('n'))
+    # $env:TEMP is unset on Linux/WSL.
+    $backup = Join-Path ([IO.Path]::GetTempPath()) ("vp-appsettings-{0}.json" -f [guid]::NewGuid().ToString('n'))
     Copy-Item -LiteralPath $AppsettingsPath -Destination $backup -Force
     try {
         & (Join-Path $PSScriptRoot 'merge-appsettings-auth0.ps1') -AppsettingsPath $AppsettingsPath
@@ -448,36 +367,6 @@ function Invoke-WithAuth0InjectedAppsettings {
     finally {
         Copy-Item -LiteralPath $backup -Destination $AppsettingsPath -Force
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Publish-R2Object {
-    param(
-        [string]$ApiRepoPath,
-        [string]$Key,
-        [string]$FilePath,
-        [string]$ContentType,
-        [string]$ContentDisposition
-    )
-    Push-Location $ApiRepoPath
-    try {
-        Write-Host "R2 put $Key ← $FilePath" -ForegroundColor Cyan
-        # Current wrangler: objectPath is {bucket}/{key} — no --bucket flag.
-        $objectPath = "vardyparty-installers/$Key"
-        $wranglerArgs = @(
-            'wrangler', 'r2', 'object', 'put', $objectPath,
-            '--file', $FilePath,
-            '--content-type', $ContentType,
-            '--remote'
-        )
-        if ($ContentDisposition) {
-            $wranglerArgs += @('--content-disposition', $ContentDisposition)
-        }
-        & npx --yes @wranglerArgs
-        if ($LASTEXITCODE -ne 0) { throw "wrangler r2 object put failed for $Key" }
-    }
-    finally {
-        Pop-Location
     }
 }
 
@@ -497,32 +386,28 @@ function Require-Ok([bool]$ok, [string]$message) {
     }
 }
 
-# Sibling repos
-try {
-    $ClientRepo = Resolve-SiblingRepo $ClientRepo @('VardyParty-Client', 'Client')
-    Require-Ok $true "Client repo: $ClientRepo"
-}
-catch {
-    Require-Ok $false "Client repo: $($_.Exception.Message)"
+# Sibling repos (Client only matters for the Windows builds; on Linux it is
+# auto-skipped, so a Linux-only checkout does not fail on a missing sibling)
+if (-not $SkipClient) {
+    try {
+        $ClientRepo = Resolve-SiblingRepo $ClientRepo @('VardyParty-Client', 'Client')
+        Require-Ok $true "Client repo: $ClientRepo"
+    }
+    catch {
+        Require-Ok $false "Client repo: $($_.Exception.Message)"
+    }
 }
 
-if (-not $SkipLocalService -or -not $SkipStrategiesPack) {
+# Strategies is only needed to pack the plugins (skipped with -SkipStrategiesPack, which
+# falls back to earlier local-nuget packs or the feed). The sibling directory must be
+# named exactly "Strategies" (case-sensitive on Linux) unless -StrategiesRepo is given.
+if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
     try {
         $StrategiesRepo = Resolve-SiblingRepo $StrategiesRepo @('Strategies')
         Require-Ok $true "Strategies repo: $StrategiesRepo"
     }
     catch {
         Require-Ok $false "Strategies repo: $($_.Exception.Message)"
-    }
-}
-
-if (-not $SkipPublish) {
-    try {
-        $ApiRepo = Resolve-SiblingRepo $ApiRepo @('VardyParty-API', 'API', 'Api')
-        Require-Ok $true "API repo (wrangler R2): $ApiRepo"
-    }
-    catch {
-        Require-Ok $false "API repo: $($_.Exception.Message)"
     }
 }
 
@@ -537,8 +422,9 @@ Write-Host ("  SHAs  LS={0} Client={1} Strategies={2}" -f `
         $(if ($ClientRepo) { Get-GitShortSha $ClientRepo } else { 'n/a' }), `
         $(if ($StrategiesRepo) { Get-GitShortSha $StrategiesRepo } else { 'n/a' })) -ForegroundColor DarkGray
 
-# PFX — ask first if not in env/.env (not needed for publish-only)
-if (-not $PublishOnly) {
+# PFX — Windows MSIX signing only; Linux runs skip it (no PFX file, no prompt)
+$needsWindowsSigning = $IsWindowsHost -and ((-not $SkipLocalService -and -not $SkipLocalServiceWindows) -or (-not $SkipClient))
+if ($needsWindowsSigning) {
     if ([string]::IsNullOrWhiteSpace($PfxPath)) {
         $PfxPath = Join-Path $ClientRepo 'certs\vardyparty.pfx'
     }
@@ -572,7 +458,7 @@ if (-not $PublishOnly) {
 
 # LocalService Auth0 from .env
 Import-Auth0EnvFromDotEnv $envFile
-if (-not $PublishOnly -and -not $SkipLocalService) {
+if (-not $SkipLocalService) {
     $domain = $env:AUTH0_DOMAIN
     $audience = $env:AUTH0_AUDIENCE
     if ([string]::IsNullOrWhiteSpace($domain)) {
@@ -588,8 +474,8 @@ if (-not $PublishOnly -and -not $SkipLocalService) {
 }
 
 # Client user-secrets (PatchAppSettings)
-if (-not $PublishOnly -and -not $SkipClient) {
-    $clientCsproj = Join-Path $ClientRepo 'VardyParty\VardyParty.csproj'
+if (-not $SkipClient) {
+    $clientCsproj = Join-Path $ClientRepo 'VardyParty/VardyParty.csproj'
     $secretsList = & dotnet user-secrets list --project $clientCsproj 2>$null | Out-String
     $hasDomain = $secretsList -match '(?m)^Auth0:Domain\s*='
     $hasClientId = $secretsList -match '(?m)^Auth0:ClientId\s*='
@@ -599,106 +485,29 @@ if (-not $PublishOnly -and -not $SkipClient) {
     Require-Ok $hasAudience 'Client user-secrets Auth0:Audience'
 }
 
-# NuGet write PAT — validate before any version bump / pack
-if (-not $SkipPublish -and -not $SkipNugetPublish -and -not $SkipLocalService -and -not $SkipStrategiesPack) {
-    $nugetKey = $null
-    try { $nugetKey = Get-NugetPushApiKey $envFile } catch {
-        Write-Host "  $($_.Exception.Message)" -ForegroundColor DarkYellow
+# Linux snap: on Windows it goes through WSL; on Linux snapcraft runs natively.
+if (-not $SkipLocalService -and -not $SkipSnap) {
+    if ($IsLinuxHost) {
+        $sc = Get-Command snapcraft -ErrorAction SilentlyContinue
+        Require-Ok ($null -ne $sc) 'snapcraft available (or pass -SkipSnap)'
     }
-    if ([string]::IsNullOrWhiteSpace($nugetKey)) {
-        Write-Host ''
-        Write-Host 'GitHub Packages push needs a PAT with write:packages (classic) or Packages: Write (fine-grained),' -ForegroundColor Yellow
-        Write-Host 'authorized for SSO on the Vardy-Party org. The read:packages restore token is not enough;' -ForegroundColor Yellow
-        Write-Host 'gh auth as Vardy-Party currently has repo/workflow only — not write:packages.' -ForegroundColor Yellow
-        Write-Host 'Create: GitHub → Settings → Developer settings → Personal access tokens.' -ForegroundColor DarkGray
-        $nugetKey = Read-Host 'Paste NUGET_GITHUB_TOKEN (write:packages)'
-        if ($nugetKey) {
-            $nugetKey = $nugetKey.Trim()
-            $probe = Test-GithubPackagesWriteToken $nugetKey
-            if ($probe.Ok) {
-                $env:NUGET_GITHUB_TOKEN = $nugetKey
-                $save = Read-Host "Save to $envFile as NUGET_GITHUB_TOKEN? [Y/n]"
-                if ($save -notmatch '^(n|no)$') {
-                    Set-DotEnvValue $envFile 'NUGET_GITHUB_TOKEN' $nugetKey
-                    Write-Host "  wrote NUGET_GITHUB_TOKEN to .env ($($probe.Reason))" -ForegroundColor Green
-                }
-            }
-            else {
-                Write-Host "  pasted token rejected: $($probe.Reason)" -ForegroundColor Red
-                $nugetKey = $null
-            }
+    elseif ($IsWindowsHost) {
+        $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+        if (-not $wslCmd) {
+            Require-Ok $false 'WSL required for the Linux snap (or pass -SkipSnap)'
         }
-    }
-    Require-Ok (-not [string]::IsNullOrWhiteSpace($nugetKey)) `
-        'NUGET_GITHUB_TOKEN with write:packages (validated against api.github.com/user)'
-    if ($nugetKey) { $env:NUGET_GITHUB_TOKEN = $nugetKey }
-
-    $nugetUser = $env:NUGET_GITHUB_USERNAME
-    if ([string]::IsNullOrWhiteSpace($nugetUser)) { $nugetUser = Get-DotEnvValue $envFile 'NUGET_GITHUB_USERNAME' }
-    if ([string]::IsNullOrWhiteSpace($nugetUser)) {
-        $nugetUser = Read-Host 'NUGET_GITHUB_USERNAME (GitHub login that owns the PAT)'
-        if ($nugetUser) {
-            $env:NUGET_GITHUB_USERNAME = $nugetUser.Trim()
-            Set-DotEnvValue $envFile 'NUGET_GITHUB_USERNAME' $env:NUGET_GITHUB_USERNAME
+        else {
+            $sc = & wsl.exe -e bash -lc 'command -v snapcraft' 2>$null
+            Require-Ok (-not [string]::IsNullOrWhiteSpace($sc)) 'snapcraft available in WSL (or pass -SkipSnap)'
         }
-    }
-    Require-Ok (-not [string]::IsNullOrWhiteSpace($nugetUser)) 'NUGET_GITHUB_USERNAME set (for restore auth)'
-}
-
-# gh as Vardy-Party (Releases)
-if (-not $SkipPublish) {
-    $ghToken = $null
-    try { $ghToken = (gh auth token --user Vardy-Party).Trim() } catch { }
-    if ([string]::IsNullOrWhiteSpace($ghToken)) {
-        Require-Ok $false 'gh auth as Vardy-Party (needed for GitHub Releases). Run: gh auth login'
     }
     else {
-        Require-Ok $true 'gh auth token --user Vardy-Party'
+        Require-Ok $false 'The Linux snap needs Windows+WSL or Linux (or pass -SkipSnap)'
     }
 }
 
-# Wrangler / Cloudflare for R2
-if (-not $SkipPublish) {
-    if ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN)) {
-        $cf = Get-DotEnvValue $envFile 'CLOUDFLARE_API_TOKEN'
-        if ($cf) { $env:CLOUDFLARE_API_TOKEN = $cf }
-    }
-    $wranglerOk = $false
-    Push-Location $ApiRepo
-    try {
-        $who = & npx --yes wrangler whoami 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $who -notmatch '(?i)not logged|error|unauthorized|invalid access token') {
-            $wranglerOk = $true
-        }
-        elseif ($who -match '(?i)invalid access token' -and $env:CLOUDFLARE_API_TOKEN) {
-            # Stale/bad CLOUDFLARE_API_TOKEN overrides OAuth login — retry without it.
-            Write-Host '  CLOUDFLARE_API_TOKEN rejected; retrying wrangler whoami with OAuth session…' -ForegroundColor DarkYellow
-            Remove-Item Env:CLOUDFLARE_API_TOKEN -ErrorAction SilentlyContinue
-            $who = & npx --yes wrangler whoami 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0 -and $who -notmatch '(?i)not logged|error|unauthorized|invalid access token') {
-                $wranglerOk = $true
-            }
-        }
-    }
-    catch { }
-    finally { Pop-Location }
-    Require-Ok $wranglerOk 'wrangler logged in (or valid CLOUDFLARE_API_TOKEN) for R2 uploads'
-}
-
-# Pi / WSL
-if (-not $SkipLocalService -and -not $SkipPi) {
-    $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
-    if (-not $wslCmd) {
-        Require-Ok $false 'WSL required for Pi snap (or pass -SkipPi)'
-    }
-    else {
-        $sc = & wsl.exe -e bash -lc 'command -v snapcraft' 2>$null
-        Require-Ok (-not [string]::IsNullOrWhiteSpace($sc)) 'snapcraft available in WSL (or pass -SkipPi)'
-    }
-}
-
-# SDK tools for MSIX
-if (-not $PublishOnly -and (-not $SkipLocalService -or -not $SkipClient)) {
+# SDK tools for MSIX (Windows only)
+if ($IsWindowsHost -and (-not $SkipLocalService -or -not $SkipClient)) {
     try {
         $null = Find-SdkTool 'makeappx.exe'
         Require-Ok $true 'makeappx.exe (Windows SDK)'
@@ -716,28 +525,22 @@ if ($preflightErrors.Count -gt 0) {
     Write-Host 'Preflight failed. Fix these before building:' -ForegroundColor Red
     foreach ($e in $preflightErrors) { Write-Host "  - $e" -ForegroundColor Red }
     Write-Host ''
-    Write-Host 'Typical sources: M3U8-resolver/.env (Auth0, NUGET_*, WINDOWS_CERT_PASSWORD),' -ForegroundColor Yellow
-    Write-Host 'Client user-secrets, gh auth --user Vardy-Party, wrangler login, WSL snapcraft.' -ForegroundColor Yellow
+    Write-Host 'Typical sources: this repo''s .env (Auth0, WINDOWS_CERT_PASSWORD),' -ForegroundColor Yellow
+    Write-Host 'Client user-secrets (Windows), snapcraft (in WSL on Windows), sibling Strategies checkout.' -ForegroundColor Yellow
     throw "Preflight failed with $($preflightErrors.Count) issue(s)."
 }
 
 Write-Host "`nPreflight passed." -ForegroundColor Green
 
-$localServiceCsproj = Join-Path $repoRoot 'VardyParty.LocalService\VardyParty.LocalService.csproj'
+# Forward slashes: these reach `dotnet` and Test-Path on Linux as well as Windows.
+$localServiceCsproj = Join-Path $repoRoot 'VardyParty.LocalService/VardyParty.LocalService.csproj'
 $localNuget = Join-Path $repoRoot 'local-nuget'
-$appsettings = Join-Path $repoRoot 'VardyParty.LocalService\appsettings.json'
+$appsettings = Join-Path $repoRoot 'VardyParty.LocalService/appsettings.json'
 
-if ($PublishOnly) {
-    $outRoot = (Resolve-Path -LiteralPath $PublishFromDir).Path
-    $stamp = Split-Path $outRoot -Leaf
-    Write-Host "Publish-only from: $outRoot" -ForegroundColor Cyan
-}
-else {
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $outRoot = Join-Path $repoRoot "artifacts\local-release\$stamp"
-    New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
-    Write-Host "Output folder: $outRoot" -ForegroundColor Cyan
-}
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$outRoot = Join-Path $repoRoot "artifacts/local-release/$stamp"
+New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
+Write-Host "Output folder: $outRoot" -ForegroundColor Cyan
 
 # ── Version bumps ───────────────────────────────────────────────────────────
 $bumpedLocalService = $null
@@ -779,145 +582,67 @@ if (-not $bumpedClientDisplay -and -not $SkipClient) {
 }
 $lsVersion = if ($bumpedLocalService) { $bumpedLocalService } else { Get-CsprojVersion $localServiceCsproj }
 
-# ── Strategies pack (+ optional GitHub Packages publish) ────────────────────
+# ── Strategies pack (local-nuget only; nothing is pushed to any feed) ───────
+# Plugin ids come from packaging/strategy-plugins.json; each is packed from the
+# sibling Strategies checkout at the version its csproj carries (the Strategies
+# checkout is not modified). The host does not reference these packages: the packs are
+# unpacked next to each published host further down (Add-LocalStrategyPlugins).
 $publishedStrategyVersions = @{}
+$builtStrategyNupkgs = @{}
 if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
-    $nugetLabel = if (-not $SkipPublish -and -not $SkipNugetPublish) { ' → GitHub Packages' } else { '' }
-    Write-Host "`n=== Strategies NuGet (tip → pack$nugetLabel) ===" -ForegroundColor Cyan
+    Write-Host "`n=== Strategies NuGet (tip → local-nuget) ===" -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $localNuget | Out-Null
-    $strategiesArtifacts = Join-Path $StrategiesRepo 'artifacts\nuget'
+    $strategiesArtifacts = Join-Path $StrategiesRepo 'artifacts/nuget'
     New-Item -ItemType Directory -Force -Path $strategiesArtifacts | Out-Null
-    $strategyPacks = @(
-        @{ Id = 'VardyParty.LocalService.Abstractions'; Rel = 'VardyParty.LocalService.Abstractions\VardyParty.LocalService.Abstractions.csproj' }
-        @{ Id = 'VardyParty.LocalService.V1'; Rel = 'VardyParty.LocalService.V1\VardyParty.LocalService.V1.csproj' }
-        @{ Id = 'VardyParty.LocalService.V2'; Rel = 'VardyParty.LocalService.V2\VardyParty.LocalService.V2.csproj' }
-        @{ Id = 'VardyParty.LocalService.V1.Scrape'; Rel = 'VardyParty.LocalService.V1.Scrape\VardyParty.LocalService.V1.Scrape.csproj' }
-        @{ Id = 'VardyParty.LocalService.V2.Scrape'; Rel = 'VardyParty.LocalService.V2.Scrape\VardyParty.LocalService.V2.Scrape.csproj' }
-    )
+    $strategyPacks = foreach ($plugin in Get-StrategyPluginManifest) {
+        @{ Id = $plugin.id; Rel = "$($plugin.id)/$($plugin.id).csproj" }
+    }
 
-    $doNugetPush = -not $SkipPublish -and -not $SkipNugetPublish
-    $nugetApiKey = $null
-    if ($doNugetPush) {
-        $nugetApiKey = Get-NugetPushApiKey $envFile
+    # Every plugin in the manifest is required: a missing project is an error, not a skip.
+    $missingProjects = @($strategyPacks | Where-Object { -not (Test-Path -LiteralPath (Join-Path $StrategiesRepo $_.Rel)) })
+    if ($missingProjects.Count -gt 0) {
+        throw "Strategies checkout $StrategiesRepo is missing: $(($missingProjects | ForEach-Object { $_.Rel }) -join ', ')"
     }
 
     foreach ($pack in $strategyPacks) {
         $proj = Join-Path $StrategiesRepo $pack.Rel
-        if (-not (Test-Path -LiteralPath $proj)) { Write-Host "Skip missing $($pack.Id)"; continue }
 
-        $restoreCsprojVersion = $null
-        if ($doNugetPush -and -not $SkipVersionBump) {
-            # Patch-bump Strategies csproj Version (left dirty for commit), then pack that version.
-            $oldVer = Get-CsprojVersion $proj
-            $newVer = Step-PatchSemVer $oldVer
-            Set-CsprojVersion $proj $newVer
-            Write-Host "$($pack.Id) Version: $oldVer → $newVer" -ForegroundColor Green
-            $packVersion = $newVer
-        }
-        else {
-            # Offline restore only: align this project's csproj Version to the LocalService pin.
-            $packVersion = Get-PackagePin $localServiceCsproj $pack.Id
-            $restoreCsprojVersion = Get-CsprojVersion $proj
-            Set-CsprojVersion $proj $packVersion
-            Write-Host "Pack $($pack.Id) as pin $packVersion (no Strategies Version bump)" -ForegroundColor DarkGray
-        }
+        $packVersion = Get-CsprojVersion $proj
+        Write-Host "Pack $($pack.Id) $packVersion (csproj Version as is)" -ForegroundColor DarkGray
 
         # Do NOT pass /p:Version= or /p:PackageVersion= — those flow through the ProjectReference
         # graph and stamp every dependency as the leaf package's version (e.g. V1.Scrape 0.1.10
         # declaring V1 >= 0.1.10 while V1 was only 0.1.4 → NU1605 downgrade).
-        try {
-            & dotnet pack $proj -c $Configuration -o $strategiesArtifacts --nologo
-            if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed for $($pack.Id)" }
-        }
-        finally {
-            if ($null -ne $restoreCsprojVersion) {
-                Set-CsprojVersion $proj $restoreCsprojVersion
-            }
-        }
+        & dotnet pack $proj -c $Configuration -o $strategiesArtifacts --nologo
+        if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed for $($pack.Id)" }
         $nupkg = Get-ChildItem -LiteralPath $strategiesArtifacts -Filter "$($pack.Id).$packVersion.nupkg" -File |
             Select-Object -First 1
         if (-not $nupkg) { throw "Missing nupkg $($pack.Id).$packVersion" }
         Copy-Item $nupkg.FullName $localNuget -Force
         $publishedStrategyVersions[$pack.Id] = $packVersion
+        $builtStrategyNupkgs[$pack.Id] = (Join-Path $localNuget $nupkg.Name)
 
-        if ($doNugetPush) {
-            Write-Host "nuget push $($nupkg.Name) → github-vardy-party" -ForegroundColor Cyan
-            & dotnet nuget push $nupkg.FullName `
-                --source 'https://nuget.pkg.github.com/Vardy-Party/index.json' `
-                --api-key $nugetApiKey `
-                --skip-duplicate
-            if ($LASTEXITCODE -ne 0) {
-                throw "dotnet nuget push failed for $($pack.Id) $packVersion (need write:packages on the PAT)."
-            }
-        }
     }
 
-    if ($doNugetPush -and $publishedStrategyVersions.Count -gt 0) {
-        Write-Host "Retargeting LocalService PackageReference pins…" -ForegroundColor Cyan
-        foreach ($id in $publishedStrategyVersions.Keys) {
-            $ver = $publishedStrategyVersions[$id]
-            $oldPin = Get-PackagePin $localServiceCsproj $id
-            if ($oldPin -ne $ver) {
-                Set-PackagePin $localServiceCsproj $id $ver
-                Write-Host "  $id $oldPin → $ver" -ForegroundColor Green
-            }
-        }
-    }
-
-    & dotnet nuget locals http-cache --clear | Out-Null
 }
 
-& (Join-Path $PSScriptRoot 'ensure-github-packages-auth.ps1') -RepoRoot $repoRoot | Out-Null
-
 $localMsixDest = $null
-$piSnapDest = $null
+$linuxSnapDest = $null
 $clientMsixDest = $null
 $clientApkDest = $null
 $cerDest = $null
+$shippedPlugins = [ordered]@{}
 
 function Find-LatestLocalReleaseFile([string]$filter) {
-    $root = Join-Path $repoRoot 'artifacts\local-release'
+    $root = Join-Path $repoRoot 'artifacts/local-release'
     if (-not (Test-Path -LiteralPath $root)) { return $null }
     return Get-ChildItem -LiteralPath $root -Recurse -Filter $filter -File -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
 }
 
-if ($PublishOnly) {
-    Write-Host "`n=== Publish-only: wiring artifacts from $outRoot ===" -ForegroundColor Cyan
-    $localMsixDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty.LocalService-win-x64-*.msix' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $piSnapDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'vardyparty-local-service_arm64-*.snap' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $clientMsixDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty-windows-v*-b*.msix' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $clientApkDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty-android-v*-b*.apk' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $cerPath = Join-Path $outRoot 'vardyparty.cer'
-    if (Test-Path -LiteralPath $cerPath) { $cerDest = $cerPath }
-
-    if ($localMsixDest -and $localMsixDest -match 'win-x64-(\d+\.\d+\.\d+)\.msix$') {
-        $lsVersion = $Matches[1]
-    }
-    if ($clientMsixDest -and $clientMsixDest -match 'windows-v(\d+\.\d+\.\d+)-b(\d+)\.msix$') {
-        $bumpedClientDisplay = $Matches[1]
-        $clientBuild = $Matches[2]
-    }
-    elseif ($clientApkDest -and $clientApkDest -match 'android-v(\d+\.\d+\.\d+)-b(\d+)\.apk$') {
-        $bumpedClientDisplay = $Matches[1]
-        $clientBuild = $Matches[2]
-    }
-
-    Write-Host "  LocalService MSIX: $localMsixDest"
-    Write-Host "  Pi snap:           $(if ($piSnapDest) { $piSnapDest } else { '(none)' })"
-    Write-Host "  Client MSIX:       $clientMsixDest"
-    Write-Host "  Client APK:        $clientApkDest"
-    Write-Host "  CER:               $cerDest"
-    Write-Host "  Versions: LS=$lsVersion Client=$bumpedClientDisplay build=$clientBuild"
-}
-
-# ── LocalService Windows MSIX ───────────────────────────────────────────────
-if (-not $PublishOnly -and -not $SkipLocalService -and $SkipLocalServiceWindows) {
+# ── LocalService Windows MSIX (Windows only; -SkipLocalServiceWindows is a no-op elsewhere) ──
+if (-not $SkipLocalService -and $SkipLocalServiceWindows -and $IsWindowsHost) {
     Write-Host "`n=== LocalService Windows MSIX (skipped — reuse prior artifact) ===" -ForegroundColor Cyan
     $prior = Find-LatestLocalReleaseFile "VardyParty.LocalService-win-x64-$lsVersion.msix"
     if (-not $prior) {
@@ -932,23 +657,25 @@ if (-not $PublishOnly -and -not $SkipLocalService -and $SkipLocalServiceWindows)
     }
     Write-Host "Reusing $($prior.FullName) → $($script:localMsixDest)" -ForegroundColor Green
 }
-elseif (-not $PublishOnly -and -not $SkipLocalService) {
+elseif (-not $SkipLocalService -and $IsWindowsHost) {
     Write-Host "`n=== LocalService Windows MSIX (Auth0 injected) ===" -ForegroundColor Cyan
     Invoke-WithAuth0InjectedAppsettings -AppsettingsPath $appsettings -Action {
-        $publishRoot = Join-Path $repoRoot 'artifacts\publish\win-x64'
-        $layoutRoot = Join-Path $repoRoot 'artifacts\msix-layout'
-        $installers = Join-Path $repoRoot 'artifacts\installers'
+        $publishRoot = Join-Path $repoRoot 'artifacts/publish/win-x64'
+        $layoutRoot = Join-Path $repoRoot 'artifacts/msix-layout'
+        $installers = Join-Path $repoRoot 'artifacts/installers'
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $publishRoot, $layoutRoot
         New-Item -ItemType Directory -Force -Path $publishRoot, $installers | Out-Null
 
         $lsStampSha = Get-GitHeadSha $repoRoot
         $lsStampProps = Get-ProvenancePublishProps $lsVersion $lsStampSha
         & dotnet publish $localServiceCsproj -c $Configuration -r win-x64 --self-contained true `
-            -o $publishRoot --force /p:RestoreAdditionalProjectSources=$localNuget @lsStampProps
+            -o $publishRoot --force @lsStampProps
         if ($LASTEXITCODE -ne 0) { throw 'LocalService win-x64 publish failed' }
 
+        Write-Host 'Adding Strategies plugins to the win-x64 layout' -ForegroundColor Cyan
+        $script:shippedPlugins['win-x64'] = Add-LocalStrategyPlugins -PublishDir $publishRoot
         $scrapeDll = Get-ChildItem $publishRoot -Filter 'VardyParty.LocalService.V2.Scrape.dll' -Recurse -File | Select-Object -First 1
-        if (-not $scrapeDll) { throw 'V2.Scrape.dll missing from publish output' }
+        if (-not $scrapeDll) { throw 'V2.Scrape.dll missing from publish output after adding the Strategies plugins' }
 
         $msixVersion = ConvertTo-MsixFourPart $lsVersion
         $appRoot = Join-Path $layoutRoot 'VardyParty.LocalService'
@@ -984,40 +711,123 @@ elseif (-not $PublishOnly -and -not $SkipLocalService) {
     }
 }
 
-# ── LocalService Pi (linux-arm64 snap via WSL) ──────────────────────────────
-if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
-    Write-Host "`n=== LocalService linux-arm64 snap (WSL) ===" -ForegroundColor Cyan
-    $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-    if (-not $wsl) { throw 'WSL is required to build the Raspberry Pi snap. Install WSL + snapcraft, or pass -SkipPi.' }
+function ConvertTo-BashSingleQuoted([string]$text) {
+    return "'" + ($text -replace "'", "'\''") + "'"
+}
+
+function Get-SnapcraftPackBashCommand {
+    <#
+      The one bash command that packs the snap, shared by both hosts: Windows runs it
+      through `wsl.exe -e bash -lc`, Linux through `bash -lc`. Keeping it in one place
+      keeps the apt refresh, clean and pack steps (and their privilege) identical.
+
+      Privilege: `snapcraft --destructive-mode` installs stage-packages with apt, so it
+      runs as root or through passwordless sudo when either exists. The apt index refresh
+      only runs in that case. Without root or sudo it still tries unprivileged, with a
+      warning, because superseded .deb URLs then 404 often. Decided once, in bash, so a
+      missing `sudo` cannot be mistaken for a stale PowerShell $LASTEXITCODE.
+
+      Single line on purpose (CRLF would break `set -euo pipefail` in bash). The
+      SNAPCRAFT_OK marker is what the caller checks: wsl.exe often exits 0 when bash fails.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$SnapDir,
+        [string]$BuildFor
+    )
+    $buildForArg = if ($BuildFor) { " --build-for=$BuildFor" } else { '' }
+    $steps = @(
+        'set -euo pipefail'
+        "cd $(ConvertTo-BashSingleQuoted $SnapDir)"
+        'chmod +x local-service/VardyParty.LocalService'
+        'command -v snapcraft >/dev/null || { echo "snapcraft is not installed" >&2; exit 1; }'
+        'rm -rf "$HOME/.cache/snapcraft/download"'
+        'if [ "$(id -u)" = 0 ]; then SUDO=; CAN_APT=1; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -n"; CAN_APT=1; else SUDO=; CAN_APT=0; echo "WARN: no root and no passwordless sudo; apt indexes are not refreshed and stage-package 404s are common" >&2; fi'
+        'if [ "$CAN_APT" = 1 ]; then $SUDO apt-get update -qq || true; fi'
+        '$SUDO snapcraft clean --destructive-mode 2>/dev/null || true'
+        "`$SUDO snapcraft pack --destructive-mode$buildForArg"
+        'echo SNAPCRAFT_OK'
+    )
+    return ($steps -join '; ')
+}
+
+# ── LocalService Linux snap (Windows via WSL; native on Linux) ────────────
+if (-not $SkipLocalService -and -not $SkipSnap) {
+    # The target follows the host. Windows cross-builds arm64 through WSL (the local WSL
+    # is amd64); Linux builds its own architecture natively.
+    if ($IsWindowsHost) {
+        if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { throw 'WSL is required to build the Linux snap on Windows. Install WSL + snapcraft, or pass -SkipSnap.' }
+        $snapTarget = $snapTargets.arm64
+    }
+    elseif ($IsLinuxHost) {
+        $snapTarget = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
+            'X64' { $snapTargets.amd64 }
+            'Arm64' { $snapTargets.arm64 }
+            default { throw "Unsupported Linux architecture '$_'. Supported: x64, arm64." }
+        }
+        if (-not (Get-Command snapcraft -ErrorAction SilentlyContinue)) { throw 'snapcraft is required to build the Linux snap. Install snapcraft, or pass -SkipSnap.' }
+        if (-not (Get-Command bash -ErrorAction SilentlyContinue)) { throw 'bash is required to run snapcraft.' }
+    }
+    else {
+        throw 'The Linux snap needs Windows+WSL or Linux. Pass -SkipSnap to continue without it.'
+    }
+    $snapRid = $snapTarget.Rid
+    $snapArchTag = $snapTarget.SnapArch
+    $snapIsArm64 = $snapArchTag -eq 'arm64'
+    Write-Host "`n=== LocalService $snapRid snap ===" -ForegroundColor Cyan
 
     Invoke-WithAuth0InjectedAppsettings -AppsettingsPath $appsettings -Action {
-        $armPublish = Join-Path $repoRoot 'artifacts\publish\linux-arm64'
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $armPublish
-        New-Item -ItemType Directory -Force -Path $armPublish | Out-Null
+        $snapPublish = Join-Path $repoRoot "artifacts/publish/$snapRid"
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $snapPublish
+        New-Item -ItemType Directory -Force -Path $snapPublish | Out-Null
         $lsStampSha = Get-GitHeadSha $repoRoot
         $lsStampProps = Get-ProvenancePublishProps $lsVersion $lsStampSha
-        & dotnet publish $localServiceCsproj -c $Configuration -r linux-arm64 --self-contained true `
-            -o $armPublish --force /p:RestoreAdditionalProjectSources=$localNuget @lsStampProps
-        if ($LASTEXITCODE -ne 0) { throw 'LocalService linux-arm64 publish failed' }
+        & dotnet publish $localServiceCsproj -c $Configuration -r $snapRid --self-contained true `
+            -o $snapPublish --force @lsStampProps
+        if ($LASTEXITCODE -ne 0) { throw "LocalService $snapRid publish failed" }
+
+        Write-Host "Adding Strategies plugins to the $snapRid payload" -ForegroundColor Cyan
+        $script:shippedPlugins[$snapRid] = Add-LocalStrategyPlugins -PublishDir $snapPublish
 
         $snapDir = Join-Path $repoRoot 'snap'
         $payload = Join-Path $snapDir 'local-service'
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $payload
         New-Item -ItemType Directory -Force -Path $payload | Out-Null
-        Copy-Item (Join-Path $armPublish '*') $payload -Recurse -Force
+        Copy-Item (Join-Path $snapPublish '*') $payload -Recurse -Force
 
         $snapYaml = Join-Path $snapDir 'snapcraft.yaml'
         $yaml = Get-Content -LiteralPath $snapYaml -Raw
         $yaml = [regex]::Replace($yaml, '(?m)^version:\s*".*"', "version: `"$lsVersion`"")
-        # CI stamps build-on:[arm64] on ubuntu-24.04-arm. Local WSL is amd64, so use
-        # core22 cross plan: build-on amd64 / build-for arm64 (payload already linux-arm64).
-        $yaml = [regex]::Replace(
-            $yaml,
-            '(?ms)^architectures:\s*\r?\n(?:[ \t]*-[^\r\n]*\r?\n)+',
-            "architectures:`n  - build-on: [amd64]`n    build-for: [arm64]`n`n"
-        )
-        $yaml = $yaml -replace 'x86_64-linux-gnu', 'aarch64-linux-gnu'
-        $snapYamlBackup = Join-Path $env:TEMP "snapcraft-$stamp.yaml"
+        # CI stamps build-on:[arm64] on ubuntu-24.04-arm. On Windows the local WSL is
+        # amd64, so use the core22 cross plan: build-on amd64 / build-for arm64
+        # (payload already linux-arm64). On native Linux leave the amd64 template
+        # alone; only an arm64 host needs its build-on rewritten.
+        if ($IsWindowsHost) {
+            $yaml = [regex]::Replace(
+                $yaml,
+                '(?ms)^architectures:\s*\r?\n(?:[ \t]*-[^\r\n]*\r?\n)+',
+                "architectures:`n  - build-on: [amd64]`n    build-for: [arm64]`n`n"
+            )
+        }
+        elseif ($snapIsArm64) {
+            $yaml = [regex]::Replace($yaml, '(?m)^(\s*-\s*build-on:\s*)\[amd64\]', '${1}[arm64]')
+        }
+        # The checked-in yaml is the amd64 template: amd64 builds use it untouched, arm64
+        # builds swap in the arm64 row's values. Either way the yaml must end up pinning
+        # the target's Playwright platform, so template drift fails here, not at first run.
+        $amd64Template = $snapTargets.amd64
+        if ($snapIsArm64) {
+            # The multiarch rewrite is a no-op while the yaml has no multiarch paths; keep it
+            # so a restored LD_LIBRARY_PATH still gets the right arch.
+            $yaml = $yaml.Replace($amd64Template.Multiarch, $snapTarget.Multiarch)
+            $yaml = $yaml.Replace($amd64Template.PlaywrightPlatform, $snapTarget.PlaywrightPlatform)
+            if ($yaml.Contains($amd64Template.PlaywrightPlatform)) {
+                throw "snapcraft.yaml still pins $($amd64Template.PlaywrightPlatform) after the $snapArchTag rewrite"
+            }
+        }
+        if (-not $yaml.Contains("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: $($snapTarget.PlaywrightPlatform)")) {
+            throw "snapcraft.yaml does not pin PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: $($snapTarget.PlaywrightPlatform) for the $snapArchTag snap. Did the template change?"
+        }
+        $snapYamlBackup = Join-Path ([IO.Path]::GetTempPath()) "snapcraft-$stamp.yaml"
         Copy-Item $snapYaml $snapYamlBackup -Force
         try {
             Set-Content -LiteralPath $snapYaml -Value $yaml -Encoding utf8 -NoNewline
@@ -1025,38 +835,53 @@ if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
             $unix = (Get-Content -LiteralPath $snapYaml -Raw) -replace "`r`n", "`n"
             [IO.File]::WriteAllText($snapYaml, $unix)
 
-            # Forward slashes: bare backslashes are eaten before wslpath sees them
-            # (e.g. C:\Users\… → C:Users… → null stdout → .Trim() NRE).
-            $repoWinForWsl = ($repoRoot -replace '\\', '/')
-            $repoWslOut = & wsl.exe wslpath -a $repoWinForWsl 2>&1
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$repoWslOut")) {
-                throw "wslpath failed for '$repoWinForWsl' (exit $LASTEXITCODE): $repoWslOut. Pass -SkipPi to continue without the Pi snap."
+            # snap/*.snap is gitignored and never cleaned: remove old ones so only this run's
+            # snap can be picked up (an old one may be root-owned from a sudo snapcraft run).
+            foreach ($stale in Get-ChildItem -LiteralPath $snapDir -Filter '*.snap' -File) {
+                try { Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop }
+                catch { Write-Warning "Could not remove stale $($stale.Name): $($_.Exception.Message)" }
             }
-            $repoWsl = ("$repoWslOut").Trim()
-            Write-Host "Running snapcraft pack (amd64→arm64) in WSL at $repoWsl/snap …" -ForegroundColor Cyan
-            # One line only (avoid CRLF → bash "pipefail: invalid option name").
-            # Prefer passwordless sudo so apt indexes refresh (else superseded .deb URLs 404).
-            # SNAPCRAFT_OK: wsl.exe often returns exit 0 even when bash fails.
-            $bashLc = "set -euo pipefail; cd '$repoWsl/snap'; chmod +x local-service/VardyParty.LocalService; command -v snapcraft >/dev/null || { echo 'snapcraft not installed in WSL' >&2; exit 1; }; rm -rf `"`$HOME/.cache/snapcraft/download`"; if sudo -n true 2>/dev/null; then sudo -n apt-get update -qq || true; sudo -n snapcraft clean --destructive-mode 2>/dev/null || true; sudo -n snapcraft pack --destructive-mode --build-for=arm64; else echo 'WARN: no passwordless sudo; stage-package 404s are common — use -SkipPi' >&2; snapcraft clean --destructive-mode 2>/dev/null || true; snapcraft pack --destructive-mode --build-for=arm64; fi; echo SNAPCRAFT_OK"
-            $snapcraftOut = & wsl.exe -e bash -lc $bashLc 2>&1
+
+            if ($IsWindowsHost) {
+                # Forward slashes: bare backslashes are eaten before wslpath sees them
+                # (e.g. C:\Users\… → C:Users… → null stdout → .Trim() NRE).
+                $repoWinForWsl = ($repoRoot -replace '\\', '/')
+                $repoWslOut = & wsl.exe wslpath -a $repoWinForWsl 2>&1
+                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$repoWslOut")) {
+                    throw "wslpath failed for '$repoWinForWsl' (exit $LASTEXITCODE): $repoWslOut. Pass -SkipSnap to continue without the snap."
+                }
+                $snapDirForSnapcraft = ("$repoWslOut").Trim() + '/snap'
+                $buildFor = 'arm64'
+                Write-Host "Running snapcraft pack (amd64→arm64) in WSL at $snapDirForSnapcraft …" -ForegroundColor Cyan
+                $snapcraftOut = & wsl.exe -e bash -lc (Get-SnapcraftPackBashCommand -SnapDir $snapDirForSnapcraft -BuildFor $buildFor) 2>&1
+            }
+            else {
+                Write-Host "Running snapcraft pack (native $snapRid) at $snapDir …" -ForegroundColor Cyan
+                $snapcraftOut = & bash -lc (Get-SnapcraftPackBashCommand -SnapDir $snapDir) 2>&1
+            }
             $snapcraftText = ($snapcraftOut | Out-String)
             Write-Host $snapcraftText
             if ($snapcraftText -notmatch 'SNAPCRAFT_OK') {
                 throw @"
-snapcraft pack failed in WSL (amd64→arm64). Pi .snap normally comes from CI ubuntu-24.04-arm; local cross-pack needs passwordless sudo + apt update in WSL.
+snapcraft pack failed ($snapArchTag snap). It needs root or passwordless sudo for the apt refresh; see DEVELOPMENT.md, 'Linux / WSL builds'.
 
-Finish Win helper + Client without Pi:
-  ./scripts/build-local-release.ps1 -SkipVersionBump -SkipStrategiesPack -SkipLocalServiceWindows -SkipPi
+Retry the snap alone:
+  ./scripts/build-local-release.ps1 -SkipVersionBump -SkipStrategiesPack -SkipLocalServiceWindows
 
 $snapcraftText
 "@
             }
-            $snapFile = Get-ChildItem -LiteralPath $snapDir -Filter '*.snap' -File |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if (-not $snapFile) { throw 'No .snap produced under snap/' }
-            $script:piSnapDest = Join-Path $outRoot "vardyparty-local-service_arm64-$lsVersion.snap"
-            Copy-Item $snapFile.FullName $script:piSnapDest -Force
-            Write-Host "Pi snap: $($script:piSnapDest)" -ForegroundColor Green
+
+            # snapcraft names the file <name>_<version>_<arch>.snap.
+            $expectedSnapName = "vardyparty-local-service_${lsVersion}_${snapArchTag}.snap"
+            $snapFile = Get-Item -LiteralPath (Join-Path $snapDir $expectedSnapName) -ErrorAction SilentlyContinue
+            if (-not $snapFile) {
+                $found = @(Get-ChildItem -LiteralPath $snapDir -Filter '*.snap' -File | ForEach-Object { $_.Name }) -join ', '
+                throw "snapcraft did not produce $expectedSnapName under snap/ (found: $(if ($found) { $found } else { 'no .snap files' }))"
+            }
+            $script:linuxSnapDest = Join-Path $outRoot "vardyparty-local-service_$snapArchTag-$lsVersion.snap"
+            Copy-Item $snapFile.FullName $script:linuxSnapDest -Force
+            Write-Host "Linux snap: $($script:linuxSnapDest)" -ForegroundColor Green
         }
         finally {
             Copy-Item $snapYamlBackup $snapYaml -Force
@@ -1065,8 +890,11 @@ $snapcraftText
     }
 }
 
-# ── Client Windows MSIX (signed + PatchAppSettings) ─────────────────────────
-if (-not $PublishOnly -and -not $SkipClient) {
+# ── Client Windows MSIX (signed + PatchAppSettings; Windows only) ───────────
+if (-not $SkipClient -and -not $IsWindowsHost) {
+    Write-Host "`n=== Client Windows MSIX (skipped — Windows only) ===" -ForegroundColor Yellow
+}
+if (-not $SkipClient -and $IsWindowsHost) {
     Write-Host "`n=== Client Windows MSIX (PatchAppSettings + sign) ===" -ForegroundColor Cyan
     Push-Location $ClientRepo
     try {
@@ -1141,7 +969,7 @@ if (-not $PublishOnly -and -not $SkipClient) {
 }
 
 # ── Android APK ─────────────────────────────────────────────────────────────
-if (-not $PublishOnly -and -not $SkipClient -and -not $SkipAndroid) {
+if (-not $SkipClient -and -not $SkipAndroid) {
     Write-Host "`n=== Android APK (PatchAppSettings) ===" -ForegroundColor Cyan
     Push-Location $ClientRepo
     try {
@@ -1159,17 +987,9 @@ if (-not $PublishOnly -and -not $SkipClient -and -not $SkipAndroid) {
     }
 }
 
-# ── Provenance manifest (always, even when -SkipPublish) ────────────────────
-$lsPins = [ordered]@{}
-foreach ($pkgId in @(
-        'VardyParty.LocalService.Abstractions',
-        'VardyParty.LocalService.V1',
-        'VardyParty.LocalService.V2',
-        'VardyParty.LocalService.V1.Scrape',
-        'VardyParty.LocalService.V2.Scrape'
-    )) {
-    try { $lsPins[$pkgId] = Get-PackagePin $localServiceCsproj $pkgId } catch { }
-}
+# ── Provenance manifest (written locally; nothing is published from here) ───
+# provenance.json is a local build record (what went into these artifacts). Nothing
+# reads it automatically and nothing is published from it.
 # Refresh SHAs after bumps (may still be dirty — recorded separately).
 $provenanceShas.localservice = Get-GitHeadSha $repoRoot
 if ($ClientRepo) { $provenanceShas.client = Get-GitHeadSha $ClientRepo }
@@ -1178,7 +998,7 @@ if ($StrategiesRepo) { $provenanceShas.strategies = Get-GitHeadSha $StrategiesRe
 $artifactHashes = [ordered]@{}
 foreach ($pair in @(
         @{ Key = 'localservice_win_msix'; Path = $localMsixDest },
-        @{ Key = 'localservice_pi_snap'; Path = $piSnapDest },
+        @{ Key = 'localservice_linux_snap'; Path = $linuxSnapDest },
         @{ Key = 'client_win_msix'; Path = $clientMsixDest },
         @{ Key = 'client_android_apk'; Path = $clientApkDest },
         @{ Key = 'certificate_cer'; Path = $cerDest }
@@ -1201,177 +1021,21 @@ $dirtyPaths = [ordered]@{
         @(Test-GitPathDirty $ClientRepo @('Version.props'))
     }
     else { @() }
-    strategies   = if ($StrategiesRepo) {
-        @(Test-GitPathDirty $StrategiesRepo @(
-                'VardyParty.LocalService.Abstractions/VardyParty.LocalService.Abstractions.csproj',
-                'VardyParty.LocalService.V1/VardyParty.LocalService.V1.csproj',
-                'VardyParty.LocalService.V2/VardyParty.LocalService.V2.csproj',
-                'VardyParty.LocalService.V1.Scrape/VardyParty.LocalService.V1.Scrape.csproj',
-                'VardyParty.LocalService.V2.Scrape/VardyParty.LocalService.V2.Scrape.csproj'
-            ))
-    }
-    else { @() }
+
 }
 
-$provenancePath = Write-ReleaseProvenance -OutDir $outRoot -Payload ([ordered]@{
+$null = Write-ReleaseProvenance -OutDir $outRoot -Payload ([ordered]@{
         stamp              = $stamp
         generatedAtUtc     = (Get-Date).ToUniversalTime().ToString('o')
         localserviceVersion = $lsVersion
         clientDisplayVersion = $bumpedClientDisplay
         clientBuild        = $clientBuild
         commits            = $provenanceShas
-        packagePins        = $lsPins
+        strategyPlugins    = $shippedPlugins
         artifacts          = $artifactHashes
         dirtyVersionFiles  = $dirtyPaths
-        channels           = [ordered]@{
-            clientInstallers = 'GitHub Releases on Vardy-Party/Client (site reads /releases/latest + R2 client-release-latest.json fallback)'
-            helpers          = 'R2 keys VardyParty.LocalService-win-x64.msix / linux snaps (site /downloads/helper-*); mirrored on Vardy-Party/M3U8-resolver Releases'
-        }
+        buildOnly          = $true
     })
-
-# ── Publish: R2 helpers + GitHub Releases ───────────────────────────────────
-if (-not $SkipPublish) {
-    Write-Host "`n=== Publish overrides ===" -ForegroundColor Cyan
-
-    $dirtyFlat = @($dirtyPaths.localservice + $dirtyPaths.client + $dirtyPaths.strategies) | Where-Object { $_ }
-    if ($dirtyFlat.Count -gt 0 -and -not $AllowDirtyPublish) {
-        Write-Host 'Refusing publish: version-bearing files are dirty. Commit them so the release tag targets the same Version/pins as the artifacts.' -ForegroundColor Red
-        foreach ($d in $dirtyFlat) { Write-Host "  dirty: $d" -ForegroundColor Yellow }
-        Write-Host 'Then re-run with -PublishOnly (or pass -AllowDirtyPublish to override — tags will NOT include those bumps).' -ForegroundColor Yellow
-        throw "Publish blocked: dirty version files ($($dirtyFlat -join ', '))"
-    }
-    if ($dirtyFlat.Count -gt 0 -and $AllowDirtyPublish) {
-        Write-Host 'WARNING: -AllowDirtyPublish set; GitHub tags target HEAD without the dirty Version/pin bumps.' -ForegroundColor Yellow
-    }
-
-    # Committed Version must match artifact versions (catches "bump left dirty" after a force override, and tag/name drift).
-    if (-not $SkipLocalService) {
-        $committedLs = Get-CsprojVersion $localServiceCsproj
-        if ($committedLs -ne $lsVersion) {
-            throw "Committed LocalService Version '$committedLs' != artifact version '$lsVersion'. Commit the csproj bump (or rebuild) before publish."
-        }
-    }
-    if (-not $SkipClient -and $ClientRepo) {
-        $vpText = Get-Content -LiteralPath (Join-Path $ClientRepo 'Version.props') -Raw
-        if ($vpText -notmatch '<ApplicationDisplayVersion>([^<]+)</ApplicationDisplayVersion>') {
-            throw 'Could not read committed Client ApplicationDisplayVersion'
-        }
-        $committedDisplay = $Matches[1]
-        if ($committedDisplay -ne $bumpedClientDisplay) {
-            throw "Committed Client ApplicationDisplayVersion '$committedDisplay' != artifact display '$bumpedClientDisplay'. Commit Version.props before publish."
-        }
-    }
-
-    $token = $null
-    try {
-        $token = (gh auth token --user Vardy-Party).Trim()
-        $env:GH_TOKEN = $token
-    }
-    catch {
-        Write-Host 'gh auth token --user Vardy-Party failed; using current gh auth.' -ForegroundColor Yellow
-    }
-
-    $lsTarget = $provenanceShas.localservice
-    $clientTarget = $provenanceShas.client
-    if (-not $lsTarget) { throw 'Could not resolve LocalService HEAD for --target' }
-
-    $pinLines = ($lsPins.GetEnumerator() | ForEach-Object { "- $($_.Key): $($_.Value)" }) -join "`n"
-    $hashLines = ($artifactHashes.GetEnumerator() | ForEach-Object {
-            "- $($_.Key): sha256:$($_.Value.sha256) ($($_.Value.bytes) bytes)"
-        }) -join "`n"
-
-    # Helpers → R2 (site) + M3U8-resolver GitHub Release
-    if (-not $SkipLocalService) {
-        if ($localMsixDest) {
-            Publish-R2Object -ApiRepoPath $ApiRepo -Key 'VardyParty.LocalService-win-x64.msix' `
-                -FilePath $localMsixDest -ContentType 'application/msix' `
-                -ContentDisposition "attachment; filename=`"VardyParty.LocalService-win-x64-$lsVersion.msix`""
-        }
-        if ($piSnapDest) {
-            Publish-R2Object -ApiRepoPath $ApiRepo -Key 'vardyparty-local-service_arm64.snap' `
-                -FilePath $piSnapDest -ContentType 'application/vnd.snap' `
-                -ContentDisposition "attachment; filename=`"vardyparty-local-service_arm64-$lsVersion.snap`""
-        }
-
-        $lsTag = "v$lsVersion"
-        # Wrap in @() — a single path is a [string]; @string character-splats ("no matches found for C").
-        $lsAssets = @( @($localMsixDest, $piSnapDest, $provenancePath) | Where-Object { $_ -and (Test-Path $_) } )
-        if ($lsAssets.Count -gt 0) {
-            Write-Host "GitHub Release M3U8-resolver $lsTag (target $lsTarget)" -ForegroundColor Cyan
-            $notes = @"
-Offline local release $stamp (Actions paused). Helpers also uploaded to R2 for example.invalid.
-
-## Provenance
-- LocalService commit: ``$lsTarget``
-- Client commit: ``$clientTarget``
-- Strategies commit: ``$($provenanceShas.strategies)``
-- LocalService Version: $lsVersion
-- InformationalVersion: $lsVersion+$lsTarget
-
-### Package pins
-$pinLines
-
-### Artifact hashes
-$hashLines
-
-See attached ``provenance.json`` and docs/INSTALLER_CHANNELS.md.
-"@
-            Publish-GitHubReleaseWithTarget -Repo 'Vardy-Party/M3U8-resolver' -Tag $lsTag `
-                -TargetCommit $lsTarget -Title "LocalService $lsVersion (local offline)" `
-                -Notes $notes -Assets $lsAssets
-            Write-Host "https://github.com/Vardy-Party/M3U8-resolver/releases/tag/$lsTag" -ForegroundColor Green
-        }
-    }
-
-    # Client → GitHub Release + R2 snapshot
-    if (-not $SkipClient) {
-        if (-not $clientTarget) { throw 'Could not resolve Client HEAD for --target' }
-        $clientTag = "$bumpedClientDisplay-b$clientBuild"
-        $clientAssets = @( @($clientMsixDest, $clientApkDest, $cerDest, $provenancePath) | Where-Object { $_ -and (Test-Path $_) } )
-        if ($clientAssets.Count -eq 0) { throw 'No Client assets to publish' }
-        Write-Host "GitHub Release Client $clientTag (target $clientTarget)" -ForegroundColor Cyan
-        $notes = @"
-Offline local release $stamp (Actions paused). Becomes /releases/latest until a newer CD release.
-
-## Provenance
-- Client commit: ``$clientTarget``
-- LocalService commit: ``$lsTarget``
-- Display version: $bumpedClientDisplay (build $clientBuild)
-- InformationalVersion: $bumpedClientDisplay.$clientBuild+$clientTarget
-
-### Artifact hashes
-$hashLines
-
-See attached ``provenance.json`` and M3U8-resolver docs/INSTALLER_CHANNELS.md.
-"@
-        Publish-GitHubReleaseWithTarget -Repo 'Vardy-Party/Client' -Tag $clientTag `
-            -TargetCommit $clientTarget `
-            -Title "VardyParty $bumpedClientDisplay (build $clientBuild, local offline)" `
-            -Notes $notes -Assets $clientAssets -Latest
-
-        $releaseJson = gh api "repos/Vardy-Party/Client/releases/tags/$clientTag" | ConvertFrom-Json
-        $snapshotAssets = @($releaseJson.assets | ForEach-Object {
-                [pscustomobject]@{ name = $_.name; browser_download_url = $_.browser_download_url }
-            })
-        $snapshotPath = Join-Path $outRoot 'client-release-latest.json'
-        @{
-            assets     = $snapshotAssets
-            provenance = [ordered]@{
-                clientCommit         = $clientTarget
-                localserviceCommit   = $lsTarget
-                displayVersion       = $bumpedClientDisplay
-                build                = $clientBuild
-                stamp                = $stamp
-            }
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $snapshotPath -Encoding utf8
-        Publish-R2Object -ApiRepoPath $ApiRepo -Key 'client-release-latest.json' `
-            -FilePath $snapshotPath -ContentType 'application/json' -ContentDisposition $null
-
-        Write-Host "https://github.com/Vardy-Party/Client/releases/tag/$clientTag" -ForegroundColor Green
-    }
-
-    if ($token) { Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue }
-}
 
 Write-Host "`n=== Done ===" -ForegroundColor Cyan
 Write-Host "Artifacts: $outRoot"
@@ -1379,22 +1043,9 @@ Get-ChildItem $outRoot -File | ForEach-Object {
     Write-Host ("  {0}  ({1:N1} MB)" -f $_.Name, ($_.Length / 1MB))
 }
 if ($bumpedLocalService -and (@(Test-GitPathDirty $repoRoot @('VardyParty.LocalService/VardyParty.LocalService.csproj')).Count -gt 0)) {
-    Write-Host "Commit LocalService version before publish: $lsVersion in $localServiceCsproj" -ForegroundColor Yellow
+    Write-Host "Commit LocalService version before the M3U8-resolver release: $lsVersion in $localServiceCsproj" -ForegroundColor Yellow
 }
 if ($bumpedClientDisplay -and $ClientRepo -and (@(Test-GitPathDirty $ClientRepo @('Version.props')).Count -gt 0)) {
-    Write-Host "Commit Client Version.props before publish: $bumpedClientDisplay (build $clientBuild)" -ForegroundColor Yellow
+    Write-Host "Commit Client Version.props before the M3U8-resolver release: $bumpedClientDisplay (build $clientBuild)" -ForegroundColor Yellow
 }
-if ($publishedStrategyVersions.Count -gt 0 -and -not $SkipNugetPublish) {
-    Write-Host "Commit Strategies Version bumps + LocalService PackageReference pins before publish." -ForegroundColor Yellow
-    foreach ($id in ($publishedStrategyVersions.Keys | Sort-Object)) {
-        Write-Host "  $id → $($publishedStrategyVersions[$id])"
-    }
-}
-Write-Host @"
 
-Site: https://example.invalid/  (helpers from R2; Client from GitHub latest)
-Channels: docs/INSTALLER_CHANNELS.md
-NuGet: github-vardy-party (Strategies packs pushed when not -SkipNugetPublish)
-When Actions returns: official CD with a higher version supersedes /releases/latest;
-re-run Main Packaging to refresh R2 helpers.
-"@

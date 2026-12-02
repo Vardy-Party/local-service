@@ -34,8 +34,22 @@ function Get-DotEnvValue([string]$envFile, [string]$key) {
     return $null
 }
 
+# User-level NuGet config: %APPDATA%\NuGet\NuGet.Config on Windows,
+# ~/.nuget/NuGet/NuGet.Config on Linux and macOS ($env:APPDATA is unset there).
+# Windows PowerShell 5.1 has no $IsWindows automatic variable, so test the platform
+# through .NET, which works in 5.1 and in pwsh 7.
+function Get-UserNuGetConfigPath {
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $appData = [Environment]::GetFolderPath('ApplicationData')
+        return Join-Path (Join-Path $appData 'NuGet') 'NuGet.Config'
+    }
+    $userHome = [Environment]::GetFolderPath('UserProfile')
+    if ([string]::IsNullOrWhiteSpace($userHome)) { $userHome = $env:HOME }
+    return Join-Path (Join-Path (Join-Path $userHome '.nuget') 'NuGet') 'NuGet.Config'
+}
+
 function Get-UserNuGetCredential([string]$sourceKey) {
-    $cfgPath = Join-Path $env:APPDATA 'NuGet\NuGet.Config'
+    $cfgPath = Get-UserNuGetConfigPath
     if (-not (Test-Path -LiteralPath $cfgPath)) { return $null }
     [xml]$xml = Get-Content -LiteralPath $cfgPath
     $creds = $xml.configuration.packageSourceCredentials
@@ -80,7 +94,7 @@ Then re-run. CI uses the same keys as repo secrets NUGET_GITHUB_*.
     return $false
 }
 
-$userCfg = Join-Path $env:APPDATA 'NuGet\NuGet.Config'
+$userCfg = Get-UserNuGetConfigPath
 if (-not (Test-Path -LiteralPath $userCfg)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $userCfg) | Out-Null
     Set-Content -LiteralPath $userCfg -Value @"

@@ -281,25 +281,75 @@ Which local install/publish entrypoints inject Auth0 into `appsettings.json` (vi
 | `scripts/ci-mock-installer.ps1` | Yes |
 | `scripts/create-msix-only.ps1` | **No** — pack/sign only; use user-secrets, `appsettings.Local.json`, or an inject-capable script above |
 
-Offline local release (Actions paused): `pwsh ./scripts/build-local-release.ps1`.
+### Local build of the installers (`scripts/build-local-release.ps1`)
 
-Builds and publishes:
-- Strategies NuGet → GitHub Packages (`dotnet nuget push`; PAT needs `write:packages`)
-- LocalService Windows MSIX + Pi arm64 snap → R2 `vardyparty-installers` **and** a
-  GitHub Release on M3U8-resolver
-- Client Windows MSIX + Android APK → GitHub Release on Client (`/releases/latest`)
-  + R2 `client-release-latest.json` snapshot
+`scripts/build-local-release.ps1` is **build-only**. It builds the LocalService installers from this checkout plus the Strategies plugins from a sibling `Strategies` checkout, so a developer can install a local-service that runs the Strategies binaries they just built. It never uploads to R2, never creates a GitHub Release, never pushes NuGet packages to GitHub Packages, and never dispatches a workflow. Public installers (MSIX, snap, macOS tarball) and their GitHub Release are cut by the M3U8-resolver release from the published Runtime and Strategies packages; see [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
 
-Prompts for the PFX password first. Injects Auth0 into LocalService via
-`merge-appsettings-auth0.ps1` (`.env`) and Client/Android via `PatchAppSettings`
-(user-secrets). Patch-bumps LocalService / Client / Strategies versions (left dirty).
+```mermaid
+flowchart LR
+    S[../Strategies checkout] -->|dotnet pack| N[local-nuget/*.nupkg]
+    M[packaging/strategy-plugins.json] -->|plugin ids| N
+    H[host dotnet publish] --> P[publish dir]
+    N -->|lib DLLs copied beside the host| P
+    P --> I[Windows MSIX / Linux snap]
+```
 
-Needs siblings `Strategies`, `VardyParty-Client`, `VardyParty-API` (for `wrangler r2`),
-Windows SDK, WSL+snapcraft for Pi (`-SkipPi` to skip), `.env` Auth0 +
-`NUGET_GITHUB_TOKEN`, Client `certs/vardyparty.pfx`. Outputs under
-`artifacts/local-release/<timestamp>/`. When Actions returns, official CD with a
-higher version supersedes Client latest; re-run the M3U8-resolver release for R2 helpers.
-(`build-release-msix-pair.ps1` forwards here.)
+What it does:
+
+1. Preflight: Auth0 values (from `.env`, then a prompt), snapcraft, the sibling `Strategies` checkout. On Windows it also checks the PFX, the Windows SDK and the Client user-secrets.
+2. Patch-bumps the LocalService `Version` (and, on Windows, the Client `ApplicationDisplayVersion`). The bumps are left dirty; commit them before an M3U8-resolver release.
+3. Packs every plugin listed in [packaging/strategy-plugins.json](packaging/strategy-plugins.json) from `../Strategies` into `local-nuget/` (git-ignored; the Strategies checkout is not modified). The host does not `PackageReference` these packages, so the script copies each pack's `lib` DLLs next to the published host, for the win-x64 MSIX layout and for the snap payload. With `-SkipStrategiesPack` it uses the newest earlier pack in `local-nuget/`, and otherwise fetches the manifest version from the GitHub Packages feed (needs `NUGET_GITHUB_TOKEN` with `read:packages`).
+4. Builds the installers with Auth0 injected through `merge-appsettings-auth0.ps1`, then restores `appsettings.json`.
+5. Writes `provenance.json` into `artifacts/local-release/<timestamp>/`. It is a local build record (commit SHAs, the plugin versions shipped, artifact hashes); nothing reads it automatically.
+
+| Host | A bare `pwsh ./scripts/build-local-release.ps1` builds |
+| --- | --- |
+| Windows | LocalService Windows MSIX, an arm64 snap through WSL, Client Windows MSIX and Android APK |
+| Linux / WSL | The native snap for the host architecture (`linux-x64` on x86_64, `linux-arm64` on aarch64). Windows MSIX, the Client MSIX and the Android APK are skipped automatically, with a notice line. |
+
+#### No publishing of any kind
+
+The script never pushes to GitHub Packages (or any NuGet feed), never uploads to R2 and never creates a GitHub Release, so it needs no write token. The Strategies packs it builds stay in `local-nuget/`. Publishing packages and installers belongs to CI and the M3U8-resolver release.
+
+#### Linux / WSL builds
+
+Prerequisites:
+
+- **PowerShell 7** (`pwsh`). Inside WSL this means installing `pwsh` in the distro; Windows PowerShell and the Windows `pwsh` do not run the Linux half.
+- **.NET 11 SDK** (the root `global.json` pins it).
+- **snapcraft** (`sudo snap install snapcraft --classic`). The script runs `snapcraft pack --destructive-mode`, which installs the stage-packages with apt, so it needs **root or passwordless `sudo`**. Without either it still tries unprivileged and prints a warning. The apt index refresh is skipped in that case, and superseded `.deb` URLs then often fail with 404.
+- **A sibling checkout named exactly `Strategies`** next to this repo (`../Strategies`). Linux file systems are case-sensitive, so `strategies` is not found; pass `-StrategiesRepo <path>` for another location.
+- **Auth0 values** in the repo-root `.env` (`AUTH0_DOMAIN`, `AUTH0_AUDIENCE`; see `.env.example`) or in the environment. The script prompts with `Read-Host` when they are missing.
+
+```bash
+# from the local-service checkout, with ../Strategies next to it
+pwsh ./scripts/build-local-release.ps1
+# output: artifacts/local-release/<timestamp>/vardyparty-local-service_<arch>-<version>.snap
+```
+
+Install the result with `sudo snap install --classic --dangerous <file>.snap`. An x64 snap needs this script on Linux or `pwsh` inside WSL: from a Windows host the script only produces the arm64 snap, by cross-building in WSL.
+
+The host restores from nuget.org and the Strategies plugins come from `local-nuget/`, so the script needs no GitHub Packages credentials and does not touch your user NuGet config. The only time it reads a token is the `-SkipStrategiesPack` fallback that downloads a plugin from the feed (read-only, `NUGET_GITHUB_TOKEN` with `read:packages`).
+
+(`build-release-msix-pair.ps1` forwards to the same script.)
+
+#### Snap env (classic)
+
+`snap/snapcraft.yaml` sets the following for the `service` daemon (Linux only; Windows and macOS installs are unaffected):
+
+| Variable | Why |
+| --- | --- |
+| `ASPNETCORE_CONTENTROOT` | A snap daemon's cwd is not the payload dir; without it `appsettings.json` (Auth0 injected at release) and `appsettings.Local.json` are not found |
+| `Discovery__ManageFirewallRules=false` | Disables `FirewallRuleService` for the snap on **every** OS the yaml is used on (not Windows-only). The Linux ufw / firewall-cmd / iptables paths are skipped, so HTTP 5019-5573 and UDP 40129-40189 must already be reachable through the host firewall for LAN discovery |
+| `Chrome__ExecutablePath` | Points `/v2` at `$SNAP/opt/vardyparty-local-service/chrome-launcher`. Nothing in this repo creates that file; the payload must supply it, otherwise `/v2` has no working Chrome (an explicit missing path overrides system Chrome auto-detection) |
+| `Playwright__InstallBrowserOnStartup=true` | Maps to `Playwright:InstallBrowserOnStartup` (default `true`, so a no-op today). Set explicitly so a future default change does not silently alter the snap |
+| `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` | Runs .NET without ICU culture data (no ICU dependency in the snap) |
+| `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` | `ubuntu22.04-x64` in the yaml (amd64). `build-local-release.ps1` rewrites it to `ubuntu22.04-arm64` for the arm64 snap (a Windows host cross-build or an arm64 Linux host); any other arm64 build must do the same |
+| `PLAYWRIGHT_DRIVER_SEARCH_PATH` | Playwright driver ships inside the payload |
+
+`LD_LIBRARY_PATH` is no longer set (the earlier snap yaml set it to the snap's multiarch lib dir). Playwright's Chromium is downloaded to `$SNAP_COMMON`, outside the snap.
+
+This yaml is only the template for `build-local-release.ps1`. M3U8-resolver's `release-from-public-runtime` workflow builds from its **own** `snap/snapcraft.yaml`; syncing this file there needs the same arm64 `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` rewrite and removal of that workflow's `grep -q "LD_LIBRARY_PATH:.*${LIB_MULTIARCH}"` check.
 
 ## Troubleshooting
 
