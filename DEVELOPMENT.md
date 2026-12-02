@@ -233,7 +233,7 @@ dotnet user-secrets set "Auth0:RequiredRole" "stream-viewer"
 
 Without Domain/Audience the host refuses to start (except `Testing` with auth bypass).
 
-### Release packaging (MSIX / Snap / macOS)
+### Release packaging (MSIX / Snap)
 
 Installer packaging, Auth0 injection, and signing run in M3U8-resolver from the published host packages and the plugin packages. This repo does not hold those secrets and does not create the GitHub Release. Values are applied to the published `appsettings.json` at release time — never commit real Domain/Audience to source.
 
@@ -283,7 +283,7 @@ Which local install/publish entrypoints inject Auth0 into `appsettings.json` (vi
 
 ### Local build of the installers (`scripts/build-local-release.ps1`)
 
-`scripts/build-local-release.ps1` is **build-only**. It builds the LocalService installers from this checkout plus the plugins from a sibling `Strategies` checkout, so a developer can install a local-service that runs the plugin binaries they just built. It never uploads to R2, never creates a GitHub Release, never pushes NuGet packages to GitHub Packages, and never dispatches a workflow. Public installers (MSIX, snap, macOS tarball) and their GitHub Release are cut by the M3U8-resolver release from the published Runtime and plugin packages; see [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
+`scripts/build-local-release.ps1` is **build-only**. It builds the LocalService installers from this checkout plus the plugins from a sibling `Strategies` checkout, so a developer can install a local-service that runs the plugin binaries they just built. It never uploads to R2, never creates a GitHub Release, never pushes NuGet packages to GitHub Packages, and never dispatches a workflow. Public installers (MSIX, snap) and their GitHub Release are cut by the M3U8-resolver release from the published Runtime and plugin packages; see [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
 
 ```mermaid
 flowchart LR

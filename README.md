@@ -1,6 +1,6 @@
 # VardyParty Local Service
 
-Public host source for **Runtime NuGet** packages. This repo is not an end-user install path — do not install the service from here for production. Installer releases (MSIX, snap, macOS tarball, GitHub Release) are cut from the private [M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) pipeline using these packages plus plugins.
+Public host source for **Runtime NuGet** packages. This repo is not an end-user install path — do not install the service from here for production. Installer releases (MSIX, snap, GitHub Release) are cut from the private [M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) pipeline using these packages plus plugins.
 
 **Local development:** [DEVELOPMENT.md](./DEVELOPMENT.md).  
 **Build installers locally (build-only: never publishes or pushes packages; Windows or Linux/WSL, with a sibling `Strategies` checkout):** [DEVELOPMENT.md](./DEVELOPMENT.md#local-build-of-the-installers-scriptsbuild-local-releaseps1).  
@@ -11,9 +11,11 @@ Public host source for **Runtime NuGet** packages. This repo is not an end-user 
 
 After CI succeeds on `main`, **Publish runtime NuGets** pushes:
 
-`VardyParty.LocalService.Runtime.<rid>` → GitHub Packages (`win-x64`, `linux-x64`, `linux-arm64`, `osx-x64`)
+`VardyParty.LocalService.Runtime.<rid>` → GitHub Packages (`win-x64`, `linux-x64`, `linux-arm64`)
 
 Each package is a self-contained host for one RID. Plugin assemblies are **not** included.
+
+`osx-x64` is **no longer published** (the last `Runtime.osx-x64` package is 1.1.32). Vardy Party does not ship on macOS, so there is no macOS installer. CI still builds and tests the host on macOS, reported through the `macOS build gate` job in `ci.yml`, but that build is not packaged or published.
 
 ## Consume into an installer (MSIX / snap / etc.)
 
@@ -24,7 +26,6 @@ Each package is a self-contained host for one RID. Plugin assemblies are **not**
 5. Feed that directory into your installer builder:
    - **Windows:** MSIX from the win-x64 tree
    - **Linux:** snap from the linux RID tree (`snap/snapcraft.yaml` in this repo is the template for `scripts/build-local-release.ps1`; M3U8-resolver builds from its own copy, so changes here must be synced there — see [DEVELOPMENT.md](DEVELOPMENT.md#snap-env-classic))
-   - **macOS:** tarball / launchd packaging from the osx-x64 tree
 
 Private M3U8-resolver does this with `scripts/install-published-runtime.ps1` and the `release-from-public-runtime` workflow. Do not treat `dotnet add package` as the product install path — these packages are packaging inputs only.
 

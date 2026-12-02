@@ -1,6 +1,6 @@
 ## Changelog
 
-Version numbers are cut by the private M3U8-resolver release (it bumps `<Version>` here when shipping). Do not bump host version in product PRs on this repo. The one exception is 1.1.32, bumped by hand in this repo to publish all four RIDs for the first time; M3U8-resolver's next patch bump starts from 1.1.32.
+Version numbers are cut by the private M3U8-resolver release (it bumps `<Version>` here when shipping). Do not bump host version in product PRs on this repo. The one exception is 1.1.32, bumped by hand in this repo to publish all four RIDs for the first time; M3U8-resolver's next patch bump starts from 1.1.32. Releases after 1.1.32 no longer publish `osx-x64` (the last `Runtime.osx-x64` package is 1.1.32): Vardy Party does not ship on macOS, and CI still builds macOS and reports through the macOS build gate. Runtime packages are `win-x64`, `linux-x64` and `linux-arm64`.
 
 - **1.1.32** — First release published for all four RIDs (`win-x64`, `linux-x64`, `linux-arm64`, `osx-x64`); 1.1.31 was `win-x64` only.
 - **1.1.32** — Package README: consume-into-installer guidance + changelog (no service install steps).
