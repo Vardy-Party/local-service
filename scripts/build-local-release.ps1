@@ -430,21 +430,40 @@ Write-Host ("  SHAs  LS={0} Client={1} Plugins={2}" -f `
 $needsWindowsSigning = $IsWindowsHost -and ((-not $SkipLocalService -and -not $SkipLocalServiceWindows) -or (-not $SkipClient))
 if ($needsWindowsSigning) {
     if ([string]::IsNullOrWhiteSpace($PfxPath)) {
-        $PfxPath = Join-Path $ClientRepo 'certs\vardyparty.pfx'
+        # The default PFX lives in the Client repo, even when -SkipClient skips the
+        # Client build (the local-service MSIX is still signed with it).
+        $pfxClientRepo = $ClientRepo
+        if ([string]::IsNullOrWhiteSpace($pfxClientRepo)) {
+            try {
+                $pfxClientRepo = Resolve-SiblingRepo '' @('VardyParty-Client', 'Client')
+            }
+            catch {
+                Require-Ok $false "PFX file: no -PfxPath given and the Client repo that holds the default PFX was not found ($($_.Exception.Message))"
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($pfxClientRepo)) {
+            $PfxPath = Join-Path $pfxClientRepo 'certs\vardyparty.pfx'
+        }
     }
-    Require-Ok (Test-Path -LiteralPath $PfxPath) "PFX file: $PfxPath"
+    $pfxPathKnown = -not [string]::IsNullOrWhiteSpace($PfxPath)
+    if ($pfxPathKnown) {
+        Require-Ok (Test-Path -LiteralPath $PfxPath) "PFX file: $PfxPath"
+    }
 
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = $env:WINDOWS_CERT_PASSWORD }
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = $env:MSIX_CERT_PASSWORD }
     if ([string]::IsNullOrWhiteSpace($PfxPassword)) { $PfxPassword = Get-DotEnvValue $envFile 'WINDOWS_CERT_PASSWORD' }
-    if ([string]::IsNullOrWhiteSpace($PfxPassword) -and (Test-Path -LiteralPath $PfxPath)) {
+    if ([string]::IsNullOrWhiteSpace($PfxPassword) -and $pfxPathKnown -and (Test-Path -LiteralPath $PfxPath)) {
         Write-Host ''
         $secure = Read-Host -AsSecureString 'PFX password (WINDOWS_CERT_PASSWORD)'
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
         $PfxPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     }
-    if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
+    if (-not $pfxPathKnown) {
+        # The missing PFX path is already a preflight error above; nothing to open.
+    }
+    elseif ([string]::IsNullOrWhiteSpace($PfxPassword)) {
         Require-Ok $false 'PFX password missing (set WINDOWS_CERT_PASSWORD in .env or enter at prompt)'
     }
     else {
