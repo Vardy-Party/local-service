@@ -19,11 +19,11 @@ cd local-service
 dotnet restore VardyParty.LocalService.slnx
 ```
 
-The projects in `VardyParty.LocalService.slnx` restore from nuget.org. The host does not `PackageReference` strategy plugins. A release copies those plugin DLLs next to the host from the versions in [packaging/strategy-plugins.json](packaging/strategy-plugins.json).
+The projects in `VardyParty.LocalService.slnx` restore from nuget.org. The host does not `PackageReference` plugins. A release copies those plugin DLLs next to the host from the versions in [packaging/plugins.json](packaging/plugins.json).
 
 #### Local NuGet.config for probes
 
-Probe projects that are not in the solution still pin Strategies packages (`VardyParty.LocalService.V1.Scrape` and similar). Those pins must be versions already on the GitHub Packages feed. To restore one of those projects, authenticate that feed (`github-vardy-party` in `NuGet.config`) or add a local feed:
+Probe projects that are not in the solution still pin plugin packages (`VardyParty.LocalService.V1.Scrape` and similar). Those pins must be versions already on the GitHub Packages feed. To restore one of those projects, authenticate that feed (`github-vardy-party` in `NuGet.config`) or add a local feed:
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -31,7 +31,7 @@ Probe projects that are not in the solution still pin Strategies packages (`Vard
   <packageSources>
     <clear />
     <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
-    <add key="local-strategies" value="./local-nuget" />
+    <add key="local-plugins" value="./local-nuget" />
     <add key="github-vardy-party" value="https://nuget.pkg.github.com/Vardy-Party/index.json" />
   </packageSources>
 </configuration>
@@ -163,10 +163,10 @@ dotnet test VardyParty.LocalService.slnx -c Debug --filter "MethodName"
 
 ## Project Structure
 
-- **VardyParty.LocalService** – Thin host. It loads strategy plugin DLLs copied beside the executable (see [packaging/strategy-plugins.json](packaging/strategy-plugins.json)). It does not `PackageReference` those plugins.
+- **VardyParty.LocalService** – Thin host. It loads plugin DLLs copied beside the executable (see [packaging/plugins.json](packaging/plugins.json)). It does not `PackageReference` those plugins.
 - **VardyParty.LocalService.Client** – NuGet client library for connecting to the service
 
-Portable strategy packages (`Abstractions` / `V1` / `V2` / `V1.Scrape` / `V2.Scrape`) are published from
+Portable plugin packages (`Abstractions` / `V1` / `V2` / `V1.Scrape` / `V2.Scrape`) are published from
 [Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies). The private release copies the plugin DLLs next to this host. They are not restored as host package references.
 - **scripts/** – Installation/management scripts for Windows, Linux, macOS
 
@@ -235,7 +235,7 @@ Without Domain/Audience the host refuses to start (except `Testing` with auth by
 
 ### Release packaging (MSIX / Snap / macOS)
 
-Installer packaging, Auth0 injection, and signing run in M3U8-resolver from the published host packages and the Strategies packages. This repo does not hold those secrets and does not create the GitHub Release. Values are applied to the published `appsettings.json` at release time — never commit real Domain/Audience to source.
+Installer packaging, Auth0 injection, and signing run in M3U8-resolver from the published host packages and the plugin packages. This repo does not hold those secrets and does not create the GitHub Release. Values are applied to the published `appsettings.json` at release time — never commit real Domain/Audience to source.
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -283,12 +283,12 @@ Which local install/publish entrypoints inject Auth0 into `appsettings.json` (vi
 
 ### Local build of the installers (`scripts/build-local-release.ps1`)
 
-`scripts/build-local-release.ps1` is **build-only**. It builds the LocalService installers from this checkout plus the Strategies plugins from a sibling `Strategies` checkout, so a developer can install a local-service that runs the Strategies binaries they just built. It never uploads to R2, never creates a GitHub Release, never pushes NuGet packages to GitHub Packages, and never dispatches a workflow. Public installers (MSIX, snap, macOS tarball) and their GitHub Release are cut by the M3U8-resolver release from the published Runtime and Strategies packages; see [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
+`scripts/build-local-release.ps1` is **build-only**. It builds the LocalService installers from this checkout plus the plugins from a sibling `Strategies` checkout, so a developer can install a local-service that runs the plugin binaries they just built. It never uploads to R2, never creates a GitHub Release, never pushes NuGet packages to GitHub Packages, and never dispatches a workflow. Public installers (MSIX, snap, macOS tarball) and their GitHub Release are cut by the M3U8-resolver release from the published Runtime and plugin packages; see [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
 
 ```mermaid
 flowchart LR
     S[../Strategies checkout] -->|dotnet pack| N[local-nuget/*.nupkg]
-    M[packaging/strategy-plugins.json] -->|plugin ids| N
+    M[packaging/plugins.json] -->|plugin ids| N
     H[host dotnet publish] --> P[publish dir]
     N -->|lib DLLs copied beside the host| P
     P --> I[Windows MSIX / Linux snap]
@@ -298,7 +298,7 @@ What it does:
 
 1. Preflight: Auth0 values (from `.env`, then a prompt), snapcraft, the sibling `Strategies` checkout. On Windows it also checks the PFX, the Windows SDK and the Client user-secrets.
 2. Patch-bumps the LocalService `Version` (and, on Windows, the Client `ApplicationDisplayVersion`). The bumps are left dirty; commit them before an M3U8-resolver release.
-3. Packs the Strategies plugins from the `../Strategies` checkout into `local-nuget/` (git-ignored; that checkout is not modified). Full detail is in the Strategies repo: [`AGENTS.md`](https://github.com/Vardy-Party/Strategies/blob/main/AGENTS.md) and [`README.md`](https://github.com/Vardy-Party/Strategies/blob/main/README.md). The host does not `PackageReference` these packages, so the script copies each pack's `lib` DLLs next to the published host, for the win-x64 MSIX layout and for the snap payload. With `-SkipStrategiesPack` it reuses an earlier `local-nuget` pack. (It never pushes; package publishing is CI-only.)
+3. Packs the plugins from the `../Strategies` checkout into `local-nuget/` (git-ignored; that checkout is not modified). Full detail is in the plugins repo: [`AGENTS.md`](https://github.com/Vardy-Party/Strategies/blob/main/AGENTS.md) and [`README.md`](https://github.com/Vardy-Party/Strategies/blob/main/README.md). The host does not `PackageReference` these packages, so the script copies each pack's `lib` DLLs next to the published host, for the win-x64 MSIX layout and for the snap payload. With `-SkipPluginsPack` it reuses an earlier `local-nuget` pack. (It never pushes; package publishing is CI-only.)
 4. Builds the installers with Auth0 injected through `merge-appsettings-auth0.ps1`, then restores `appsettings.json`.
 5. Writes `provenance.json` into `artifacts/local-release/<timestamp>/`. It is a local build record (commit SHAs, the plugin versions shipped, artifact hashes); nothing reads it automatically.
 
@@ -309,7 +309,7 @@ What it does:
 
 #### No publishing of any kind
 
-The script never pushes to GitHub Packages (or any NuGet feed), never uploads to R2 and never creates a GitHub Release, so it needs no write token. The Strategies packs it builds stay in `local-nuget/`. Publishing packages and installers belongs to CI and the M3U8-resolver release.
+The script never pushes to GitHub Packages (or any NuGet feed), never uploads to R2 and never creates a GitHub Release, so it needs no write token. The plugin packs it builds stay in `local-nuget/`. Publishing packages and installers belongs to CI and the M3U8-resolver release.
 
 #### Linux / WSL builds
 
@@ -318,7 +318,7 @@ Prerequisites:
 - **PowerShell 7** (`pwsh`). Inside WSL this means installing `pwsh` in the distro; Windows PowerShell and the Windows `pwsh` do not run the Linux half.
 - **.NET 11 SDK** (the root `global.json` pins it).
 - **snapcraft** (`sudo snap install snapcraft --classic`). The script runs `snapcraft pack --destructive-mode`, which installs the stage-packages with apt, so it needs **root or passwordless `sudo`**. Without either it still tries unprivileged and prints a warning. The apt index refresh is skipped in that case, and superseded `.deb` URLs then often fail with 404.
-- **A sibling checkout named exactly `Strategies`** next to this repo (`../Strategies`). Linux file systems are case-sensitive, so `strategies` is not found; pass `-StrategiesRepo <path>` for another location.
+- **A sibling checkout named exactly `Strategies`** next to this repo (`../Strategies`). Linux file systems are case-sensitive, so `strategies` is not found; pass `-PluginsRepo <path>` for another location.
 - **Auth0 values** in the repo-root `.env` (`AUTH0_DOMAIN`, `AUTH0_AUDIENCE`; see `.env.example`) or in the environment. The script prompts with `Read-Host` when they are missing.
 
 ```bash
@@ -329,7 +329,7 @@ pwsh ./scripts/build-local-release.ps1
 
 Install the result with `sudo snap install --classic --dangerous <file>.snap`. An x64 snap needs this script on Linux or `pwsh` inside WSL: from a Windows host the script only produces the arm64 snap, by cross-building in WSL.
 
-The host restores from nuget.org and the Strategies plugins come from `local-nuget/`, so the script needs no GitHub Packages credentials and does not touch your user NuGet config. The only time it reads a token is the `-SkipStrategiesPack` fallback that downloads a plugin from the feed (read-only, `NUGET_GITHUB_TOKEN` with `read:packages`).
+The host restores from nuget.org and the plugins come from `local-nuget/`, so the script needs no GitHub Packages credentials and does not touch your user NuGet config. The only time it reads a token is the `-SkipPluginsPack` fallback that downloads a plugin from the feed (read-only, `NUGET_GITHUB_TOKEN` with `read:packages`).
 
 (`build-release-msix-pair.ps1` forwards to the same script.)
 
@@ -449,7 +449,7 @@ This repo does not build installers. CI is [ci.yml](.github/workflows/ci.yml). H
 **Stored in:** `<Version>` in `VardyParty.LocalService/VardyParty.LocalService.csproj` (kept in sync with `snap/snapcraft.yaml`).
 The Runtime NuGet version is that value. This repo does **not** cut GitHub Releases and does **not** own the bump decision.
 
-**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / Strategies pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages.
+**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / plugin pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages.
 
 When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets** pushes the new host packages (`--skip-duplicate`, so an unchanged version will not overwrite an existing feed entry).
 
@@ -460,5 +460,5 @@ When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets*
 
 **One-time setup**
 
-- **Publish runtime NuGets** uses `permissions.packages: write` so `GITHUB_TOKEN` can push `VardyParty.LocalService.Runtime.<rid>`. The host project does not restore strategy plugins, so that job does not need a `read:packages` token for host `PackageReference`s. Strategy plugin assemblies are copied beside the host later and are not included in the published nupkg.
+- **Publish runtime NuGets** uses `permissions.packages: write` so `GITHUB_TOKEN` can push `VardyParty.LocalService.Runtime.<rid>`. The host project does not restore plugins, so that job does not need a `read:packages` token for host `PackageReference`s. Plugin assemblies are copied beside the host later and are not included in the published nupkg.
 - Workflow `permissions.packages: write` on **Publish runtime NuGets** so `GITHUB_TOKEN` can push the host packages. This repo does not create tags or GitHub Releases.

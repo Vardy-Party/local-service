@@ -2,9 +2,9 @@
 #
 # local-service publishes one nupkg per RID:
 #   VardyParty.LocalService.Runtime.<rid>
-# The nupkg is the self-contained host. Strategy DLLs are plugins and are not
+# The nupkg is the self-contained host. Plugin DLLs are not
 # referenced or packed by this repo. M3U8-resolver copies them in from the
-# Strategies feed when it builds the release.
+# plugin feed when it builds the release.
 
 Set-StrictMode -Version Latest
 
@@ -101,7 +101,7 @@ function Assert-PublishHasNoStrategyPlugins {
     }
     if ($left.Count -gt 0) {
         $list = ($left | ForEach-Object { $_.FullName }) -join ', '
-        throw "Strategy plugin assemblies are still in the publish output: $list"
+        throw "Plugin assemblies are still in the publish output: $list"
     }
 }
 
@@ -118,7 +118,7 @@ function New-RuntimePackageReadme {
 
 **Version:** $Version
 
-Self-contained LocalService host for RID ``$rid``. Strategy plugin assemblies are not included.
+Self-contained LocalService host for RID ``$rid``. Plugin assemblies are not included.
 
 Packaging input only — not an end-user installer. Do not install a Windows/Linux/macOS service from this package.
 
@@ -127,7 +127,7 @@ Packaging input only — not an end-user installer. Do not install a Windows/Lin
 1. Authenticate to ``https://nuget.pkg.github.com/Vardy-Party/index.json`` (token with ``read:packages``).
 2. Download this package at version ``$Version``.
 3. Expand the nupkg; use ``tools/publish/`` as the self-contained host tree.
-4. Overlay Strategy plugin DLLs from the Strategies packages on the same feed (pins in private M3U8-resolver ``packaging/strategy-plugins.json``).
+4. Overlay plugin DLLs from the plugin packages on the same feed (pins in private M3U8-resolver ``packaging/strategy-plugins.json``).
 5. Package that directory as an installer for this RID (MSIX on win-x64, snap on linux, tarball on osx).
 
 Private [M3U8-resolver](https://github.com/Vardy-Party/M3U8-resolver) does this via ``scripts/install-published-runtime.ps1`` and ``release-from-public-runtime``.
@@ -172,7 +172,7 @@ function New-RuntimeNupkg {
     <id>$PackageId</id>
     <version>$Version</version>
     <authors>VardyParty</authors>
-    <description>Self-contained VardyParty Local Service host for one RID. Strategy plugin assemblies are not included. Packaging input only — not an end-user installer.</description>
+    <description>Self-contained VardyParty Local Service host for one RID. Plugin assemblies are not included. Packaging input only — not an end-user installer.</description>
     <readme>README.md</readme>
     <repository type="git" url="https://github.com/Vardy-Party/local-service" />
   </metadata>
@@ -289,7 +289,7 @@ function Add-PluginAssemblies {
         if (-not (Test-Path -LiteralPath (Join-Path $PublishDir $name))) { $missing += $name }
     }
     if ($missing.Count -gt 0) {
-        throw "Strategy nupkg is missing assemblies: $($missing -join ', ')"
+        throw "Plugin nupkg is missing assemblies: $($missing -join ', ')"
     }
 }
 

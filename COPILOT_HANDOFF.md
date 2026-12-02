@@ -23,8 +23,8 @@ M3U8-resolver/
   docs/V2_PROTOCOL.md                   POST /v2 contract
 ```
 
-V1/FB Playwright scrape and V2 system-Chrome scrape live in the separate **Strategies**
-repository. A release copies those plugin DLLs beside this host ([packaging/strategy-plugins.json](packaging/strategy-plugins.json)). The host does not package-reference them:
+V1/FB Playwright scrape and V2 system-Chrome scrape live in the separate plugins
+repository. A release copies those plugin DLLs beside this host ([packaging/plugins.json](packaging/plugins.json)). The host does not package-reference them:
 
 | Package | Role |
 |---|---|
@@ -57,13 +57,13 @@ flowchart LR
 `NuGet.config` uses `nuget.org` and `github-vardy-party` (GitHub Packages). CI authenticates with
 repo secrets **`NUGET_GITHUB_TOKEN`** (`read:packages` PAT) and **`NUGET_GITHUB_USERNAME`**
 (owner of that PAT). Workflows write credentials into `NuGet.config` at runtime so `<clear />`
-does not drop auth. `GITHUB_TOKEN` alone usually 403s for packages published from **Strategies**.
+does not drop auth. `GITHUB_TOKEN` alone usually 403s for packages published from the plugins repo.
 
 Do **not** commit a hard-coded sibling path such as `../Strategies/artifacts/nuget`. For local
-Strategies packs, add a user-level source:
+plugin packs, add a user-level source:
 
 ```powershell
-dotnet nuget add source "C:\path\to\Strategies\artifacts\nuget" --name strategies-local
+dotnet nuget add source "C:\path\to\Strategies\artifacts\nuget" --name plugins-local
 ```
 
 ## Endpoints

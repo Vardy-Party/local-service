@@ -1,11 +1,11 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-  Download a public Local Service runtime nupkg and copy private Strategy plugin DLLs into it.
+  Download a public Local Service runtime nupkg and copy private plugin DLLs into it.
 
 .DESCRIPTION
   Used by the private M3U8-resolver release workflow. The runtime nupkg is published
-  by Vardy-Party/local-service and does not contain Strategy assemblies. Those DLLs
+  by Vardy-Party/local-service and does not contain plugin assemblies. Those DLLs
   are restored from the private GitHub Packages feed using NUGET_TOKEN.
 #>
 param(
@@ -33,9 +33,9 @@ try {
     if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
     Expand-RuntimeNupkg -Nupkg $runtimeNupkg -Destination $Destination
 
-    $manifestPath = Join-Path $PSScriptRoot '..' 'packaging' 'strategy-plugins.json'
+    $manifestPath = Join-Path $PSScriptRoot '..' 'packaging' 'plugins.json'
     $plugins = @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json)
-    if ($plugins.Count -eq 0) { throw "No strategy plugins listed in $manifestPath." }
+    if ($plugins.Count -eq 0) { throw "No plugins listed in $manifestPath." }
 
     foreach ($plugin in $plugins) {
         $pluginNupkg = Join-Path $work "$($plugin.id).$($plugin.version).nupkg"

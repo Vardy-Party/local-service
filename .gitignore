@@ -30,8 +30,8 @@ Thumbs.db
 /snap/stage/
 /snap/*.snap
 
-## Local-only NuGet sources for unreleased Strategies packs (see DEVELOPMENT.md)
+## Local-only NuGet sources for unreleased plugin packs (see DEVELOPMENT.md)
 NuGet.local.config
 
-## Strategies packs written by scripts/build-local-release.ps1
+## Plugin packs written by scripts/build-local-release.ps1
 /local-nuget/

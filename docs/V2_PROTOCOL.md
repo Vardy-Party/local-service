@@ -188,4 +188,4 @@ This closes the long-lived Playwright browser so the next `GET /play` launches w
 
 Prefer catalog fields: `resolutionStrategy: "v2"` or `source: "mp"` → `POST /v2` when `GET /health` includes `v2.chrome` (legacy `mp.chrome` still counts). Otherwise → `GET /play/{url}` for `v1` / `fb`.
 
-Strategy packages (`Abstractions`, `V1`, `V2`) live in [Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies). The host does not package-reference them. [packaging/strategy-plugins.json](../packaging/strategy-plugins.json) names the DLLs a release copies beside the host. URL host sniffing is not used for plug-in choice.
+Plugin packages (`Abstractions`, `V1`, `V2`) live in [Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies). The host does not package-reference them. [packaging/plugins.json](../packaging/plugins.json) names the DLLs a release copies beside the host. URL host sniffing is not used for plug-in choice.
