@@ -11,15 +11,13 @@ Three channels can disagree. After a release, they must not.
 
 ## Local build (`scripts/build-local-release.ps1`)
 
-This script is **build-only**. It builds installers on a developer machine so they can be installed and tested, and it publishes nothing: no R2 upload, no GitHub Release, no workflow dispatch. The channels in the table above are fed by the M3U8-resolver release (from the published Runtime and Strategies packages) and by Client CD, not by this script. The earlier `-PublishOnly`, `-AllowDirtyPublish` and `-SkipPublish` switches and the `gh release create` / R2 steps no longer exist.
+This script is **build-only**. It builds installers on a developer machine so they can be installed and tested, and it publishes nothing: no R2 upload, no GitHub Release, no NuGet push to GitHub Packages, no workflow dispatch. The channels in the table above are fed by the M3U8-resolver release (from the published Runtime and Strategies packages) and by Client CD, not by this script. The earlier `-PublishOnly`, `-AllowDirtyPublish`, `-SkipPublish` and `-SkipNugetPublish` switches and the `gh release create` / R2 / `dotnet nuget push` steps no longer exist.
 
 What a developer gets: a LocalService MSIX (Windows) and a snap (Linux, host architecture) that carry the Strategies plugin DLLs built from a sibling `Strategies` checkout, so the installed local-service runs the Strategies binaries just built. On Linux and WSL a bare `pwsh ./scripts/build-local-release.ps1` is enough; the Windows-only work is skipped. Prerequisites and the Linux / WSL steps (pwsh, .NET 11, snapcraft, the sibling checkout, Auth0 values) are in [DEVELOPMENT.md](../DEVELOPMENT.md#local-build-of-the-installers-scriptsbuild-local-releaseps1).
 
 Outputs go to `artifacts/local-release/<timestamp>/`. The script also writes `provenance.json` there: commit SHAs, the Strategies plugin versions shipped, and SHA-256 of each artifact. It is a **local build record** for the person who ran the build. Nothing uploads or consumes it.
 
-To ship to users, commit the version bumps (LocalService `Version`, and the Strategies `Version` bumps plus `packaging/strategy-plugins.json` if you pushed packs), publish the Runtime and Strategies packages, then run the M3U8-resolver release.
-
-Pushing Strategies packs to GitHub Packages is opt-in on Linux (`-PushNuget`, needs a `write:packages` PAT). Windows keeps its existing default; see [DEVELOPMENT.md](../DEVELOPMENT.md#nuget-push-is-opt-in-on-linux).
+To ship to users, commit the version bumps (LocalService `Version`), let CI publish the Runtime and Strategies packages, update `packaging/strategy-plugins.json` to the published plugin versions, then run the M3U8-resolver release.
 
 ## Checking what a visitor installs
 

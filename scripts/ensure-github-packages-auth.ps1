@@ -15,10 +15,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
-    # The caller does not need the feed: return $false quietly when no token is found,
-    # instead of printing how to add one.
-    [switch]$Optional
+    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,7 +80,6 @@ if ([string]::IsNullOrWhiteSpace($token)) {
 if ([string]::IsNullOrWhiteSpace($username)) { $username = 'Vardy-Party' }
 
 if ([string]::IsNullOrWhiteSpace($token)) {
-    if ($Optional) { return $false }
     Write-Host @'
 GitHub Packages auth missing for source github-vardy-party.
 

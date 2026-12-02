@@ -15,9 +15,7 @@
     1. Fail-fast preflight (Auth0, snapcraft; on Windows also the PFX and Windows SDK)
     2. Patch-bump LocalService Version (+ Client ApplicationDisplayVersion on Windows)
     3. Pack the Strategies plugins named in ``packaging/strategy-plugins.json`` into
-       ``local-nuget/``. With ``-PushNuget`` (Windows default; see that parameter) the
-       Strategies versions are patch-bumped first and the packs are pushed to GitHub
-       Packages, which needs a PAT with ``write:packages``.
+       ``local-nuget/`` (the Strategies checkout is not modified).
     4. Build installers with Auth0/appsettings injected; the plugin DLLs are copied
        next to the host in the win-x64 layout and in the snap payload.
     5. Write provenance.json (repo SHAs, plugin versions, artifact hashes) next to the
@@ -28,22 +26,19 @@
   snap for the host architecture (linux-x64 on x86_64, linux-arm64 on aarch64) and
   skips all Windows work, including the Client MSIX and Android APK.
 
-  This script is build-only: it never uploads to R2 or GitHub Releases. Public
-  installer publishing lives in the M3U8-resolver release from the published
-  Runtime + Strategies packages.
+  This script is build-only: it never uploads to R2 or GitHub Releases and never pushes
+  NuGet packages to GitHub Packages (or any feed), so it needs no write token. Public
+  installer and package publishing live in CI and the M3U8-resolver release, from the
+  published Runtime + Strategies packages.
 
-  The Version bumps are left dirty for review; commit them before the M3U8-resolver
-  release so the tag points at the same versions.
+  The LocalService / Client Version bumps are left dirty for review; commit them before
+  the M3U8-resolver release so the tag points at the same versions.
 
-.PARAMETER PushNuget
-  Push the packed Strategies packages to GitHub Packages (same feed CI uses) after
-  patch-bumping their Versions. Needs a PAT with ``write:packages``. Off by default on
-  Linux, so a bare run never needs a write PAT. On Windows the existing behaviour is
-  kept: pushing is the default and ``-SkipNugetPublish`` turns it off. After a push,
-  update ``packaging/strategy-plugins.json`` to the pushed versions yourself.
-
-.PARAMETER SkipNugetPublish
-  Windows only: do not push, pack into local-nuget only. Rejected with -PushNuget.
+.PARAMETER SkipStrategiesPack
+  Do not pack Strategies. The plugins then come from the newest earlier pack in
+  `local-nuget/`, else from the GitHub Packages feed at the version in
+  `packaging/strategy-plugins.json` (a read-only download that needs a token with
+  `read:packages` in `NUGET_GITHUB_TOKEN`).
 
 .PARAMETER SkipSnap
   Skip the Linux snap (WSL/snapcraft on Windows, snapcraft directly on Linux).
@@ -91,8 +86,6 @@ param(
     [Alias('SkipPi')]
     [switch]$SkipSnap,
     [switch]$SkipAndroid,
-    [switch]$PushNuget,
-    [switch]$SkipNugetPublish,
     [string]$PfxPath = '',
     [string]$PfxPassword = '',
     [ValidateSet('local', 'preview', 'production')]
@@ -108,10 +101,6 @@ Set-Location $repoRoot
 $IsWindowsHost = $IsWindows
 $IsLinuxHost = $IsLinux
 
-if ($PushNuget -and $SkipNugetPublish) {
-    throw '-PushNuget and -SkipNugetPublish contradict each other. Pass only one.'
-}
-
 if ($IsLinuxHost) {
     # The Client MSIX/APK cannot be built here, so skip them and let a bare
     # `pwsh ./scripts/build-local-release.ps1` just build the Linux snap. The Windows
@@ -119,12 +108,6 @@ if ($IsLinuxHost) {
     $SkipClient = $true
     Write-Host 'Linux host: skipping Client MSIX/APK and LocalService Windows MSIX (building the native snap only).' -ForegroundColor Yellow
 }
-
-# Pushing Strategies packs to the shared feed needs a write:packages PAT and leaves
-# Strategies Version bumps dirty. Opt-in everywhere except Windows, which keeps its
-# existing behaviour (push unless -SkipNugetPublish).
-$pushStrategiesNuget = $PushNuget -or ($IsWindowsHost -and -not $SkipNugetPublish)
-if ($SkipLocalService -or $SkipStrategiesPack) { $pushStrategiesNuget = $false }
 
 # One row per snap target. Windows cross-builds arm64 through WSL; Linux builds
 # the host arch. The checked-in snap/snapcraft.yaml is the amd64 template, so the
@@ -243,94 +226,6 @@ function Add-LocalStrategyPlugins {
         Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
     }
     return @($shipped)
-}
-
-function Test-GithubPackagesWriteToken([string]$token) {
-    <#
-      Returns @{ Ok=bool; Login=string; Scopes=string; Reason=string }
-      Classic PATs must include write:packages. Fine-grained (empty X-OAuth-Scopes)
-      are accepted only when /user succeeds — Packages: Write must be granted on the org.
-    #>
-    $result = [ordered]@{ Ok = $false; Login = $null; Scopes = $null; Reason = 'empty token' }
-    if ([string]::IsNullOrWhiteSpace($token)) { return [pscustomobject]$result }
-    try {
-        $resp = Invoke-WebRequest -Uri 'https://api.github.com/user' -Headers @{
-            Authorization = "Bearer $token"
-            'User-Agent'  = 'vardyparty-local-release'
-            Accept        = 'application/vnd.github+json'
-        } -UseBasicParsing
-    }
-    catch {
-        $code = $null
-        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
-        $result.Reason = if ($code -eq 401) { 'token invalid or expired (GitHub 401)' } else { "GitHub /user failed: $($_.Exception.Message)" }
-        return [pscustomobject]$result
-    }
-    $login = ($resp.Content | ConvertFrom-Json).login
-    $scopesRaw = $resp.Headers['X-OAuth-Scopes']
-    if ($scopesRaw -is [array]) { $scopesRaw = ($scopesRaw -join ', ') }
-    $scopes = [string]$scopesRaw
-    $result.Login = $login
-    $result.Scopes = $scopes
-    if ([string]::IsNullOrWhiteSpace($scopes)) {
-        # Fine-grained PAT — scope header empty; caller must have Packages Write on Vardy-Party.
-        $result.Ok = $true
-        $result.Reason = "fine-grained as $login (ensure Packages: Write on Vardy-Party)"
-        return [pscustomobject]$result
-    }
-    if ($scopes -match '(?i)(^|,\s*)write:packages(\s*,|$)') {
-        $result.Ok = $true
-        $result.Reason = "classic PAT as $login with write:packages"
-        return [pscustomobject]$result
-    }
-    $result.Reason = "classic PAT as $login lacks write:packages (scopes: $scopes). Create a PAT with write:packages and authorize SSO for Vardy-Party."
-    return [pscustomobject]$result
-}
-
-function Set-DotEnvValue([string]$envFile, [string]$key, [string]$value) {
-    $lines = @()
-    $found = $false
-    if (Test-Path -LiteralPath $envFile) {
-        foreach ($line in Get-Content -LiteralPath $envFile) {
-            if ($line -match "^\s*$([regex]::Escape($key))\s*=") {
-                $lines += "$key=$value"
-                $found = $true
-            }
-            else { $lines += $line }
-        }
-    }
-    if (-not $found) { $lines += "$key=$value" }
-    $dir = Split-Path $envFile -Parent
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-    Set-Content -LiteralPath $envFile -Value $lines -Encoding utf8
-}
-
-function Get-NugetPushApiKey([string]$envFile) {
-    $candidates = [System.Collections.Generic.List[object]]::new()
-    if (-not [string]::IsNullOrWhiteSpace($env:NUGET_GITHUB_TOKEN)) {
-        $candidates.Add([pscustomobject]@{ Source = 'env:NUGET_GITHUB_TOKEN'; Token = $env:NUGET_GITHUB_TOKEN.Trim() })
-    }
-    $fromFile = Get-DotEnvValue $envFile 'NUGET_GITHUB_TOKEN'
-    if (-not [string]::IsNullOrWhiteSpace($fromFile)) {
-        $candidates.Add([pscustomobject]@{ Source = '.env NUGET_GITHUB_TOKEN'; Token = $fromFile.Trim() })
-    }
-    try {
-        $gh = (gh auth token --user Vardy-Party).Trim()
-        if ($gh) { $candidates.Add([pscustomobject]@{ Source = 'gh auth Vardy-Party'; Token = $gh }) }
-    }
-    catch { }
-
-    $lastReason = 'no NUGET_GITHUB_TOKEN candidates'
-    foreach ($c in $candidates) {
-        $probe = Test-GithubPackagesWriteToken $c.Token
-        if ($probe.Ok) {
-            Write-Host "  NuGet push auth: $($c.Source) — $($probe.Reason)" -ForegroundColor DarkGray
-            return $c.Token
-        }
-        $lastReason = "$($c.Source): $($probe.Reason)"
-        Write-Host "  skip $($c.Source): $($probe.Reason)" -ForegroundColor DarkYellow
-    }
-    throw "Need a GitHub PAT with write:packages (SSO for Vardy-Party). $lastReason"
 }
 
 function Find-SdkTool([string]$exeName) {
@@ -590,52 +485,6 @@ if (-not $SkipClient) {
     Require-Ok $hasAudience 'Client user-secrets Auth0:Audience'
 }
 
-# NuGet write PAT — only when pushing (-PushNuget, or the Windows default). A bare Linux run never gets here.
-if ($pushStrategiesNuget) {
-    $nugetKey = $null
-    try { $nugetKey = Get-NugetPushApiKey $envFile } catch {
-        Write-Host "  $($_.Exception.Message)" -ForegroundColor DarkYellow
-    }
-    if ([string]::IsNullOrWhiteSpace($nugetKey)) {
-        Write-Host ''
-        Write-Host 'GitHub Packages push needs a PAT with write:packages (classic) or Packages: Write (fine-grained),' -ForegroundColor Yellow
-        Write-Host 'authorized for SSO on the Vardy-Party org. The read:packages restore token is not enough;' -ForegroundColor Yellow
-        Write-Host 'gh auth as Vardy-Party currently has repo/workflow only — not write:packages.' -ForegroundColor Yellow
-        Write-Host 'Create: GitHub → Settings → Developer settings → Personal access tokens.' -ForegroundColor DarkGray
-        $nugetKey = Read-Host 'Paste NUGET_GITHUB_TOKEN (write:packages)'
-        if ($nugetKey) {
-            $nugetKey = $nugetKey.Trim()
-            $probe = Test-GithubPackagesWriteToken $nugetKey
-            if ($probe.Ok) {
-                $env:NUGET_GITHUB_TOKEN = $nugetKey
-                $save = Read-Host "Save to $envFile as NUGET_GITHUB_TOKEN? [Y/n]"
-                if ($save -notmatch '^(n|no)$') {
-                    Set-DotEnvValue $envFile 'NUGET_GITHUB_TOKEN' $nugetKey
-                    Write-Host "  wrote NUGET_GITHUB_TOKEN to .env ($($probe.Reason))" -ForegroundColor Green
-                }
-            }
-            else {
-                Write-Host "  pasted token rejected: $($probe.Reason)" -ForegroundColor Red
-                $nugetKey = $null
-            }
-        }
-    }
-    Require-Ok (-not [string]::IsNullOrWhiteSpace($nugetKey)) `
-        'NUGET_GITHUB_TOKEN with write:packages (validated against api.github.com/user)'
-    if ($nugetKey) { $env:NUGET_GITHUB_TOKEN = $nugetKey }
-
-    $nugetUser = $env:NUGET_GITHUB_USERNAME
-    if ([string]::IsNullOrWhiteSpace($nugetUser)) { $nugetUser = Get-DotEnvValue $envFile 'NUGET_GITHUB_USERNAME' }
-    if ([string]::IsNullOrWhiteSpace($nugetUser)) {
-        $nugetUser = Read-Host 'NUGET_GITHUB_USERNAME (GitHub login that owns the PAT)'
-        if ($nugetUser) {
-            $env:NUGET_GITHUB_USERNAME = $nugetUser.Trim()
-            Set-DotEnvValue $envFile 'NUGET_GITHUB_USERNAME' $env:NUGET_GITHUB_USERNAME
-        }
-    }
-    Require-Ok (-not [string]::IsNullOrWhiteSpace($nugetUser)) 'NUGET_GITHUB_USERNAME set (for restore auth)'
-}
-
 # Linux snap: on Windows it goes through WSL; on Linux snapcraft runs natively.
 if (-not $SkipLocalService -and -not $SkipSnap) {
     if ($IsLinuxHost) {
@@ -676,7 +525,7 @@ if ($preflightErrors.Count -gt 0) {
     Write-Host 'Preflight failed. Fix these before building:' -ForegroundColor Red
     foreach ($e in $preflightErrors) { Write-Host "  - $e" -ForegroundColor Red }
     Write-Host ''
-    Write-Host 'Typical sources: this repo''s .env (Auth0, WINDOWS_CERT_PASSWORD; NUGET_* when pushing),' -ForegroundColor Yellow
+    Write-Host 'Typical sources: this repo''s .env (Auth0, WINDOWS_CERT_PASSWORD),' -ForegroundColor Yellow
     Write-Host 'Client user-secrets (Windows), snapcraft (in WSL on Windows), sibling Strategies checkout.' -ForegroundColor Yellow
     throw "Preflight failed with $($preflightErrors.Count) issue(s)."
 }
@@ -733,16 +582,15 @@ if (-not $bumpedClientDisplay -and -not $SkipClient) {
 }
 $lsVersion = if ($bumpedLocalService) { $bumpedLocalService } else { Get-CsprojVersion $localServiceCsproj }
 
-# ── Strategies pack (+ optional GitHub Packages push) ───────────────────────
+# ── Strategies pack (local-nuget only; nothing is pushed to any feed) ───────
 # Plugin ids come from packaging/strategy-plugins.json; each is packed from the
-# sibling Strategies checkout at the version its csproj carries (no csproj rewrite
-# unless we are pushing). The host does not reference these packages: the packs are
+# sibling Strategies checkout at the version its csproj carries (the Strategies
+# checkout is not modified). The host does not reference these packages: the packs are
 # unpacked next to each published host further down (Add-LocalStrategyPlugins).
 $publishedStrategyVersions = @{}
 $builtStrategyNupkgs = @{}
 if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
-    $nugetLabel = if ($pushStrategiesNuget) { ' → GitHub Packages' } else { '' }
-    Write-Host "`n=== Strategies NuGet (tip → local-nuget$nugetLabel) ===" -ForegroundColor Cyan
+    Write-Host "`n=== Strategies NuGet (tip → local-nuget) ===" -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $localNuget | Out-Null
     $strategiesArtifacts = Join-Path $StrategiesRepo 'artifacts/nuget'
     New-Item -ItemType Directory -Force -Path $strategiesArtifacts | Out-Null
@@ -756,26 +604,11 @@ if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
         throw "Strategies checkout $StrategiesRepo is missing: $(($missingProjects | ForEach-Object { $_.Rel }) -join ', ')"
     }
 
-    $nugetApiKey = $null
-    if ($pushStrategiesNuget) {
-        $nugetApiKey = Get-NugetPushApiKey $envFile
-    }
-
     foreach ($pack in $strategyPacks) {
         $proj = Join-Path $StrategiesRepo $pack.Rel
 
-        if ($pushStrategiesNuget -and -not $SkipVersionBump) {
-            # Patch-bump Strategies csproj Version (left dirty for commit), then pack that version.
-            $oldVer = Get-CsprojVersion $proj
-            $newVer = Step-PatchSemVer $oldVer
-            Set-CsprojVersion $proj $newVer
-            Write-Host "$($pack.Id) Version: $oldVer → $newVer" -ForegroundColor Green
-            $packVersion = $newVer
-        }
-        else {
-            $packVersion = Get-CsprojVersion $proj
-            Write-Host "Pack $($pack.Id) $packVersion (csproj Version as is)" -ForegroundColor DarkGray
-        }
+        $packVersion = Get-CsprojVersion $proj
+        Write-Host "Pack $($pack.Id) $packVersion (csproj Version as is)" -ForegroundColor DarkGray
 
         # Do NOT pass /p:Version= or /p:PackageVersion= — those flow through the ProjectReference
         # graph and stamp every dependency as the leaf package's version (e.g. V1.Scrape 0.1.10
@@ -789,28 +622,8 @@ if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
         $publishedStrategyVersions[$pack.Id] = $packVersion
         $builtStrategyNupkgs[$pack.Id] = (Join-Path $localNuget $nupkg.Name)
 
-        if ($pushStrategiesNuget) {
-            Write-Host "nuget push $($nupkg.Name) → github-vardy-party" -ForegroundColor Cyan
-            & dotnet nuget push $nupkg.FullName `
-                --source 'https://nuget.pkg.github.com/Vardy-Party/index.json' `
-                --api-key $nugetApiKey `
-                --skip-duplicate
-            if ($LASTEXITCODE -ne 0) {
-                throw "dotnet nuget push failed for $($pack.Id) $packVersion (need write:packages on the PAT)."
-            }
-        }
     }
 
-}
-
-# The host restores from nuget.org; it takes no Strategies PackageReference. NuGet.config
-# still lists the private github-vardy-party source, so set its read credentials when a
-# token is available (it is optional: the host restores without one).
-if (-not $SkipLocalService) {
-    $feedAuthResult = @(& (Join-Path $PSScriptRoot 'ensure-github-packages-auth.ps1') -RepoRoot $repoRoot -Optional)
-    if (-not ($feedAuthResult.Count -gt 0 -and ($feedAuthResult[-1] -eq $true))) {
-        Write-Host 'No GitHub Packages read token found; continuing. The host restores from nuget.org. A token is only needed to fetch plugins from the feed (-SkipStrategiesPack without a local pack).' -ForegroundColor DarkGray
-    }
 }
 
 $localMsixDest = $null
@@ -1208,12 +1021,7 @@ $dirtyPaths = [ordered]@{
         @(Test-GitPathDirty $ClientRepo @('Version.props'))
     }
     else { @() }
-    strategies   = if ($StrategiesRepo) {
-        @(Test-GitPathDirty $StrategiesRepo @(
-                Get-StrategyPluginManifest | ForEach-Object { "$($_.id)/$($_.id).csproj" }
-            ))
-    }
-    else { @() }
+
 }
 
 $null = Write-ReleaseProvenance -OutDir $outRoot -Payload ([ordered]@{
@@ -1240,9 +1048,4 @@ if ($bumpedLocalService -and (@(Test-GitPathDirty $repoRoot @('VardyParty.LocalS
 if ($bumpedClientDisplay -and $ClientRepo -and (@(Test-GitPathDirty $ClientRepo @('Version.props')).Count -gt 0)) {
     Write-Host "Commit Client Version.props before the M3U8-resolver release: $bumpedClientDisplay (build $clientBuild)" -ForegroundColor Yellow
 }
-if ($pushStrategiesNuget -and $publishedStrategyVersions.Count -gt 0) {
-    Write-Host "Pushed Strategies packs. Commit the Strategies Version bumps and set these versions in packaging/strategy-plugins.json, then run the M3U8-resolver release." -ForegroundColor Yellow
-    foreach ($id in ($publishedStrategyVersions.Keys | Sort-Object)) {
-        Write-Host "  $id → $($publishedStrategyVersions[$id])"
-    }
-}
+

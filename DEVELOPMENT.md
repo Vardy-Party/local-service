@@ -283,7 +283,7 @@ Which local install/publish entrypoints inject Auth0 into `appsettings.json` (vi
 
 ### Local build of the installers (`scripts/build-local-release.ps1`)
 
-`scripts/build-local-release.ps1` is **build-only**. It builds the LocalService installers from this checkout plus the Strategies plugins from a sibling `Strategies` checkout, so a developer can install a local-service that runs the Strategies binaries they just built. It never uploads to R2, never creates a GitHub Release, and never dispatches a workflow. Public installers (MSIX, snap, macOS tarball) and their GitHub Release are cut by the M3U8-resolver release from the published Runtime and Strategies packages; see [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
+`scripts/build-local-release.ps1` is **build-only**. It builds the LocalService installers from this checkout plus the Strategies plugins from a sibling `Strategies` checkout, so a developer can install a local-service that runs the Strategies binaries they just built. It never uploads to R2, never creates a GitHub Release, never pushes NuGet packages to GitHub Packages, and never dispatches a workflow. Public installers (MSIX, snap, macOS tarball) and their GitHub Release are cut by the M3U8-resolver release from the published Runtime and Strategies packages; see [docs/INSTALLER_CHANNELS.md](docs/INSTALLER_CHANNELS.md).
 
 ```mermaid
 flowchart LR
@@ -298,7 +298,7 @@ What it does:
 
 1. Preflight: Auth0 values (from `.env`, then a prompt), snapcraft, the sibling `Strategies` checkout. On Windows it also checks the PFX, the Windows SDK and the Client user-secrets.
 2. Patch-bumps the LocalService `Version` (and, on Windows, the Client `ApplicationDisplayVersion`). The bumps are left dirty; commit them before an M3U8-resolver release.
-3. Packs every plugin listed in [packaging/strategy-plugins.json](packaging/strategy-plugins.json) from `../Strategies` into `local-nuget/` (git-ignored). The host does not `PackageReference` these packages, so the script copies each pack's `lib` DLLs next to the published host, for the win-x64 MSIX layout and for the snap payload. With `-SkipStrategiesPack` it uses the newest earlier pack in `local-nuget/`, and otherwise fetches the manifest version from the GitHub Packages feed (needs `NUGET_GITHUB_TOKEN` with `read:packages`).
+3. Packs every plugin listed in [packaging/strategy-plugins.json](packaging/strategy-plugins.json) from `../Strategies` into `local-nuget/` (git-ignored; the Strategies checkout is not modified). The host does not `PackageReference` these packages, so the script copies each pack's `lib` DLLs next to the published host, for the win-x64 MSIX layout and for the snap payload. With `-SkipStrategiesPack` it uses the newest earlier pack in `local-nuget/`, and otherwise fetches the manifest version from the GitHub Packages feed (needs `NUGET_GITHUB_TOKEN` with `read:packages`).
 4. Builds the installers with Auth0 injected through `merge-appsettings-auth0.ps1`, then restores `appsettings.json`.
 5. Writes `provenance.json` into `artifacts/local-release/<timestamp>/`. It is a local build record (commit SHAs, the plugin versions shipped, artifact hashes); nothing reads it automatically.
 
@@ -307,16 +307,9 @@ What it does:
 | Windows | LocalService Windows MSIX, an arm64 snap through WSL, Client Windows MSIX and Android APK |
 | Linux / WSL | The native snap for the host architecture (`linux-x64` on x86_64, `linux-arm64` on aarch64). Windows MSIX, the Client MSIX and the Android APK are skipped automatically, with a notice line. |
 
-#### NuGet push is opt-in on Linux
+#### No publishing of any kind
 
-Packing Strategies into `local-nuget/` needs no credentials. **Pushing** those packs to the shared GitHub Packages feed needs a PAT with `write:packages` and leaves Strategies `Version` bumps dirty, so it does not happen by default on Linux:
-
-| Host | Default | Flags |
-| --- | --- | --- |
-| Linux / WSL | No push, no write PAT | `-PushNuget` to push |
-| Windows | Push (unchanged behaviour) | `-SkipNugetPublish` to pack only; `-PushNuget` is accepted |
-
-After a push, commit the Strategies `Version` bumps and set the pushed versions in `packaging/strategy-plugins.json`.
+The script never pushes to GitHub Packages (or any NuGet feed), never uploads to R2 and never creates a GitHub Release, so it needs no write token. The Strategies packs it builds stay in `local-nuget/`. Publishing packages and installers belongs to CI and the M3U8-resolver release.
 
 #### Linux / WSL builds
 
@@ -336,7 +329,7 @@ pwsh ./scripts/build-local-release.ps1
 
 Install the result with `sudo snap install --classic --dangerous <file>.snap`. An x64 snap needs this script on Linux or `pwsh` inside WSL: from a Windows host the script only produces the arm64 snap, by cross-building in WSL.
 
-The host restores from nuget.org. `NuGet.config` still lists the private `github-vardy-party` source; the script sets its read credentials when it finds a token (`NUGET_GITHUB_TOKEN`) and otherwise continues without one. The user-level NuGet config it writes is `~/.nuget/NuGet/NuGet.Config` on Linux and `%APPDATA%\NuGet\NuGet.Config` on Windows.
+The host restores from nuget.org and the Strategies plugins come from `local-nuget/`, so the script needs no GitHub Packages credentials and does not touch your user NuGet config. The only time it reads a token is the `-SkipStrategiesPack` fallback that downloads a plugin from the feed (read-only, `NUGET_GITHUB_TOKEN` with `read:packages`).
 
 (`build-release-msix-pair.ps1` forwards to the same script.)
 
