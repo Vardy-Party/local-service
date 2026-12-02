@@ -8,7 +8,7 @@
 
 Set-StrictMode -Version Latest
 
-function Get-StrategyPluginPackages {
+function Get-PluginPackages {
     param([Parameter(Mandatory)][string]$DepsPath)
 
     $deps = Get-Content -LiteralPath $DepsPath -Raw | ConvertFrom-Json
@@ -53,7 +53,7 @@ function Get-PluginAssemblyNames {
     return @($names)
 }
 
-function Remove-StrategyPluginAssemblies {
+function Remove-PluginAssemblies {
     param([Parameter(Mandatory)][string]$PublishDir)
 
     $depsPath = Join-Path $PublishDir 'VardyParty.LocalService.deps.json'
@@ -62,7 +62,7 @@ function Remove-StrategyPluginAssemblies {
     }
 
     $deps = Get-Content -LiteralPath $depsPath -Raw | ConvertFrom-Json
-    $packages = @(Get-StrategyPluginPackages -DepsPath $depsPath)
+    $packages = @(Get-PluginPackages -DepsPath $depsPath)
     if ($packages.Count -eq 0) {
         return @()
     }
@@ -85,12 +85,12 @@ function Remove-StrategyPluginAssemblies {
     return @($removed)
 }
 
-function Assert-PublishHasNoStrategyPlugins {
+function Assert-PublishHasNoPlugins {
     param([Parameter(Mandatory)][string]$PublishDir)
 
     $depsPath = Join-Path $PublishDir 'VardyParty.LocalService.deps.json'
     $deps = Get-Content -LiteralPath $depsPath -Raw | ConvertFrom-Json
-    $packages = @(Get-StrategyPluginPackages -DepsPath $depsPath)
+    $packages = @(Get-PluginPackages -DepsPath $depsPath)
     if ($packages.Count -eq 0) {
         return
     }
@@ -150,7 +150,7 @@ function New-RuntimeNupkg {
         [string]$ChangelogPath
     )
 
-    Assert-PublishHasNoStrategyPlugins -PublishDir $PublishDir
+    Assert-PublishHasNoPlugins -PublishDir $PublishDir
     $outDir = Split-Path -Parent $OutputPath
     if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
     if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force }

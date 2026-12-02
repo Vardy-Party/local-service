@@ -6,7 +6,7 @@
   Build-only: nothing is published.
 
 .DESCRIPTION
-  Run it from a ``local-service`` checkout that sits next to a plugins checkout
+  Run it from a ``local-service`` checkout that sits next to the plugins repo checkout
   (the directory must be named exactly ``Strategies``; Linux file systems are case
   sensitive). The script packs plugins from that checkout into ``local-nuget/`` and
   overlays those local plugin DLLs onto the published host, so what you install is the
@@ -15,7 +15,7 @@
     1. Fail-fast preflight (Auth0, snapcraft; on Windows also the PFX and Windows SDK)
     2. Patch-bump LocalService Version (+ Client ApplicationDisplayVersion on Windows)
     3. Pack the plugins named in ``packaging/plugins.json`` into
-       ``local-nuget/`` (the plugins checkout is not modified).
+       ``local-nuget/`` (the plugins repo checkout is not modified).
     4. Build installers with Auth0/appsettings injected; the plugin DLLs are copied
        next to the host in the win-x64 layout and in the snap payload.
     5. Write provenance.json (repo SHAs, plugin versions, artifact hashes) next to the
@@ -402,7 +402,7 @@ if (-not $SkipClient) {
     }
 }
 
-# Plugins are only needed to pack the plugins (skipped with -SkipPluginsPack, which
+# The plugins repo checkout is only needed to pack the plugins (skipped with -SkipPluginsPack, which
 # falls back to earlier local-nuget packs or the feed). The sibling directory must be
 # named exactly "Strategies" (case-sensitive on Linux) unless -PluginsRepo is given.
 if (-not $SkipLocalService -and -not $SkipPluginsPack) {

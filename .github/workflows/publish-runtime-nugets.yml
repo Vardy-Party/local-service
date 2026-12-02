@@ -2,8 +2,8 @@ name: Publish runtime NuGets
 
 # Public Vardy-Party/local-service only. After CI succeeds, publish the
 # self-contained host as VardyParty.LocalService.Runtime.<rid>. This repo does
-# not create a GitHub Release, sign installers, or take a Strategies dispatch.
-# M3U8-resolver builds the release from these packages and the Strategies feed.
+# not create a GitHub Release, sign installers, or take a plugins dispatch.
+# M3U8-resolver builds the release from these packages and the plugins feed.
 
 on:
   workflow_run:
@@ -75,14 +75,14 @@ jobs:
       - name: Publish ${{ matrix.rid }}
         run: dotnet publish VardyParty.LocalService/VardyParty.LocalService.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o ${{ github.workspace }}/artifacts/publish/${{ matrix.rid }}
 
-      - name: Pack runtime nupkg without Strategy plugins
+      - name: Pack runtime nupkg without plugins
         shell: pwsh
         run: |
           . ./.github/scripts/RuntimeNuget.ps1
           $publish = Join-Path $env:GITHUB_WORKSPACE "artifacts/publish/${{ matrix.rid }}"
           $version = (Select-String -Path VardyParty.LocalService/VardyParty.LocalService.csproj -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1).Matches.Groups[1].Value
           if ([string]::IsNullOrWhiteSpace($version)) { throw 'Could not read LocalService version.' }
-          Remove-StrategyPluginAssemblies -PublishDir $publish | Out-Null
+          Remove-PluginAssemblies -PublishDir $publish | Out-Null
           $id = "VardyParty.LocalService.Runtime.${{ matrix.rid }}"
           $out = Join-Path $env:GITHUB_WORKSPACE "artifacts/nuget/$id.$version.nupkg"
           New-RuntimeNupkg -PublishDir $publish -PackageId $id -Version $version -OutputPath $out

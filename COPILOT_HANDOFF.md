@@ -24,7 +24,7 @@ M3U8-resolver/
 ```
 
 V1/FB Playwright scrape and V2 system-Chrome scrape live in the separate plugins
-repository. A release copies those plugin DLLs beside this host ([packaging/plugins.json](packaging/plugins.json)). The host does not package-reference them:
+repository ([Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies)). A release copies those plugin DLLs beside this host ([packaging/plugins.json](packaging/plugins.json)). The host does not package-reference them:
 
 | Package | Role |
 |---|---|

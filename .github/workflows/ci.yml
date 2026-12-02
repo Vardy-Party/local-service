@@ -18,7 +18,7 @@ permissions:
   packages: write
 
 env:
-  # Strategies-published packages need a read:packages PAT on this repo.
+  # Plugin packages (published from Strategies) need a read:packages PAT on this repo.
   # GITHUB_TOKEN alone 403s for cross-repo org packages unless ACLs grant access.
   NUGET_FEED_URL: https://nuget.pkg.github.com/Vardy-Party/index.json
 
@@ -114,7 +114,7 @@ jobs:
           foreach ($project in $testProjects) {
             Write-Host "Running tests in $($project.FullName)"
             # Live Integration tests hit third-party match URLs / need browsers;
-            # keep them opt-in via Category=Integration (and RUN_LIVE_V1_SCRAPE_TESTS=1 in Strategies).
+            # keep them opt-in via Category=Integration (and RUN_LIVE_V1_SCRAPE_TESTS=1 in the Strategies repo).
             # Linux legs did not build the test projects; let dotnet test compile them.
             $noBuild = @()
             if (-not $env:PUBLISH_RID) { $noBuild = @('--no-build') }
