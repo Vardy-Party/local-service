@@ -2,34 +2,27 @@
 <#
 .SYNOPSIS
   Offline local Release: Client Windows MSIX + Android APK + LocalService Windows MSIX
-  + Raspberry Pi (linux-arm64) snap — then publish so example.invalid serves them.
+  + Raspberry Pi (linux-arm64) snap — built locally for testing.
 
 .DESCRIPTION
   While GitHub Actions minutes are paused:
-    1. Fail-fast preflight (PFX, Auth0, validated ``write:packages`` PAT, wrangler, gh)
+    1. Fail-fast preflight (PFX, Auth0, validated ``write:packages`` PAT)
     2. Patch-bump LocalService Version + Client ApplicationDisplayVersion
     3. Patch-bump Strategies packable Versions, pack, and ``dotnet nuget push`` to
        GitHub Packages (same feed CI uses) — needs a PAT with ``write:packages``
     4. Retarget LocalService PackageReference pins to those published versions
     5. Build installers with Auth0/appsettings injected
-    6. Write provenance.json (repo SHAs, pins, artifact hashes)
-    7. Upload LocalService helpers to R2 AND create a GitHub Release on M3U8-resolver
-       targeting the LocalService HEAD commit that matches the stamped Version/pins
-    8. Create a GitHub Release on Client targeting Client HEAD; refresh R2 snapshot
+    6. Write provenance.json (repo SHAs, pins, artifact hashes) next to the artifacts
 
-  Publish refuses when version-bearing files are still dirty relative to HEAD, so a
-  GitHub tag cannot point at a commit whose Version/pins disagree with the MSIX/APK.
-  Commit those bumps (LocalService csproj, Client Version.props, Strategies Versions)
-  before -PublishOnly / the publish phase, or pass -AllowDirtyPublish (not recommended).
-  Publish also asserts committed Version/display match artifact versions, stamps
-  InformationalVersion=Version+HEAD on builds, and recreates a release when an
-  existing tag points at the wrong commit.
+  This script is build-only: it never uploads to R2 or GitHub Releases. Public
+  installer publishing lives in the M3U8-resolver release from the published
+  Runtime + Strategies packages.
+
+  The Version/pin bumps are left dirty for review; commit them before the
+  M3U8-resolver release so the tag points at the same Version/pins.
 
   When Actions returns: official CD with a higher version becomes latest; re-upload
   helpers from Main Packaging as usual.
-
-.PARAMETER SkipPublish
-  Build artifacts only; do not upload R2, GitHub Releases, or NuGet packages.
 
 .PARAMETER SkipNugetPublish
   Pack Strategies into local-nuget only (no GitHub Packages push / pin retarget).
@@ -40,16 +33,16 @@
 .PARAMETER SkipLocalServiceWindows
   Skip rebuilding the LocalService Windows MSIX; reuse the newest matching
   ``artifacts/local-release/**/VardyParty.LocalService-win-x64-<version>.msix``
-  for publish (use after a successful Win MSIX when retrying Pi / Client).
+  (use after a successful Win MSIX when retrying Pi / Client).
 
 .PARAMETER SkipAndroid
   Skip Android APK.
 
 .PARAMETER SkipClient
-  Skip Client Windows MSIX + Android + Client GitHub Release.
+  Skip Client Windows MSIX + Android.
 
 .PARAMETER SkipLocalService
-  Skip LocalService Windows + Pi + LocalService GitHub Release / R2 helpers.
+  Skip LocalService Windows + Pi.
 
 .EXAMPLE
   pwsh ./scripts/build-local-release.ps1
@@ -59,12 +52,8 @@
   pwsh ./scripts/build-local-release.ps1
 
 .EXAMPLE
-  # Resume after NuGet + Win MSIX already succeeded (retry Pi → Client → publish)
+  # Resume after NuGet + Win MSIX already succeeded (retry Pi → Client)
   pwsh ./scripts/build-local-release.ps1 -SkipVersionBump -SkipStrategiesPack -SkipLocalServiceWindows
-
-.EXAMPLE
-  # Re-publish latest artifacts/local-release folder (R2 + GitHub Releases only)
-  pwsh ./scripts/build-local-release.ps1 -PublishOnly
 #>
 [CmdletBinding()]
 param(
@@ -80,37 +69,12 @@ param(
     [switch]$SkipVersionBump,
     [switch]$SkipPi,
     [switch]$SkipAndroid,
-    [switch]$SkipPublish,
     [switch]$SkipNugetPublish,
-    [switch]$PublishOnly,
-    [string]$PublishFromDir = '',
     [string]$PfxPath = '',
     [string]$PfxPassword = '',
     [ValidateSet('local', 'preview', 'production')]
-    [string]$AndroidApi = 'production',
-    # Allow GH/R2 publish while Version.props / csproj pins are still dirty.
-    # Tags will still target HEAD (which will NOT include those bumps) — avoid.
-    [switch]$AllowDirtyPublish
+    [string]$AndroidApi = 'production'
 )
-
-if ($PublishOnly -and [string]::IsNullOrWhiteSpace($PublishFromDir)) {
-    $latest = Get-ChildItem (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')) 'artifacts\local-release') `
-        -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        Select-Object -First 1
-    if (-not $latest) { throw 'PublishOnly: no artifacts/local-release folders found. Pass -PublishFromDir.' }
-    $PublishFromDir = $latest.FullName
-}
-if (-not [string]::IsNullOrWhiteSpace($PublishFromDir)) {
-    $PublishOnly = $true
-}
-if ($PublishOnly) {
-    # Before preflight so NuGet / WSL / PFX checks are skipped.
-    $SkipVersionBump = $true
-    $SkipStrategiesPack = $true
-    $SkipPi = $true
-    $SkipNugetPublish = $true
-}
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
@@ -350,74 +314,6 @@ function Write-ReleaseProvenance {
     return $path
 }
 
-function Get-TagCommitSha([string]$repo, [string]$tag) {
-    # Peel annotated tags to the commit SHA the release should target.
-    $sha = (gh api "repos/$repo/commits/$tag" --jq .sha 2>$null)
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) { return $null }
-    return $sha.Trim()
-}
-
-function Publish-GitHubReleaseWithTarget {
-    param(
-        [Parameter(Mandatory)][string]$Repo,
-        [Parameter(Mandatory)][string]$Tag,
-        [Parameter(Mandatory)][string]$TargetCommit,
-        [Parameter(Mandatory)][string]$Title,
-        [Parameter(Mandatory)][string]$Notes,
-        [Parameter(Mandatory)][string[]]$Assets,
-        [switch]$Latest
-    )
-    $assetArgs = @($Assets | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
-    if ($assetArgs.Count -eq 0) { throw "No assets to publish for $Repo $Tag" }
-
-    $exists = $false
-    if (gh release view $Tag --repo $Repo 2>$null) { $exists = $true }
-
-    $currentTarget = $null
-    if ($exists) {
-        $currentTarget = Get-TagCommitSha $Repo $Tag
-    }
-
-    $recreate = $false
-    if ($exists -and $currentTarget -and ($currentTarget.ToLowerInvariant() -ne $TargetCommit.ToLowerInvariant())) {
-        Write-Host "Tag $Tag currently points at $currentTarget; recreating release to target $TargetCommit" -ForegroundColor Yellow
-        $recreate = $true
-    }
-    elseif ($exists -and -not $currentTarget) {
-        Write-Host "Could not resolve current target for $Tag; recreating release at $TargetCommit" -ForegroundColor Yellow
-        $recreate = $true
-    }
-
-    if ($recreate) {
-        gh release delete $Tag --repo $Repo --yes --cleanup-tag
-        if ($LASTEXITCODE -ne 0) { throw "gh release delete $Repo $Tag failed" }
-        $exists = $false
-    }
-
-    if ($exists) {
-        # Wrap: a single path string character-splats under @.
-        gh release upload $Tag @assetArgs --repo $Repo --clobber
-        if ($LASTEXITCODE -ne 0) { throw "gh release upload $Repo $Tag failed" }
-        $editArgs = @('release', 'edit', $Tag, '--repo', $Repo, '--notes', $Notes, '--title', $Title)
-        if ($Latest) { $editArgs += '--latest' }
-        & gh @editArgs
-        if ($LASTEXITCODE -ne 0) { throw "gh release edit $Repo $Tag failed" }
-    }
-    else {
-        $createArgs = @(
-            'release', 'create', $Tag
-        ) + $assetArgs + @(
-            '--repo', $Repo,
-            '--title', $Title,
-            '--notes', $Notes,
-            '--target', $TargetCommit
-        )
-        if ($Latest) { $createArgs += '--latest' }
-        & gh @createArgs
-        if ($LASTEXITCODE -ne 0) { throw "gh release create $Repo $Tag failed" }
-    }
-}
-
 function Get-ProvenancePublishProps([string]$version, [string]$commitSha) {
     if ([string]::IsNullOrWhiteSpace($commitSha)) {
         throw 'Cannot stamp InformationalVersion without a commit SHA (clean HEAD required for publish-quality builds).'
@@ -468,36 +364,6 @@ function Invoke-WithAuth0InjectedAppsettings {
     }
 }
 
-function Publish-R2Object {
-    param(
-        [string]$ApiRepoPath,
-        [string]$Key,
-        [string]$FilePath,
-        [string]$ContentType,
-        [string]$ContentDisposition
-    )
-    Push-Location $ApiRepoPath
-    try {
-        Write-Host "R2 put $Key ← $FilePath" -ForegroundColor Cyan
-        # Current wrangler: objectPath is {bucket}/{key} — no --bucket flag.
-        $objectPath = "vardyparty-installers/$Key"
-        $wranglerArgs = @(
-            'wrangler', 'r2', 'object', 'put', $objectPath,
-            '--file', $FilePath,
-            '--content-type', $ContentType,
-            '--remote'
-        )
-        if ($ContentDisposition) {
-            $wranglerArgs += @('--content-disposition', $ContentDisposition)
-        }
-        & npx --yes @wranglerArgs
-        if ($LASTEXITCODE -ne 0) { throw "wrangler r2 object put failed for $Key" }
-    }
-    finally {
-        Pop-Location
-    }
-}
-
 # ── Fail-fast preflight (ask / load everything before any build) ────────────
 $envFile = Join-Path $repoRoot '.env'
 $preflightErrors = [System.Collections.Generic.List[string]]::new()
@@ -536,16 +402,6 @@ if (-not $SkipLocalService -or -not $SkipStrategiesPack) {
     }
 }
 
-if (-not $SkipPublish) {
-    try {
-        $ApiRepo = Resolve-SiblingRepo $ApiRepo @('VardyParty-API', 'API', 'Api')
-        Require-Ok $true "API repo (wrangler R2): $ApiRepo"
-    }
-    catch {
-        Require-Ok $false "API repo: $($_.Exception.Message)"
-    }
-}
-
 # Record tip SHAs early (preflight) so provenance survives later bumps / builds.
 $provenanceShas = [ordered]@{
     localservice = Get-GitHeadSha $repoRoot
@@ -559,7 +415,7 @@ Write-Host ("  SHAs  LS={0} Client={1} Strategies={2}" -f `
 
 # PFX — Windows MSIX signing only; Linux runs skip it (no PFX file, no prompt)
 $needsWindowsSigning = $IsWindowsHost -and ((-not $SkipLocalService -and -not $SkipLocalServiceWindows) -or (-not $SkipClient))
-if (-not $PublishOnly -and $needsWindowsSigning) {
+if ($needsWindowsSigning) {
     if ([string]::IsNullOrWhiteSpace($PfxPath)) {
         $PfxPath = Join-Path $ClientRepo 'certs\vardyparty.pfx'
     }
@@ -593,7 +449,7 @@ if (-not $PublishOnly -and $needsWindowsSigning) {
 
 # LocalService Auth0 from .env
 Import-Auth0EnvFromDotEnv $envFile
-if (-not $PublishOnly -and -not $SkipLocalService) {
+if (-not $SkipLocalService) {
     $domain = $env:AUTH0_DOMAIN
     $audience = $env:AUTH0_AUDIENCE
     if ([string]::IsNullOrWhiteSpace($domain)) {
@@ -609,7 +465,7 @@ if (-not $PublishOnly -and -not $SkipLocalService) {
 }
 
 # Client user-secrets (PatchAppSettings)
-if (-not $PublishOnly -and -not $SkipClient) {
+if (-not $SkipClient) {
     $clientCsproj = Join-Path $ClientRepo 'VardyParty\VardyParty.csproj'
     $secretsList = & dotnet user-secrets list --project $clientCsproj 2>$null | Out-String
     $hasDomain = $secretsList -match '(?m)^Auth0:Domain\s*='
@@ -621,7 +477,7 @@ if (-not $PublishOnly -and -not $SkipClient) {
 }
 
 # NuGet write PAT — validate before any version bump / pack
-if (-not $SkipPublish -and -not $SkipNugetPublish -and -not $SkipLocalService -and -not $SkipStrategiesPack) {
+if (-not $SkipNugetPublish -and -not $SkipLocalService -and -not $SkipStrategiesPack) {
     $nugetKey = $null
     try { $nugetKey = Get-NugetPushApiKey $envFile } catch {
         Write-Host "  $($_.Exception.Message)" -ForegroundColor DarkYellow
@@ -666,46 +522,6 @@ if (-not $SkipPublish -and -not $SkipNugetPublish -and -not $SkipLocalService -a
     Require-Ok (-not [string]::IsNullOrWhiteSpace($nugetUser)) 'NUGET_GITHUB_USERNAME set (for restore auth)'
 }
 
-# gh as Vardy-Party (Releases)
-if (-not $SkipPublish) {
-    $ghToken = $null
-    try { $ghToken = (gh auth token --user Vardy-Party).Trim() } catch { }
-    if ([string]::IsNullOrWhiteSpace($ghToken)) {
-        Require-Ok $false 'gh auth as Vardy-Party (needed for GitHub Releases). Run: gh auth login'
-    }
-    else {
-        Require-Ok $true 'gh auth token --user Vardy-Party'
-    }
-}
-
-# Wrangler / Cloudflare for R2
-if (-not $SkipPublish) {
-    if ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN)) {
-        $cf = Get-DotEnvValue $envFile 'CLOUDFLARE_API_TOKEN'
-        if ($cf) { $env:CLOUDFLARE_API_TOKEN = $cf }
-    }
-    $wranglerOk = $false
-    Push-Location $ApiRepo
-    try {
-        $who = & npx --yes wrangler whoami 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $who -notmatch '(?i)not logged|error|unauthorized|invalid access token') {
-            $wranglerOk = $true
-        }
-        elseif ($who -match '(?i)invalid access token' -and $env:CLOUDFLARE_API_TOKEN) {
-            # Stale/bad CLOUDFLARE_API_TOKEN overrides OAuth login — retry without it.
-            Write-Host '  CLOUDFLARE_API_TOKEN rejected; retrying wrangler whoami with OAuth session…' -ForegroundColor DarkYellow
-            Remove-Item Env:CLOUDFLARE_API_TOKEN -ErrorAction SilentlyContinue
-            $who = & npx --yes wrangler whoami 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0 -and $who -notmatch '(?i)not logged|error|unauthorized|invalid access token') {
-                $wranglerOk = $true
-            }
-        }
-    }
-    catch { }
-    finally { Pop-Location }
-    Require-Ok $wranglerOk 'wrangler logged in (or valid CLOUDFLARE_API_TOKEN) for R2 uploads'
-}
-
 # Pi snap: on Windows it goes through WSL; on Linux snapcraft runs natively.
 if (-not $SkipLocalService -and -not $SkipPi) {
     if ($IsLinuxHost) {
@@ -728,7 +544,7 @@ if (-not $SkipLocalService -and -not $SkipPi) {
 }
 
 # SDK tools for MSIX (Windows only)
-if (-not $PublishOnly -and $IsWindowsHost -and (-not $SkipLocalService -or -not $SkipClient)) {
+if ($IsWindowsHost -and (-not $SkipLocalService -or -not $SkipClient)) {
     try {
         $null = Find-SdkTool 'makeappx.exe'
         Require-Ok $true 'makeappx.exe (Windows SDK)'
@@ -747,7 +563,7 @@ if ($preflightErrors.Count -gt 0) {
     foreach ($e in $preflightErrors) { Write-Host "  - $e" -ForegroundColor Red }
     Write-Host ''
     Write-Host 'Typical sources: M3U8-resolver/.env (Auth0, NUGET_*, WINDOWS_CERT_PASSWORD),' -ForegroundColor Yellow
-    Write-Host 'Client user-secrets, gh auth --user Vardy-Party, wrangler login, WSL snapcraft.' -ForegroundColor Yellow
+    Write-Host 'Client user-secrets, WSL snapcraft.' -ForegroundColor Yellow
     throw "Preflight failed with $($preflightErrors.Count) issue(s)."
 }
 
@@ -757,17 +573,10 @@ $localServiceCsproj = Join-Path $repoRoot 'VardyParty.LocalService\VardyParty.Lo
 $localNuget = Join-Path $repoRoot 'local-nuget'
 $appsettings = Join-Path $repoRoot 'VardyParty.LocalService\appsettings.json'
 
-if ($PublishOnly) {
-    $outRoot = (Resolve-Path -LiteralPath $PublishFromDir).Path
-    $stamp = Split-Path $outRoot -Leaf
-    Write-Host "Publish-only from: $outRoot" -ForegroundColor Cyan
-}
-else {
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $outRoot = Join-Path $repoRoot "artifacts\local-release\$stamp"
-    New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
-    Write-Host "Output folder: $outRoot" -ForegroundColor Cyan
-}
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$outRoot = Join-Path $repoRoot "artifacts/local-release/$stamp"
+New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
+Write-Host "Output folder: $outRoot" -ForegroundColor Cyan
 
 # ── Version bumps ───────────────────────────────────────────────────────────
 $bumpedLocalService = $null
@@ -812,7 +621,7 @@ $lsVersion = if ($bumpedLocalService) { $bumpedLocalService } else { Get-CsprojV
 # ── Strategies pack (+ optional GitHub Packages publish) ────────────────────
 $publishedStrategyVersions = @{}
 if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
-    $nugetLabel = if (-not $SkipPublish -and -not $SkipNugetPublish) { ' → GitHub Packages' } else { '' }
+    $nugetLabel = if (-not $SkipNugetPublish) { ' → GitHub Packages' } else { '' }
     Write-Host "`n=== Strategies NuGet (tip → pack$nugetLabel) ===" -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $localNuget | Out-Null
     $strategiesArtifacts = Join-Path $StrategiesRepo 'artifacts\nuget'
@@ -825,7 +634,7 @@ if (-not $SkipLocalService -and -not $SkipStrategiesPack) {
         @{ Id = 'VardyParty.LocalService.V2.Scrape'; Rel = 'VardyParty.LocalService.V2.Scrape\VardyParty.LocalService.V2.Scrape.csproj' }
     )
 
-    $doNugetPush = -not $SkipPublish -and -not $SkipNugetPublish
+    $doNugetPush = -not $SkipNugetPublish
     $nugetApiKey = $null
     if ($doNugetPush) {
         $nugetApiKey = Get-NugetPushApiKey $envFile
@@ -913,41 +722,8 @@ function Find-LatestLocalReleaseFile([string]$filter) {
         Select-Object -First 1
 }
 
-if ($PublishOnly) {
-    Write-Host "`n=== Publish-only: wiring artifacts from $outRoot ===" -ForegroundColor Cyan
-    $localMsixDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty.LocalService-win-x64-*.msix' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $piSnapDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'vardyparty-local-service_*.snap' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $clientMsixDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty-windows-v*-b*.msix' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $clientApkDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty-android-v*-b*.apk' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $cerPath = Join-Path $outRoot 'vardyparty.cer'
-    if (Test-Path -LiteralPath $cerPath) { $cerDest = $cerPath }
-
-    if ($localMsixDest -and $localMsixDest -match 'win-x64-(\d+\.\d+\.\d+)\.msix$') {
-        $lsVersion = $Matches[1]
-    }
-    if ($clientMsixDest -and $clientMsixDest -match 'windows-v(\d+\.\d+\.\d+)-b(\d+)\.msix$') {
-        $bumpedClientDisplay = $Matches[1]
-        $clientBuild = $Matches[2]
-    }
-    elseif ($clientApkDest -and $clientApkDest -match 'android-v(\d+\.\d+\.\d+)-b(\d+)\.apk$') {
-        $bumpedClientDisplay = $Matches[1]
-        $clientBuild = $Matches[2]
-    }
-
-    Write-Host "  LocalService MSIX: $localMsixDest"
-    Write-Host "  Linux snap:        $(if ($piSnapDest) { $piSnapDest } else { '(none)' })"
-    Write-Host "  Client MSIX:       $clientMsixDest"
-    Write-Host "  Client APK:        $clientApkDest"
-    Write-Host "  CER:               $cerDest"
-    Write-Host "  Versions: LS=$lsVersion Client=$bumpedClientDisplay build=$clientBuild"
-}
-
 # ── LocalService Windows MSIX (Windows only; -SkipLocalServiceWindows is a no-op elsewhere) ──
-if (-not $PublishOnly -and -not $SkipLocalService -and $SkipLocalServiceWindows -and $IsWindowsHost) {
+if (-not $SkipLocalService -and $SkipLocalServiceWindows -and $IsWindowsHost) {
     Write-Host "`n=== LocalService Windows MSIX (skipped — reuse prior artifact) ===" -ForegroundColor Cyan
     $prior = Find-LatestLocalReleaseFile "VardyParty.LocalService-win-x64-$lsVersion.msix"
     if (-not $prior) {
@@ -962,7 +738,7 @@ if (-not $PublishOnly -and -not $SkipLocalService -and $SkipLocalServiceWindows 
     }
     Write-Host "Reusing $($prior.FullName) → $($script:localMsixDest)" -ForegroundColor Green
 }
-elseif (-not $PublishOnly -and -not $SkipLocalService -and $IsWindowsHost) {
+elseif (-not $SkipLocalService -and $IsWindowsHost) {
     Write-Host "`n=== LocalService Windows MSIX (Auth0 injected) ===" -ForegroundColor Cyan
     Invoke-WithAuth0InjectedAppsettings -AppsettingsPath $appsettings -Action {
         $publishRoot = Join-Path $repoRoot 'artifacts/publish/win-x64'
@@ -1015,7 +791,7 @@ elseif (-not $PublishOnly -and -not $SkipLocalService -and $IsWindowsHost) {
 }
 
 # ── LocalService Linux snap (Windows via WSL; native on Linux) ────────────
-if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
+if (-not $SkipLocalService -and -not $SkipPi) {
     # Snap RID follows the host: Windows cross-builds arm64 (Pi) via WSL; Linux
     # builds the host arch natively (linux-x64 on amd64, linux-arm64 on aarch64).
     if ($IsWindowsHost) {
@@ -1144,10 +920,10 @@ $snapcraftText
 }
 
 # ── Client Windows MSIX (signed + PatchAppSettings; Windows only) ───────────
-if (-not $PublishOnly -and -not $SkipClient -and -not $IsWindowsHost) {
+if (-not $SkipClient -and -not $IsWindowsHost) {
     Write-Host "`n=== Client Windows MSIX (skipped — Windows only) ===" -ForegroundColor Yellow
 }
-if (-not $PublishOnly -and -not $SkipClient -and $IsWindowsHost) {
+if (-not $SkipClient -and $IsWindowsHost) {
     Write-Host "`n=== Client Windows MSIX (PatchAppSettings + sign) ===" -ForegroundColor Cyan
     Push-Location $ClientRepo
     try {
@@ -1222,7 +998,7 @@ if (-not $PublishOnly -and -not $SkipClient -and $IsWindowsHost) {
 }
 
 # ── Android APK ─────────────────────────────────────────────────────────────
-if (-not $PublishOnly -and -not $SkipClient -and -not $SkipAndroid) {
+if (-not $SkipClient -and -not $SkipAndroid) {
     Write-Host "`n=== Android APK (PatchAppSettings) ===" -ForegroundColor Cyan
     Push-Location $ClientRepo
     try {
@@ -1240,7 +1016,7 @@ if (-not $PublishOnly -and -not $SkipClient -and -not $SkipAndroid) {
     }
 }
 
-# ── Provenance manifest (always, even when -SkipPublish) ────────────────────
+# ── Provenance manifest (written locally; nothing is published from here) ───
 $lsPins = [ordered]@{}
 foreach ($pkgId in @(
         'VardyParty.LocalService.Abstractions',
@@ -1304,157 +1080,8 @@ $provenancePath = Write-ReleaseProvenance -OutDir $outRoot -Payload ([ordered]@{
         packagePins        = $lsPins
         artifacts          = $artifactHashes
         dirtyVersionFiles  = $dirtyPaths
-        channels           = [ordered]@{
-            clientInstallers = 'GitHub Releases on Vardy-Party/Client (site reads /releases/latest + R2 client-release-latest.json fallback)'
-            helpers          = 'R2 keys VardyParty.LocalService-win-x64.msix / linux snaps (site /downloads/helper-*); mirrored on Vardy-Party/M3U8-resolver Releases'
-        }
+        buildOnly          = $true
     })
-
-# ── Publish: R2 helpers + GitHub Releases ───────────────────────────────────
-if (-not $SkipPublish) {
-    Write-Host "`n=== Publish overrides ===" -ForegroundColor Cyan
-
-    $dirtyFlat = @($dirtyPaths.localservice + $dirtyPaths.client + $dirtyPaths.strategies) | Where-Object { $_ }
-    if ($dirtyFlat.Count -gt 0 -and -not $AllowDirtyPublish) {
-        Write-Host 'Refusing publish: version-bearing files are dirty. Commit them so the release tag targets the same Version/pins as the artifacts.' -ForegroundColor Red
-        foreach ($d in $dirtyFlat) { Write-Host "  dirty: $d" -ForegroundColor Yellow }
-        Write-Host 'Then re-run with -PublishOnly (or pass -AllowDirtyPublish to override — tags will NOT include those bumps).' -ForegroundColor Yellow
-        throw "Publish blocked: dirty version files ($($dirtyFlat -join ', '))"
-    }
-    if ($dirtyFlat.Count -gt 0 -and $AllowDirtyPublish) {
-        Write-Host 'WARNING: -AllowDirtyPublish set; GitHub tags target HEAD without the dirty Version/pin bumps.' -ForegroundColor Yellow
-    }
-
-    # Committed Version must match artifact versions (catches "bump left dirty" after a force override, and tag/name drift).
-    if (-not $SkipLocalService) {
-        $committedLs = Get-CsprojVersion $localServiceCsproj
-        if ($committedLs -ne $lsVersion) {
-            throw "Committed LocalService Version '$committedLs' != artifact version '$lsVersion'. Commit the csproj bump (or rebuild) before publish."
-        }
-    }
-    if (-not $SkipClient -and $ClientRepo) {
-        $vpText = Get-Content -LiteralPath (Join-Path $ClientRepo 'Version.props') -Raw
-        if ($vpText -notmatch '<ApplicationDisplayVersion>([^<]+)</ApplicationDisplayVersion>') {
-            throw 'Could not read committed Client ApplicationDisplayVersion'
-        }
-        $committedDisplay = $Matches[1]
-        if ($committedDisplay -ne $bumpedClientDisplay) {
-            throw "Committed Client ApplicationDisplayVersion '$committedDisplay' != artifact display '$bumpedClientDisplay'. Commit Version.props before publish."
-        }
-    }
-
-    $token = $null
-    try {
-        $token = (gh auth token --user Vardy-Party).Trim()
-        $env:GH_TOKEN = $token
-    }
-    catch {
-        Write-Host 'gh auth token --user Vardy-Party failed; using current gh auth.' -ForegroundColor Yellow
-    }
-
-    $lsTarget = $provenanceShas.localservice
-    $clientTarget = $provenanceShas.client
-    if (-not $lsTarget) { throw 'Could not resolve LocalService HEAD for --target' }
-
-    $pinLines = ($lsPins.GetEnumerator() | ForEach-Object { "- $($_.Key): $($_.Value)" }) -join "`n"
-    $hashLines = ($artifactHashes.GetEnumerator() | ForEach-Object {
-            "- $($_.Key): sha256:$($_.Value.sha256) ($($_.Value.bytes) bytes)"
-        }) -join "`n"
-
-    # Helpers → R2 (site) + M3U8-resolver GitHub Release
-    if (-not $SkipLocalService) {
-        if ($localMsixDest) {
-            Publish-R2Object -ApiRepoPath $ApiRepo -Key 'VardyParty.LocalService-win-x64.msix' `
-                -FilePath $localMsixDest -ContentType 'application/msix' `
-                -ContentDisposition "attachment; filename=`"VardyParty.LocalService-win-x64-$lsVersion.msix`""
-        }
-        if ($piSnapDest) {
-            # Key mirrors the artifact arch: vardyparty-local-service_<amd64|arm64>.snap
-            $snapKey = ([IO.Path]::GetFileNameWithoutExtension($piSnapDest) -replace '-[0-9.]+$', '') + '.snap'
-            Publish-R2Object -ApiRepoPath $ApiRepo -Key $snapKey `
-                -FilePath $piSnapDest -ContentType 'application/vnd.snap' `
-                -ContentDisposition "attachment; filename=`"$(Get-Item -LiteralPath $piSnapDest).Name`""
-        }
-
-        $lsTag = "v$lsVersion"
-        # Wrap in @() — a single path is a [string]; @string character-splats ("no matches found for C").
-        $lsAssets = @( @($localMsixDest, $piSnapDest, $provenancePath) | Where-Object { $_ -and (Test-Path $_) } )
-        if ($lsAssets.Count -gt 0) {
-            Write-Host "GitHub Release M3U8-resolver $lsTag (target $lsTarget)" -ForegroundColor Cyan
-            $notes = @"
-Offline local release $stamp (Actions paused). Helpers also uploaded to R2 for example.invalid.
-
-## Provenance
-- LocalService commit: ``$lsTarget``
-- Client commit: ``$clientTarget``
-- Strategies commit: ``$($provenanceShas.strategies)``
-- LocalService Version: $lsVersion
-- InformationalVersion: $lsVersion+$lsTarget
-
-### Package pins
-$pinLines
-
-### Artifact hashes
-$hashLines
-
-See attached ``provenance.json`` and docs/INSTALLER_CHANNELS.md.
-"@
-            Publish-GitHubReleaseWithTarget -Repo 'Vardy-Party/M3U8-resolver' -Tag $lsTag `
-                -TargetCommit $lsTarget -Title "LocalService $lsVersion (local offline)" `
-                -Notes $notes -Assets $lsAssets
-            Write-Host "https://github.com/Vardy-Party/M3U8-resolver/releases/tag/$lsTag" -ForegroundColor Green
-        }
-    }
-
-    # Client → GitHub Release + R2 snapshot
-    if (-not $SkipClient) {
-        if (-not $clientTarget) { throw 'Could not resolve Client HEAD for --target' }
-        $clientTag = "$bumpedClientDisplay-b$clientBuild"
-        $clientAssets = @( @($clientMsixDest, $clientApkDest, $cerDest, $provenancePath) | Where-Object { $_ -and (Test-Path $_) } )
-        if ($clientAssets.Count -eq 0) { throw 'No Client assets to publish' }
-        Write-Host "GitHub Release Client $clientTag (target $clientTarget)" -ForegroundColor Cyan
-        $notes = @"
-Offline local release $stamp (Actions paused). Becomes /releases/latest until a newer CD release.
-
-## Provenance
-- Client commit: ``$clientTarget``
-- LocalService commit: ``$lsTarget``
-- Display version: $bumpedClientDisplay (build $clientBuild)
-- InformationalVersion: $bumpedClientDisplay.$clientBuild+$clientTarget
-
-### Artifact hashes
-$hashLines
-
-See attached ``provenance.json`` and M3U8-resolver docs/INSTALLER_CHANNELS.md.
-"@
-        Publish-GitHubReleaseWithTarget -Repo 'Vardy-Party/Client' -Tag $clientTag `
-            -TargetCommit $clientTarget `
-            -Title "VardyParty $bumpedClientDisplay (build $clientBuild, local offline)" `
-            -Notes $notes -Assets $clientAssets -Latest
-
-        $releaseJson = gh api "repos/Vardy-Party/Client/releases/tags/$clientTag" | ConvertFrom-Json
-        $snapshotAssets = @($releaseJson.assets | ForEach-Object {
-                [pscustomobject]@{ name = $_.name; browser_download_url = $_.browser_download_url }
-            })
-        $snapshotPath = Join-Path $outRoot 'client-release-latest.json'
-        @{
-            assets     = $snapshotAssets
-            provenance = [ordered]@{
-                clientCommit         = $clientTarget
-                localserviceCommit   = $lsTarget
-                displayVersion       = $bumpedClientDisplay
-                build                = $clientBuild
-                stamp                = $stamp
-            }
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $snapshotPath -Encoding utf8
-        Publish-R2Object -ApiRepoPath $ApiRepo -Key 'client-release-latest.json' `
-            -FilePath $snapshotPath -ContentType 'application/json' -ContentDisposition $null
-
-        Write-Host "https://github.com/Vardy-Party/Client/releases/tag/$clientTag" -ForegroundColor Green
-    }
-
-    if ($token) { Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue }
-}
 
 Write-Host "`n=== Done ===" -ForegroundColor Cyan
 Write-Host "Artifacts: $outRoot"
@@ -1462,22 +1089,14 @@ Get-ChildItem $outRoot -File | ForEach-Object {
     Write-Host ("  {0}  ({1:N1} MB)" -f $_.Name, ($_.Length / 1MB))
 }
 if ($bumpedLocalService -and (@(Test-GitPathDirty $repoRoot @('VardyParty.LocalService/VardyParty.LocalService.csproj')).Count -gt 0)) {
-    Write-Host "Commit LocalService version before publish: $lsVersion in $localServiceCsproj" -ForegroundColor Yellow
+    Write-Host "Commit LocalService version before the M3U8-resolver release: $lsVersion in $localServiceCsproj" -ForegroundColor Yellow
 }
 if ($bumpedClientDisplay -and $ClientRepo -and (@(Test-GitPathDirty $ClientRepo @('Version.props')).Count -gt 0)) {
-    Write-Host "Commit Client Version.props before publish: $bumpedClientDisplay (build $clientBuild)" -ForegroundColor Yellow
+    Write-Host "Commit Client Version.props before the M3U8-resolver release: $bumpedClientDisplay (build $clientBuild)" -ForegroundColor Yellow
 }
 if ($publishedStrategyVersions.Count -gt 0 -and -not $SkipNugetPublish) {
-    Write-Host "Commit Strategies Version bumps + LocalService PackageReference pins before publish." -ForegroundColor Yellow
+    Write-Host "Commit Strategies Version bumps + LocalService PackageReference pins, then run the M3U8-resolver release." -ForegroundColor Yellow
     foreach ($id in ($publishedStrategyVersions.Keys | Sort-Object)) {
         Write-Host "  $id → $($publishedStrategyVersions[$id])"
     }
 }
-Write-Host @"
-
-Site: https://example.invalid/  (helpers from R2; Client from GitHub latest)
-Channels: docs/INSTALLER_CHANNELS.md
-NuGet: github-vardy-party (Strategies packs pushed when not -SkipNugetPublish)
-When Actions returns: official CD with a higher version supersedes /releases/latest;
-re-run Main Packaging to refresh R2 helpers.
-"@
