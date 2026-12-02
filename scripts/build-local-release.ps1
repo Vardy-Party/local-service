@@ -35,7 +35,7 @@
   Pack Strategies into local-nuget only (no GitHub Packages push / pin retarget).
 
 .PARAMETER SkipPi
-  Skip linux-arm64 snap (WSL/snapcraft).
+  Skip the Linux snap (WSL/snapcraft on Windows, snapcraft directly on Linux).
 
 .PARAMETER SkipLocalServiceWindows
   Skip rebuilding the LocalService Windows MSIX; reuse the newest matching
@@ -53,6 +53,10 @@
 
 .EXAMPLE
   pwsh ./scripts/build-local-release.ps1
+
+.EXAMPLE
+  # Linux / WSL: native snap (no WSL shim), no Windows MSIX
+  pwsh ./scripts/build-local-release.ps1 -SkipLocalServiceWindows -SkipClient
 
 .EXAMPLE
   # Resume after NuGet + Win MSIX already succeeded (retry Pi → Client → publish)
@@ -111,6 +115,11 @@ if ($PublishOnly) {
 $ErrorActionPreference = 'Stop'
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 Set-Location $repoRoot
+
+# Same script on Windows, WSL, and native Linux: pwsh 7 runs everywhere.
+# Windows builds MSIX + the Pi arm64 snap via WSL; Linux builds the host snap natively.
+$IsWindowsHost = $IsWindows
+$IsLinuxHost = $IsLinux
 
 function Get-DotEnvValue([string]$envFile, [string]$key) {
     if (-not (Test-Path -LiteralPath $envFile)) { return $null }
@@ -537,8 +546,9 @@ Write-Host ("  SHAs  LS={0} Client={1} Strategies={2}" -f `
         $(if ($ClientRepo) { Get-GitShortSha $ClientRepo } else { 'n/a' }), `
         $(if ($StrategiesRepo) { Get-GitShortSha $StrategiesRepo } else { 'n/a' })) -ForegroundColor DarkGray
 
-# PFX — ask first if not in env/.env (not needed for publish-only)
-if (-not $PublishOnly) {
+# PFX — Windows MSIX signing only; Linux runs skip it (no PFX file, no prompt)
+$needsWindowsSigning = $IsWindowsHost -and ((-not $SkipLocalService -and -not $SkipLocalServiceWindows) -or (-not $SkipClient))
+if (-not $PublishOnly -and $needsWindowsSigning) {
     if ([string]::IsNullOrWhiteSpace($PfxPath)) {
         $PfxPath = Join-Path $ClientRepo 'certs\vardyparty.pfx'
     }
@@ -685,20 +695,29 @@ if (-not $SkipPublish) {
     Require-Ok $wranglerOk 'wrangler logged in (or valid CLOUDFLARE_API_TOKEN) for R2 uploads'
 }
 
-# Pi / WSL
+# Pi snap: on Windows it goes through WSL; on Linux snapcraft runs natively.
 if (-not $SkipLocalService -and -not $SkipPi) {
-    $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
-    if (-not $wslCmd) {
-        Require-Ok $false 'WSL required for Pi snap (or pass -SkipPi)'
+    if ($IsLinuxHost) {
+        $sc = Get-Command snapcraft -ErrorAction SilentlyContinue
+        Require-Ok ($null -ne $sc) 'snapcraft available (or pass -SkipPi)'
+    }
+    elseif ($IsWindowsHost) {
+        $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+        if (-not $wslCmd) {
+            Require-Ok $false 'WSL required for Pi snap (or pass -SkipPi)'
+        }
+        else {
+            $sc = & wsl.exe -e bash -lc 'command -v snapcraft' 2>$null
+            Require-Ok (-not [string]::IsNullOrWhiteSpace($sc)) 'snapcraft available in WSL (or pass -SkipPi)'
+        }
     }
     else {
-        $sc = & wsl.exe -e bash -lc 'command -v snapcraft' 2>$null
-        Require-Ok (-not [string]::IsNullOrWhiteSpace($sc)) 'snapcraft available in WSL (or pass -SkipPi)'
+        Require-Ok $false 'Pi snap needs Windows+WSL or Linux (or pass -SkipPi)'
     }
 }
 
-# SDK tools for MSIX
-if (-not $PublishOnly -and (-not $SkipLocalService -or -not $SkipClient)) {
+# SDK tools for MSIX (Windows only)
+if (-not $PublishOnly -and $IsWindowsHost -and (-not $SkipLocalService -or -not $SkipClient)) {
     try {
         $null = Find-SdkTool 'makeappx.exe'
         Require-Ok $true 'makeappx.exe (Windows SDK)'
@@ -887,7 +906,7 @@ if ($PublishOnly) {
     Write-Host "`n=== Publish-only: wiring artifacts from $outRoot ===" -ForegroundColor Cyan
     $localMsixDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty.LocalService-win-x64-*.msix' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-    $piSnapDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'vardyparty-local-service_arm64-*.snap' -File -ErrorAction SilentlyContinue |
+    $piSnapDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'vardyparty-local-service_*.snap' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
     $clientMsixDest = @(Get-ChildItem -LiteralPath $outRoot -Filter 'VardyParty-windows-v*-b*.msix' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
@@ -909,7 +928,7 @@ if ($PublishOnly) {
     }
 
     Write-Host "  LocalService MSIX: $localMsixDest"
-    Write-Host "  Pi snap:           $(if ($piSnapDest) { $piSnapDest } else { '(none)' })"
+    Write-Host "  Linux snap:        $(if ($piSnapDest) { $piSnapDest } else { '(none)' })"
     Write-Host "  Client MSIX:       $clientMsixDest"
     Write-Host "  Client APK:        $clientApkDest"
     Write-Host "  CER:               $cerDest"
@@ -932,12 +951,12 @@ if (-not $PublishOnly -and -not $SkipLocalService -and $SkipLocalServiceWindows)
     }
     Write-Host "Reusing $($prior.FullName) → $($script:localMsixDest)" -ForegroundColor Green
 }
-elseif (-not $PublishOnly -and -not $SkipLocalService) {
+elseif (-not $PublishOnly -and -not $SkipLocalService -and $IsWindowsHost) {
     Write-Host "`n=== LocalService Windows MSIX (Auth0 injected) ===" -ForegroundColor Cyan
     Invoke-WithAuth0InjectedAppsettings -AppsettingsPath $appsettings -Action {
-        $publishRoot = Join-Path $repoRoot 'artifacts\publish\win-x64'
-        $layoutRoot = Join-Path $repoRoot 'artifacts\msix-layout'
-        $installers = Join-Path $repoRoot 'artifacts\installers'
+        $publishRoot = Join-Path $repoRoot 'artifacts/publish/win-x64'
+        $layoutRoot = Join-Path $repoRoot 'artifacts/msix-layout'
+        $installers = Join-Path $repoRoot 'artifacts/installers'
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $publishRoot, $layoutRoot
         New-Item -ItemType Directory -Force -Path $publishRoot, $installers | Out-Null
 
@@ -984,21 +1003,38 @@ elseif (-not $PublishOnly -and -not $SkipLocalService) {
     }
 }
 
-# ── LocalService Pi (linux-arm64 snap via WSL) ──────────────────────────────
+# ── LocalService Linux snap (Windows via WSL; native on Linux) ────────────
 if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
-    Write-Host "`n=== LocalService linux-arm64 snap (WSL) ===" -ForegroundColor Cyan
-    $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-    if (-not $wsl) { throw 'WSL is required to build the Raspberry Pi snap. Install WSL + snapcraft, or pass -SkipPi.' }
+    # Snap RID follows the host: Windows cross-builds arm64 (Pi) via WSL; Linux
+    # builds the host arch natively (linux-x64 on amd64, linux-arm64 on aarch64).
+    if ($IsWindowsHost) {
+        $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+        if (-not $wsl) { throw 'WSL is required to build the Raspberry Pi snap. Install WSL + snapcraft, or pass -SkipPi.' }
+        $snapRid = 'linux-arm64'
+        $snapArchTag = 'arm64'
+    }
+    elseif ($IsLinuxHost) {
+        $unamePath = (Get-Command uname -ErrorAction SilentlyContinue).Source
+        $arch = if ($unamePath) { (& uname -m).Trim() } else { '' }
+        if ($arch -in @('x86_64', 'amd64')) { $snapRid = 'linux-x64'; $snapArchTag = 'amd64' }
+        elseif ($arch -in @('aarch64', 'arm64')) { $snapRid = 'linux-arm64'; $snapArchTag = 'arm64' }
+        else { throw "Unknown Linux arch '$arch' (uname -m). Supported: x86_64, aarch64." }
+        if (-not (Get-Command snapcraft -ErrorAction SilentlyContinue)) { throw 'snapcraft is required to build the Linux snap. Install snapcraft, or pass -SkipPi.' }
+    }
+    else {
+        throw 'The Linux snap needs Windows+WSL or Linux. Pass -SkipPi to continue without it.'
+    }
+    Write-Host "`n=== LocalService $snapRid snap ===" -ForegroundColor Cyan
 
     Invoke-WithAuth0InjectedAppsettings -AppsettingsPath $appsettings -Action {
-        $armPublish = Join-Path $repoRoot 'artifacts\publish\linux-arm64'
+        $armPublish = Join-Path $repoRoot "artifacts/publish/$snapRid"
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $armPublish
         New-Item -ItemType Directory -Force -Path $armPublish | Out-Null
         $lsStampSha = Get-GitHeadSha $repoRoot
         $lsStampProps = Get-ProvenancePublishProps $lsVersion $lsStampSha
-        & dotnet publish $localServiceCsproj -c $Configuration -r linux-arm64 --self-contained true `
+        & dotnet publish $localServiceCsproj -c $Configuration -r $snapRid --self-contained true `
             -o $armPublish --force /p:RestoreAdditionalProjectSources=$localNuget @lsStampProps
-        if ($LASTEXITCODE -ne 0) { throw 'LocalService linux-arm64 publish failed' }
+        if ($LASTEXITCODE -ne 0) { throw "LocalService $snapRid publish failed" }
 
         $snapDir = Join-Path $repoRoot 'snap'
         $payload = Join-Path $snapDir 'local-service'
@@ -1009,19 +1045,26 @@ if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
         $snapYaml = Join-Path $snapDir 'snapcraft.yaml'
         $yaml = Get-Content -LiteralPath $snapYaml -Raw
         $yaml = [regex]::Replace($yaml, '(?m)^version:\s*".*"', "version: `"$lsVersion`"")
-        # CI stamps build-on:[arm64] on ubuntu-24.04-arm. Local WSL is amd64, so use
-        # core22 cross plan: build-on amd64 / build-for arm64 (payload already linux-arm64).
-        $yaml = [regex]::Replace(
-            $yaml,
-            '(?ms)^architectures:\s*\r?\n(?:[ \t]*-[^\r\n]*\r?\n)+',
-            "architectures:`n  - build-on: [amd64]`n    build-for: [arm64]`n`n"
-        )
+        # CI stamps build-on:[arm64] on ubuntu-24.04-arm. On Windows the local WSL is
+        # amd64, so use the core22 cross plan: build-on amd64 / build-for arm64
+        # (payload already linux-arm64). On native Linux leave the amd64 template
+        # alone; only an arm64 host needs its build-on rewritten.
+        if ($IsWindowsHost) {
+            $yaml = [regex]::Replace(
+                $yaml,
+                '(?ms)^architectures:\s*\r?\n(?:[ \t]*-[^\r\n]*\r?\n)+',
+                "architectures:`n  - build-on: [amd64]`n    build-for: [arm64]`n`n"
+            )
+        }
+        elseif ($snapArchTag -eq 'arm64') {
+            $yaml = [regex]::Replace($yaml, '(?m)^(\s*-\s*build-on:\s*)\[amd64\]', '${1}[arm64]')
+        }
         # No-op while the yaml has no multiarch paths; keep so a restored LD_LIBRARY_PATH still gets the right arch.
         $yaml = $yaml -replace 'x86_64-linux-gnu', 'aarch64-linux-gnu'
         # snapcraft.yaml pins the amd64 Playwright host platform; the Pi needs the arm64 Chromium build.
         $yaml = $yaml -replace 'ubuntu22\.04-x64', 'ubuntu22.04-arm64'
         if ($yaml -match 'ubuntu22\.04-x64') { throw 'snapcraft.yaml still pins ubuntu22.04-x64 after the arm64 rewrite' }
-        $snapYamlBackup = Join-Path $env:TEMP "snapcraft-$stamp.yaml"
+        $snapYamlBackup = Join-Path ([IO.Path]::GetTempPath()) "snapcraft-$stamp.yaml"
         Copy-Item $snapYaml $snapYamlBackup -Force
         try {
             Set-Content -LiteralPath $snapYaml -Value $yaml -Encoding utf8 -NoNewline
@@ -1029,24 +1072,25 @@ if (-not $PublishOnly -and -not $SkipLocalService -and -not $SkipPi) {
             $unix = (Get-Content -LiteralPath $snapYaml -Raw) -replace "`r`n", "`n"
             [IO.File]::WriteAllText($snapYaml, $unix)
 
-            # Forward slashes: bare backslashes are eaten before wslpath sees them
-            # (e.g. C:\Users\… → C:Users… → null stdout → .Trim() NRE).
-            $repoWinForWsl = ($repoRoot -replace '\\', '/')
-            $repoWslOut = & wsl.exe wslpath -a $repoWinForWsl 2>&1
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$repoWslOut")) {
-                throw "wslpath failed for '$repoWinForWsl' (exit $LASTEXITCODE): $repoWslOut. Pass -SkipPi to continue without the Pi snap."
-            }
-            $repoWsl = ("$repoWslOut").Trim()
-            Write-Host "Running snapcraft pack (amd64→arm64) in WSL at $repoWsl/snap …" -ForegroundColor Cyan
-            # One line only (avoid CRLF → bash "pipefail: invalid option name").
-            # Prefer passwordless sudo so apt indexes refresh (else superseded .deb URLs 404).
-            # SNAPCRAFT_OK: wsl.exe often returns exit 0 even when bash fails.
-            $bashLc = "set -euo pipefail; cd '$repoWsl/snap'; chmod +x local-service/VardyParty.LocalService; command -v snapcraft >/dev/null || { echo 'snapcraft not installed in WSL' >&2; exit 1; }; rm -rf `"`$HOME/.cache/snapcraft/download`"; if sudo -n true 2>/dev/null; then sudo -n apt-get update -qq || true; sudo -n snapcraft clean --destructive-mode 2>/dev/null || true; sudo -n snapcraft pack --destructive-mode --build-for=arm64; else echo 'WARN: no passwordless sudo; stage-package 404s are common — use -SkipPi' >&2; snapcraft clean --destructive-mode 2>/dev/null || true; snapcraft pack --destructive-mode --build-for=arm64; fi; echo SNAPCRAFT_OK"
-            $snapcraftOut = & wsl.exe -e bash -lc $bashLc 2>&1
-            $snapcraftText = ($snapcraftOut | Out-String)
-            Write-Host $snapcraftText
-            if ($snapcraftText -notmatch 'SNAPCRAFT_OK') {
-                throw @"
+            if ($IsWindowsHost) {
+                # Forward slashes: bare backslashes are eaten before wslpath sees them
+                # (e.g. C:\Users\… → C:Users… → null stdout → .Trim() NRE).
+                $repoWinForWsl = ($repoRoot -replace '\\', '/')
+                $repoWslOut = & wsl.exe wslpath -a $repoWinForWsl 2>&1
+                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$repoWslOut")) {
+                    throw "wslpath failed for '$repoWinForWsl' (exit $LASTEXITCODE): $repoWslOut. Pass -SkipPi to continue without the Pi snap."
+                }
+                $repoWsl = ("$repoWslOut").Trim()
+                Write-Host "Running snapcraft pack (amd64→arm64) in WSL at $repoWsl/snap …" -ForegroundColor Cyan
+                # One line only (avoid CRLF → bash "pipefail: invalid option name").
+                # Prefer passwordless sudo so apt indexes refresh (else superseded .deb URLs 404).
+                # SNAPCRAFT_OK: wsl.exe often returns exit 0 even when bash fails.
+                $bashLc = "set -euo pipefail; cd '$repoWsl/snap'; chmod +x local-service/VardyParty.LocalService; command -v snapcraft >/dev/null || { echo 'snapcraft not installed in WSL' >&2; exit 1; }; rm -rf `"`$HOME/.cache/snapcraft/download`"; if sudo -n true 2>/dev/null; then sudo -n apt-get update -qq || true; sudo -n snapcraft clean --destructive-mode 2>/dev/null || true; sudo -n snapcraft pack --destructive-mode --build-for=arm64; else echo 'WARN: no passwordless sudo; stage-package 404s are common — use -SkipPi' >&2; snapcraft clean --destructive-mode 2>/dev/null || true; snapcraft pack --destructive-mode --build-for=arm64; fi; echo SNAPCRAFT_OK"
+                $snapcraftOut = & wsl.exe -e bash -lc $bashLc 2>&1
+                $snapcraftText = ($snapcraftOut | Out-String)
+                Write-Host $snapcraftText
+                if ($snapcraftText -notmatch 'SNAPCRAFT_OK') {
+                    throw @"
 snapcraft pack failed in WSL (amd64→arm64). Pi .snap normally comes from CI ubuntu-24.04-arm; local cross-pack needs passwordless sudo + apt update in WSL.
 
 Finish Win helper + Client without Pi:
@@ -1054,13 +1098,32 @@ Finish Win helper + Client without Pi:
 
 $snapcraftText
 "@
+                }
             }
+            else {
+                Write-Host "Running snapcraft pack (native $snapRid) at $snapDir …" -ForegroundColor Cyan
+                Push-Location $snapDir
+                try {
+                    # Refresh package indexes first so superseded stage-packages do not 404.
+                    if (Get-Command sudo -ErrorAction SilentlyContinue) { sudo -n true 2>$null }
+                    if ($LASTEXITCODE -eq 0) { sudo -n apt-get update -qq 2>&1 | Out-Null }
+                    & snapcraft clean --destructive-mode 2>&1 | Out-Null
+                    $snapcraftOut = & snapcraft pack --destructive-mode 2>&1
+                    $snapcraftText = ($snapcraftOut | Out-String)
+                    Write-Host $snapcraftText
+                    if ($LASTEXITCODE -ne 0) { throw "snapcraft pack failed (native $snapRid).`n$snapcraftText" }
+                }
+                finally {
+                    Pop-Location
+                }
+            }
+
             $snapFile = Get-ChildItem -LiteralPath $snapDir -Filter '*.snap' -File |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if (-not $snapFile) { throw 'No .snap produced under snap/' }
-            $script:piSnapDest = Join-Path $outRoot "vardyparty-local-service_arm64-$lsVersion.snap"
+            $script:piSnapDest = Join-Path $outRoot "vardyparty-local-service_$snapArchTag-$lsVersion.snap"
             Copy-Item $snapFile.FullName $script:piSnapDest -Force
-            Write-Host "Pi snap: $($script:piSnapDest)" -ForegroundColor Green
+            Write-Host "Linux snap: $($script:piSnapDest)" -ForegroundColor Green
         }
         finally {
             Copy-Item $snapYamlBackup $snapYaml -Force
@@ -1069,8 +1132,11 @@ $snapcraftText
     }
 }
 
-# ── Client Windows MSIX (signed + PatchAppSettings) ─────────────────────────
-if (-not $PublishOnly -and -not $SkipClient) {
+# ── Client Windows MSIX (signed + PatchAppSettings; Windows only) ───────────
+if (-not $PublishOnly -and -not $SkipClient -and -not $IsWindowsHost) {
+    Write-Host "`n=== Client Windows MSIX (skipped — Windows only) ===" -ForegroundColor Yellow
+}
+if (-not $PublishOnly -and -not $SkipClient -and $IsWindowsHost) {
     Write-Host "`n=== Client Windows MSIX (PatchAppSettings + sign) ===" -ForegroundColor Cyan
     Push-Location $ClientRepo
     try {
@@ -1292,9 +1358,11 @@ if (-not $SkipPublish) {
                 -ContentDisposition "attachment; filename=`"VardyParty.LocalService-win-x64-$lsVersion.msix`""
         }
         if ($piSnapDest) {
-            Publish-R2Object -ApiRepoPath $ApiRepo -Key 'vardyparty-local-service_arm64.snap' `
+            # Key mirrors the artifact arch: vardyparty-local-service_<amd64|arm64>.snap
+            $snapKey = ([IO.Path]::GetFileNameWithoutExtension($piSnapDest) -replace '-[0-9.]+$', '') + '.snap'
+            Publish-R2Object -ApiRepoPath $ApiRepo -Key $snapKey `
                 -FilePath $piSnapDest -ContentType 'application/vnd.snap' `
-                -ContentDisposition "attachment; filename=`"vardyparty-local-service_arm64-$lsVersion.snap`""
+                -ContentDisposition "attachment; filename=`"$(Get-Item -LiteralPath $piSnapDest).Name`""
         }
 
         $lsTag = "v$lsVersion"
