@@ -205,13 +205,18 @@ public sealed class DevUserVpnKeySeal(string keyPath) : IVpnKeySeal
             return Read();
         }
 
-        // Write a private temp file, then move it into place without overwrite: of two racing
-        // first calls exactly one wins and the loser reads the winner's key.
         var created = RandomNumberGenerator.GetBytes(32);
+        if (!OperatingSystem.IsWindows())
+        {
+            return CreateOrAdoptUnix(created);
+        }
+
+        // Windows: write a private temp file, then move it into place without overwrite (MoveFileEx without
+        // replace is atomic): of two racing first calls exactly one wins and the loser reads the winner's key.
         var temp = KeyPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            WriteNew(temp, OperatingSystem.IsWindows() ? WindowsWrap(created) : created);
+            WriteNew(temp, WindowsWrap(created));
             File.Move(temp, KeyPath, overwrite: false);
             return created;
         }
@@ -228,16 +233,51 @@ public sealed class DevUserVpnKeySeal(string keyPath) : IVpnKeySeal
         }
     }
 
+    // Unix: File.Move(overwrite: false) is an existence check followed by rename(2), which replaces the target,
+    // so two racing first calls could each return their own key while the file kept only the last one. Create the
+    // key file itself with CreateNew (O_EXCL: exactly one caller can create it); the loser adopts the winner's
+    // key. A reader that opens the file before the winner has finished writing sees a sharing violation or a short
+    // file, and Read() retries until the full 32 bytes are there. No temp file is involved. The create takes no
+    // exclusive lock (FileShare.ReadWrite): .NET emulates FileShare.None with flock(2), and a reader holding the
+    // shared lock at that instant makes the create fail after the file already exists, leaving it empty for good.
+    private byte[] CreateOrAdoptUnix(byte[] created)
+    {
+        try
+        {
+            WriteNew(KeyPath, created, FileShare.ReadWrite);
+            return created;
+        }
+        catch (IOException) when (File.Exists(KeyPath))
+        {
+            return Read();
+        }
+    }
+
     private byte[] Read()
     {
-        var stored = ReadWithRetry();
-        var key = OperatingSystem.IsWindows() ? WindowsUnwrap(stored) : stored;
-        if (key.Length != 32)
+        for (var attempt = 0; ; attempt++)
         {
-            throw new CryptographicException("VPN dev profile key is not valid.");
-        }
+            var stored = ReadWithRetry();
+            if (OperatingSystem.IsWindows())
+            {
+                var unwrapped = WindowsUnwrap(stored);
+                return unwrapped.Length == 32 ? unwrapped : throw new CryptographicException("VPN dev profile key is not valid.");
+            }
 
-        return key;
+            // Not fully written yet (a racing first call is still writing it): wait for the whole key.
+            if (stored.Length == 32)
+            {
+                return stored;
+            }
+
+            // About 10 s: a starved creator thread can take a while to run, a crashed one never finishes.
+            if (attempt >= 500)
+            {
+                throw new CryptographicException("VPN dev profile key is not valid.");
+            }
+
+            Thread.Sleep(20);
+        }
     }
 
     // A racing first call may still be moving its temp file into place (a brief sharing violation on Windows).
@@ -256,9 +296,9 @@ public sealed class DevUserVpnKeySeal(string keyPath) : IVpnKeySeal
         }
     }
 
-    private static void WriteNew(string path, byte[] bytes)
+    private static void WriteNew(string path, byte[] bytes, FileShare share = FileShare.None)
     {
-        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = share };
         if (!OperatingSystem.IsWindows())
         {
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
