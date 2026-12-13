@@ -36,7 +36,7 @@ public sealed class MdnsAdvertisementService(
             profile.AddProperty("serviceVersion", LocalServiceHostVersion.Current);
             profile.AddProperty("api", "http");
             profile.AddProperty("path", "/play/:url");
-            profile.AddProperty("capabilities", string.Join(",", DiscoveryProtocol.ServiceCapabilities));
+            profile.AddProperty("capabilities", string.Join(",", runtimeState.Capabilities));
 
             _sd.Advertise(profile);
             _mdns.Start();

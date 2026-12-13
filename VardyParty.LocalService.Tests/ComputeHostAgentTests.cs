@@ -150,7 +150,7 @@ public sealed class ComputeHostAgentTests
             .Addresses.Single();
         var store = new HostShareStore(Path.Combine(directory, "host-share.dat"), new ReverseProtector());
         store.Save(new HostShareRecord(apiBaseUrl, "Bearer test-token", "cid-1"));
-        var runtime = new DiscoveryRuntimeState { HttpPort = 1 };
+        var runtime = new DiscoveryRuntimeState { HttpPort = 1, Capabilities = [] };
         await using var agent = new ComputeHostAgent(runtime, NullLogger<ComputeHostAgent>.Instance, store);
 
         try

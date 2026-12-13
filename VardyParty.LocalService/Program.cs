@@ -13,14 +13,23 @@ using VardyParty.LocalService.Client.Discovery;
 using VardyParty.LocalService.Compute;
 using VardyParty.LocalService.Discovery;
 using VardyParty.LocalService.ScrapeHealth;
+using VardyParty.LocalService.Tls;
 
 var builder = WebApplication.CreateBuilder(args);
 
-InsertLocalAppSettings(builder);
+// Test and conformance hosts are isolated: a developer's local settings file and user
+// secrets (real identity provider values) must never reach them, so they run on the mock
+// values they are given and nothing else.
+var isolatedHost = builder.Environment.IsEnvironment("Testing")
+    || builder.Configuration.GetValue("Conformance:Enabled", false);
+if (!isolatedHost)
+{
+    InsertLocalAppSettings(builder);
 
-// Always allow local Auth0 secrets (dotnet user-secrets), including when
-// ASPNETCORE_ENVIRONMENT is not Development (e.g. --no-launch-profile).
-builder.Configuration.AddUserSecrets(typeof(Program).Assembly, optional: true);
+    // Always allow local Auth0 secrets (dotnet user-secrets), including when
+    // ASPNETCORE_ENVIRONMENT is not Development (e.g. --no-launch-profile).
+    builder.Configuration.AddUserSecrets(typeof(Program).Assembly, optional: true);
+}
 
 builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.None);
@@ -29,12 +38,33 @@ builder.Logging.AddFilter("Microsoft.AspNetCore.Http.Result", LogLevel.None);
 
 // WebApplicationFactory / CI host tests set ASPNETCORE_ENVIRONMENT=Testing and skip LAN bind,
 // discovery, and browser install so endpoints can be exercised without live dependencies.
-var skipLanHost = builder.Environment.IsEnvironment("Testing")
+var testingHost = builder.Environment.IsEnvironment("Testing")
     || builder.Configuration.GetValue("Testing:SkipLanHost", false);
+// Conformance host: a real, socket-listening LocalService for protocol conformance runs.
+// Explicit ports and data directory, no discovery, firewall, service-host, browser install
+// or scrape plugins, and an ephemeral key seal, so it never touches an installed service.
+var conformance = ConformanceHostOptions.FromConfiguration(builder.Configuration);
+var skipLanHost = testingHost || conformance is not null;
 
 var loopbackAuthBypass = LoopbackAuthBypassHandler.IsEnabled();
 var selectedHttpPort = 0;
-if (!skipLanHost)
+var selectedHttpsPort = 0;
+// HTTP stays for one release for clients that predate HTTPS (deprecated, see LocalServiceListeners).
+// Tls:HttpEnabled=false turns LAN HTTP off now; a loopback listener stays for remote-compute self-calls.
+var httpEnabled = builder.Configuration.GetValue("Tls:HttpEnabled", true);
+if (conformance is not null)
+{
+    selectedHttpPort = conformance.HttpPort;
+    selectedHttpsPort = conformance.HttpsPort;
+    builder.WebHost.ConfigureKestrel(kestrel => LocalServiceListeners.Configure(
+        kestrel,
+        selectedHttpPort,
+        selectedHttpsPort,
+        httpEnabled,
+        loopbackOnly: !conformance.BindAllInterfaces,
+        certificate: () => kestrel.ApplicationServices.GetRequiredService<LocalServiceCertificateStore>().Certificate));
+}
+else if (!skipLanHost)
 {
     selectedHttpPort = DiscoveryProtocol.HttpPorts
         .Where(port => port > 0)
@@ -50,16 +80,56 @@ if (!skipLanHost)
     if (loopbackAuthBypass)
     {
         // Probe bypass must not listen on LAN — pair with LoopbackAuthBypassHandler.
-        builder.WebHost.UseUrls($"http://127.0.0.1:{selectedHttpPort}");
+        // Loopback only, plain HTTP: no certificate and no HTTPS port.
+        builder.WebHost.ConfigureKestrel(kestrel => LocalServiceListeners.Configure(
+            kestrel, selectedHttpPort, httpsPort: 0, httpEnabled: true, loopbackOnly: true, certificate: () => throw new InvalidOperationException()));
     }
     else
     {
         // Explicitly bind to all interfaces (0.0.0.0) for LAN discoverability as a service.
-        builder.WebHost.UseUrls($"http://0.0.0.0:{selectedHttpPort}");
+        // HTTPS (own self-generated certificate, pinned by clients) is the transport clients
+        // should use; plain HTTP is deprecated and kept for one release.
+        selectedHttpsPort = LocalServiceListeners.SelectHttpsPort(selectedHttpPort, IsHttpPortAvailable);
+        if (selectedHttpsPort == 0)
+        {
+            throw new InvalidOperationException(
+                $"No available HTTPS port found in configured range: {string.Join(", ", LocalServiceListeners.HttpsPorts)}");
+        }
+
+        builder.WebHost.ConfigureKestrel(kestrel => LocalServiceListeners.Configure(
+            kestrel,
+            selectedHttpPort,
+            selectedHttpsPort,
+            httpEnabled,
+            loopbackOnly: false,
+            certificate: () => kestrel.ApplicationServices.GetRequiredService<LocalServiceCertificateStore>().Certificate));
     }
 }
 
-builder.Services.AddSingleton(new DiscoveryRuntimeState { HttpPort = selectedHttpPort });
+var mpScrapeGate = V2ScrapeGate.FromEnvironment();
+builder.Services.AddSingleton(mpScrapeGate);
+// Developer-only: a source run as a normal user keeps its VPN profile in a separate user-owned
+// store. Never on test/conformance hosts (ephemeral seal already) and ignored by the real service.
+var vpnDevProfile = skipLanHost
+    ? VpnDevProfileDecision.Off
+    : VpnDevProfile.Resolve(
+        builder.Configuration.GetValue(VpnDevProfile.ConfigKey, false),
+        VpnProfileAccess.IsServiceProcess,
+        builder.Configuration["Vpn:ProfilePath"]);
+var vpnCapabilityGate = VpnCapabilityGate.ForHost(testingHost: skipLanHost, devUserProfile: vpnDevProfile.Active);
+builder.Services.AddSingleton(vpnCapabilityGate);
+var advertisedCapabilities = vpnCapabilityGate.FilterCapabilities(
+    mpScrapeGate.FilterCapabilities(DiscoveryProtocol.ServiceCapabilities));
+builder.Services.AddSingleton(sp => new DiscoveryRuntimeState
+{
+    HttpPort = selectedHttpPort,
+    HttpsPort = selectedHttpsPort,
+    HttpDeprecated = selectedHttpsPort > 0,
+    CertSha256 = selectedHttpsPort > 0
+        ? () => sp.GetRequiredService<LocalServiceCertificateStore>().Sha256
+        : null,
+    Capabilities = advertisedCapabilities
+});
 builder.Services.AddSingleton<ComputeHostAgent>();
 // Fold SCRAPE_HEALTH_ALLOWED_API_HOSTS CSV into IConfiguration before allowlist bind
 // (from-source / systemd); FromConfiguration stays ambient-env-free for unit tests.
@@ -74,10 +144,12 @@ builder.Services.AddHttpClient<ScrapeHealthReporter>(client =>
     // Allowlist gates the requested base only; never follow 3xx off-host with Bearer/telemetry.
     AllowAutoRedirect = false
 });
-var mpScrapeGate = V2ScrapeGate.FromEnvironment();
-builder.Services.AddSingleton(mpScrapeGate);
 var hostSharePath = builder.Configuration["Compute:HostSharePath"];
-if (string.IsNullOrWhiteSpace(hostSharePath))
+if (string.IsNullOrWhiteSpace(hostSharePath) && conformance is not null)
+{
+    hostSharePath = Path.Combine(conformance.DataDirectory, "host-share.dat");
+}
+else if (string.IsNullOrWhiteSpace(hostSharePath))
 {
     hostSharePath = skipLanHost
         ? Path.Combine(Path.GetTempPath(), "vardy-host-share-test", "host-share.dat")
@@ -114,6 +186,55 @@ builder.Services.AddSingleton(sp =>
         sp.GetRequiredService<IDataProtectionProvider>().CreateProtector(DataProtectionHostShareProtector.Purpose));
     return new HostShareStore(hostSharePath, protector);
 });
+// The TLS identity is sealed beside the host-share file with the same Data Protection keys.
+var tlsCertificatePath = builder.Configuration["Tls:CertificatePath"];
+if (string.IsNullOrWhiteSpace(tlsCertificatePath))
+{
+    tlsCertificatePath = LocalServiceCertificateStore.DefaultFilePath(hostSharePath);
+}
+
+builder.Services.AddSingleton(sp => new LocalServiceCertificateStore(
+    tlsCertificatePath,
+    new DataProtectionHostShareProtector(
+        sp.GetRequiredService<IDataProtectionProvider>().CreateProtector(LocalServiceCertificateStore.Purpose)),
+    sp.GetRequiredService<ILogger<LocalServiceCertificateStore>>()));
+var vpnProfilePath = vpnDevProfile.Active ? vpnDevProfile.ProfilePath : builder.Configuration["Vpn:ProfilePath"];
+if (string.IsNullOrWhiteSpace(vpnProfilePath) && conformance is not null)
+{
+    vpnProfilePath = Path.Combine(conformance.DataDirectory, "vpn-profile.dat");
+}
+else if (string.IsNullOrWhiteSpace(vpnProfilePath))
+{
+    vpnProfilePath = skipLanHost
+        ? Path.Combine(Path.GetTempPath(), "vardy-vpn-test", Guid.NewGuid().ToString("N"), "vpn-profile.dat")
+        : VpnProfileStore.DefaultFilePath();
+}
+
+builder.Services.AddSingleton<IVpnKeySeal>(_ =>
+    skipLanHost
+        ? new EphemeralVpnKeySeal()
+        : vpnDevProfile.Active
+            ? VpnDevProfile.CreateSeal(vpnDevProfile)
+            : VpnKeySeal.CreateForHost());
+builder.Services.AddSingleton(sp =>
+{
+    if (vpnDevProfile.Active)
+    {
+        return VpnDevProfile.CreateStore(vpnDevProfile, sp.GetRequiredService<IVpnKeySeal>());
+    }
+
+    var protector = new VpnProfileProtector(sp.GetRequiredService<IVpnKeySeal>());
+    return new VpnProfileStore(vpnProfilePath, protector, sealToService: !skipLanHost);
+});
+builder.Services.AddSingleton(sp => new VpnSession(
+    sp.GetRequiredService<VpnProfileStore>(),
+    sp.GetRequiredService<VpnTunnelHub>(),
+    sp.GetRequiredService<ILogger<VpnSession>>(),
+    time: sp.GetService<TimeProvider>()));
+builder.Services.AddSingleton<VpnTunnelHub>();
+builder.Services.AddHostedService<VpnClaimSweeper>();
+builder.Services.AddSingleton<IVpnSelfTestProbe, HttpVpnSelfTestProbe>();
+builder.Services.AddSingleton<VpnEgressGuard>();
 
 // Enable native service host integration where available.
 if (!skipLanHost && OperatingSystem.IsWindows())
@@ -149,7 +270,15 @@ builder.Services.AddCors(options =>
 // ── Auth0 JWT (Client already sends Bearer via Auth0ApiTokenHandler) ───────────
 // /health stays anonymous for LAN discovery; /play and /v2 require stream-viewer.
 var auth0Settings = LocalServiceAuthExtensions.ResolveAuth0Settings(builder.Configuration);
-builder.Services.AddLocalServiceAuth(builder.Environment, builder.Configuration, auth0Settings);
+if (conformance is { DiscoveryPort: > 0 })
+{
+    // Conformance host: the real UDP discovery reply, on the run's own port, no firewall rule.
+    builder.Services.AddSingleton<IFirewallRuleService, NoFirewallRules>();
+    builder.Services.AddHostedService<UdpDiscoveryService>();
+}
+
+builder.Services.AddLocalServiceAuth(builder.Environment, builder.Configuration, auth0Settings,
+    allowOfflineSigningKeys: testingHost || conformance is not null);
 
 if (!skipLanHost)
 {
@@ -200,9 +329,9 @@ if (!skipLanHost)
     {
         Console.WriteLine("Playwright browser installation on startup is disabled by configuration.");
     }
-    else if (PlaywrightBrowserBootstrap.IsBrowserMissing(browsersPath))
+    else if (!PlaywrightBrowsers.HasLaunchableHeadlessShell(browsersPath))
     {
-        Console.WriteLine($"Playwright Chromium not found at '{browsersPath}' — running first-time install (requires internet access)...");
+        Console.WriteLine($"Playwright Chromium not usable at '{browsersPath}' (missing or incomplete) — running install (requires internet access)...");
 
         try
         {
@@ -228,6 +357,21 @@ if (!skipLanHost)
 
 var app = builder.Build();
 var logger = app.Services.GetRequiredService<ILogger<Program>>();
+if (vpnDevProfile.RefusedProductionPath is not null)
+{
+    logger.LogWarning(VpnDevProfile.RefusedProductionPathWarningTemplate, vpnDevProfile.RefusedProductionPath, vpnDevProfile.ProfilePath);
+}
+
+if (vpnDevProfile.Active)
+{
+    // Path only: never the key or the conf.
+    logger.LogWarning(VpnDevProfile.ActiveWarningTemplate, vpnDevProfile.ProfilePath);
+}
+else if (vpnDevProfile.IgnoredBecauseService)
+{
+    logger.LogWarning(VpnDevProfile.IgnoredForServiceWarningTemplate, VpnDevProfile.ConfigKey);
+}
+
 if (loopbackAuthBypass)
 {
     logger.LogWarning(
@@ -244,7 +388,33 @@ else
         string.IsNullOrWhiteSpace(auth0Settings.RequiredRoleClaimType) ? "(default)" : auth0Settings.RequiredRoleClaimType);
 }
 
+// Plain HTTP is deprecated once HTTPS is served: say so on every response that arrives over it.
+app.Use(async (context, next) =>
+{
+    var state = context.RequestServices.GetRequiredService<DiscoveryRuntimeState>();
+    if (state.HttpDeprecated && !context.Request.IsHttps)
+    {
+        context.Response.OnStarting(() =>
+        {
+            context.Response.Headers[LocalServiceListeners.DeprecationHeader] = "true";
+            context.Response.Headers.Append("Warning", LocalServiceListeners.DeprecationWarning);
+            return Task.CompletedTask;
+        });
+    }
+
+    // SRV-SEC-02: a VPN secret never crosses the LAN in plain text, even for an old client.
+    if (VpnSecretTransport.Refuses(context))
+    {
+        context.Response.StatusCode = StatusCodes.Status426UpgradeRequired;
+        context.Response.Headers.Upgrade = "TLS/1.2, HTTP/1.1";
+        await context.Response.WriteAsJsonAsync(new { error = VpnSecretTransport.Error });
+        return;
+    }
+
+    await next();
+});
 app.UseCors();
+app.UseWebSockets();
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path.Value ?? "";
@@ -279,7 +449,16 @@ lifetime.ApplicationStarted.Register(() =>
         .Addresses
         .ToArray() ?? [];
 
-    logger.LogInformation("✓ HTTP listening on: {Addresses}", addresses.Length > 0 ? string.Join(", ", addresses) : "unknown");
+    logger.LogInformation("✓ Listening on: {Addresses}", addresses.Length > 0 ? string.Join(", ", addresses) : "unknown");
+    if (runtimeState.HttpsPort > 0)
+    {
+        logger.LogInformation(
+            "✓ HTTPS on port {HttpsPort}; certificate SHA-256 {CertSha256}. Plain HTTP on port {HttpPort} is {HttpState}.",
+            runtimeState.HttpsPort,
+            runtimeState.CertSha256?.Invoke(),
+            runtimeState.HttpPort,
+            httpEnabled ? "deprecated (kept for one release for older clients)" : "off on the LAN (loopback kept for remote compute)");
+    }
     logger.LogInformation("✓ Discovery configured: UDP [{UdpPorts}], mDNS {ServiceType}, HTTP ports [{HttpPorts}], active port {HttpPort}",
         string.Join(", ", configuredUdpPorts),
         DiscoveryProtocol.ServiceType,
@@ -293,11 +472,14 @@ lifetime.ApplicationStarted.Register(() =>
     }
 });
 
-app.MapGet("/health", () => Results.Ok(new
+app.MapGet("/health", (DiscoveryRuntimeState discoveryState) => Results.Ok(new
 {
     status = "ok",
     version = LocalServiceHostVersion.Current,
-    capabilities = mpScrapeGate.FilterCapabilities(DiscoveryProtocol.ServiceCapabilities)
+    capabilities = discoveryState.Capabilities,
+    httpsPort = discoveryState.HttpsPort > 0 ? discoveryState.HttpsPort : (int?)null,
+    certSha256 = discoveryState.CertSha256?.Invoke(),
+    httpDeprecated = discoveryState.HttpDeprecated ? true : (bool?)null
 })).AllowAnonymous();
 
 // GET /play/{*url}?stream={name}
@@ -333,10 +515,38 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
 
     dohTemplate = PlayDns.SuppressWhenPopProxy(dohTemplate, popProxy);
     var connectionId = ClientConnectionId(httpContext.Request);
+    var vpnSession = httpContext.RequestServices.GetRequiredService<VpnSession>();
+    var vpnHub = httpContext.RequestServices.GetRequiredService<VpnTunnelHub>();
+    var playback = VpnPlaybackGate.Open(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request));
+    if (playback.Offline)
+    {
+        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted but the exit is offline", correlationId, remoteIp);
+        return Results.Json(new { error = "vpn exit is offline" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    PopConnectProxy? vpnProxy = playback.Proxy;
+    if (vpnProxy is not null
+        && await VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy, connectionId!, ct) is { Verified: false } refusedEgress)
+    {
+        await vpnProxy.DisposeAsync();
+        return Results.Json(new { error = "vpn egress not verified", detail = refusedEgress.Error },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    if (vpnProxy is not null)
+    {
+        popProxy = vpnProxy.ProxyUrl;
+        dohTemplate = null;
+    }
 
     var scrape = StrategyPlugins.Find(httpContext.RequestServices, "play");
     if (scrape is null)
     {
+        if (vpnProxy is not null)
+        {
+            await vpnProxy.DisposeAsync();
+        }
+
         requestLogger.LogError("[{CorrelationId}] /play rejected from {RemoteIp}: play plugin not registered", correlationId, remoteIp);
         return Results.Json(new { error = "play plugin not registered" },
             statusCode: StatusCodes.Status500InternalServerError);
@@ -389,6 +599,13 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
         return Results.Json(new { error = "play execution failed" },
             statusCode: StatusCodes.Status500InternalServerError);
     }
+    finally
+    {
+        if (vpnProxy is not null)
+        {
+            await vpnProxy.DisposeAsync();
+        }
+    }
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
 // POST /v2
@@ -401,6 +618,13 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     var pageUrl = request.PageUrl?.Trim() ?? "";
     var scrapeContext = ScrapeHealthContextReader.TryRead(httpContext.Request, scrapeHealthAllowlist);
     var streamName = string.IsNullOrWhiteSpace(request.Stream) ? null : request.Stream.Trim();
+    var connectionId = ClientConnectionId(httpContext.Request);
+    var vpnSession = httpContext.RequestServices.GetRequiredService<VpnSession>();
+    var vpnHub = httpContext.RequestServices.GetRequiredService<VpnTunnelHub>();
+    if (VpnPlaybackGate.BlocksPlayback(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request)))
+    {
+        return Results.Json(new { error = "vpn exit is offline" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 
     if (!mpScrapeGate.Enabled)
     {
@@ -427,11 +651,36 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     }
 
     dohTemplate = PlayDns.SuppressWhenPopProxy(dohTemplate, popProxy);
-    var connectionId = ClientConnectionId(httpContext.Request);
+    var playback = VpnPlaybackGate.Open(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request));
+    if (playback.Offline)
+    {
+        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted but the exit is offline", correlationId, remoteIp);
+        return Results.Json(new { error = "vpn exit is offline" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    PopConnectProxy? vpnProxy = playback.Proxy;
+    if (vpnProxy is not null
+        && await VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy, connectionId!, ct) is { Verified: false } refusedEgress)
+    {
+        await vpnProxy.DisposeAsync();
+        return Results.Json(new { error = "vpn egress not verified", detail = refusedEgress.Error },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    if (vpnProxy is not null)
+    {
+        popProxy = vpnProxy.ProxyUrl;
+        dohTemplate = null;
+    }
 
     var scrape = StrategyPlugins.Find(httpContext.RequestServices, "v2");
     if (scrape is null)
     {
+        if (vpnProxy is not null)
+        {
+            await vpnProxy.DisposeAsync();
+        }
+
         requestLogger.LogError("[{CorrelationId}] /v2 rejected from {RemoteIp}: v2 plugin not registered", correlationId, remoteIp);
         return Results.Json(new { error = "v2 plugin not registered" },
             statusCode: StatusCodes.Status500InternalServerError);
@@ -535,6 +784,287 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     finally
     {
         V2ChromeWaitGate.OneResolve.Release();
+        if (vpnProxy is not null)
+        {
+            await vpnProxy.DisposeAsync();
+        }
+    }
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName);
+
+app.MapPut("/vpn/profile", async (VpnProfileBody body, VpnSession session, ILogger<Program> requestLogger) =>
+{
+    // A VpnProfileNotPermittedException (running from source or as a user) is mapped to a
+    // named 403 by VpnProfileRefusalFilter, shared by every route that seals the profile.
+    var imported = session.TryImport(body.Conf ?? "", body.Takeover, out var error);
+    if (!imported)
+    {
+        if (error == VpnSession.ExitInUseError)
+        {
+            var inUse = session.Status(includeToken: false);
+            return Results.Json(new { error, exitDevice = inUse.ExitDevice }, statusCode: StatusCodes.Status409Conflict);
+        }
+
+        return Results.BadRequest(new { error });
+    }
+
+    var status = session.Status(includeToken: false);
+    requestLogger.LogInformation("VPN profile stored for {ExitDevice} via {ServerLabel}", status.ExitDevice, status.ServerLabel);
+    return Results.Ok(new { stored = true, exitDevice = status.ExitDevice, serverLabel = status.ServerLabel });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName)
+    .AddEndpointFilter<VpnProfileRefusalFilter>();
+
+// Reads the stored WireGuard conf for a signed-in device that is about to run
+// the tunnel itself (Android TV takes the profile from the local-service
+// rather than picking a file). The response carries the private key: log only
+// the device and the server label, never the conf.
+app.MapGet("/vpn/profile", (VpnSession session, ILogger<Program> requestLogger) =>
+{
+    if (!session.TryReadConf(out var conf, out var error))
+    {
+        var code = error == "VPN profile is sealed but unreadable"
+            ? StatusCodes.Status503ServiceUnavailable
+            : StatusCodes.Status404NotFound;
+        return Results.Json(new { error }, statusCode: code);
+    }
+
+    var status = session.Status(includeToken: false);
+    requestLogger.LogInformation(
+        "VPN profile released to a signed-in client for {ExitDevice} via {ServerLabel}",
+        status.ExitDevice, status.ServerLabel);
+    return Results.Ok(new { conf, exitDevice = status.ExitDevice, serverLabel = status.ServerLabel });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName);
+
+app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub) =>
+{
+    var status = session.Status(includeToken: false);
+    var egress = egressGuard.Last;
+    var exitStage = session.ExitStage;
+    return Results.Ok(new
+    {
+        enabled = status.Enabled,
+        hasProfile = status.HasProfile,
+        unreadable = status.Unreadable,
+        exitReady = status.ExitReady,
+        exitDevice = status.ExitDevice,
+        serverLabel = status.ServerLabel,
+        listenHost = status.ListenHost,
+        listenPort = status.ListenPort,
+        tunnelToken = status.TunnelToken,
+        // Additive: set only while the last claim end was LocalService's own release, so a
+        // client can tell that from the user switching the VPN off.
+        releaseReason = status.ReleaseReason,
+        releasedAtUtc = status.ReleasedAtUtc,
+        // Additive: true while the claim's owner is a focused key holder.
+        // Missing on older LocalService; clients treat that as false.
+        ownerKeepsKey = status.OwnerKeepsKey,
+        // Additive: SHA-256 of the exit proxy's per-session certificate.
+        // Callers pin this and send credentials only inside TLS. Missing on
+        // older LocalService.
+        exitCertSha256 = status.ExitCertSha256,
+        // Additive: the last proof of where VPN play traffic leaves (IP echo through the exit).
+        // Additive: the exit device's WireGuard stage (shared stage model), so a client that
+        // plays through another device's exit can show that device's stage.
+        exitStage = exitStage is null ? null : new
+        {
+            stage = exitStage.Stage,
+            failedAt = exitStage.FailedAt,
+            reason = exitStage.Reason,
+            atUtc = exitStage.AtUtc
+        },
+        // Additive: per-host relay outcomes through the exit since LocalService started.
+        relayHosts = vpnHub.RelayStats.Snapshot()
+            .OrderByDescending(kv => kv.Value.Opened + kv.Value.Failed + kv.Value.Rejected)
+            .Take(30)
+            .Select(kv => new { host = kv.Key, opened = kv.Value.Opened, failed = kv.Value.Failed, refused = kv.Value.Rejected }),
+        egress = egress is null ? null : new
+        {
+            verified = egress.Verified && egress.Error is null,
+            ip = egress.Ip,
+            country = egress.Country,
+            asn = egress.Asn,
+            exitDevice = egress.ExitDevice,
+            error = egress.Error,
+            checkedAtUtc = egress.CheckedAtUtc
+        }
+    });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName);
+
+app.MapPost("/vpn/enable", (VpnEnableBody body, VpnSession session, HttpContext httpContext) =>
+{
+    if (!session.TryEnable(
+            body.ListenHost,
+            body.ListenPort,
+            body.Takeover,
+            PresentedTunnelToken(httpContext.Request),
+            out var error,
+            body.OwnerKeepsKey,
+            body.ExitCertSha256))
+    {
+        if (error == VpnSession.ExitInUseError)
+        {
+            var inUse = session.Status(includeToken: false);
+            return Results.Json(new { error, exitDevice = inUse.ExitDevice }, statusCode: StatusCodes.Status409Conflict);
+        }
+
+        var code = error is "WireGuard profile is not stored" or "VPN profile is sealed but unreadable"
+            ? StatusCodes.Status409Conflict
+            : StatusCodes.Status400BadRequest;
+        return Results.Json(new { error }, statusCode: code);
+    }
+
+    var status = session.Status(includeToken: true);
+    return Results.Ok(new
+    {
+        enabled = true,
+        exitDevice = status.ExitDevice,
+        serverLabel = status.ServerLabel,
+        listenHost = status.ListenHost,
+        listenPort = status.ListenPort,
+        tunnelToken = status.TunnelToken,
+        ownerKeepsKey = status.OwnerKeepsKey,
+        exitCertSha256 = status.ExitCertSha256
+    });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName)
+    .AddEndpointFilter<VpnProfileRefusalFilter>();
+
+app.MapPost("/vpn/ready", (VpnReadyBody body, VpnSession session, HttpContext httpContext) =>
+{
+    if (!session.TryMarkExitReady(body.Ready, PresentedTunnelToken(httpContext.Request), ClientConnectionId(httpContext.Request), out var error))
+    {
+        var code = error switch
+        {
+            "vpn is off" => StatusCodes.Status409Conflict,
+            "VPN profile is sealed but unreadable" => StatusCodes.Status503ServiceUnavailable,
+            _ => StatusCodes.Status401Unauthorized
+        };
+        return Results.Json(new { error }, statusCode: code);
+    }
+
+    return Results.Ok(new { exitReady = session.ExitReady });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName)
+    .AddEndpointFilter<VpnProfileRefusalFilter>();
+
+// The exit owner reports its WireGuard stage (tunnel token proves ownership).
+app.MapPost("/vpn/stage", (VpnStageBody body, VpnSession session, HttpContext httpContext, ILogger<Program> stageLogger) =>
+{
+    if (!session.TrySetExitStage(body.Stage, body.FailedAt, body.Reason, PresentedTunnelToken(httpContext.Request), out var error))
+    {
+        var code = error switch
+        {
+            "unknown stage" => StatusCodes.Status400BadRequest,
+            "vpn is off" => StatusCodes.Status409Conflict,
+            _ => StatusCodes.Status401Unauthorized
+        };
+        return Results.Json(new { error }, statusCode: code);
+    }
+
+    stageLogger.LogInformation("VPN exit stage: {Stage}{FailedAt}", body.Stage, body.FailedAt is null ? "" : " at " + body.FailedAt);
+    return Results.Ok(new { stage = body.Stage });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName)
+    .AddEndpointFilter<VpnProfileRefusalFilter>();
+
+app.MapPost("/vpn/disable", (VpnDisableBody? body, VpnSession session, HttpContext httpContext) =>
+{
+    if (!session.TryDisable(body?.Takeover == true, PresentedTunnelToken(httpContext.Request), out var error))
+    {
+        var inUse = session.Status(includeToken: false);
+        return Results.Json(new { error, exitDevice = inUse.ExitDevice }, statusCode: StatusCodes.Status409Conflict);
+    }
+
+    return Results.Ok(new { enabled = false });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName)
+    .AddEndpointFilter<VpnProfileRefusalFilter>();
+
+// Client-triggered egress check: walks each hop LocalService needs to fetch
+// through this connection's VPN tunnel (same path as /play and /mp), then
+// probes a public IP. Used when VPN fails so VpnStatus can name the break.
+app.MapPost("/vpn/self-test", async (
+    HttpContext httpContext,
+    VpnSession session,
+    VpnTunnelHub hub,
+    IVpnSelfTestProbe probe,
+    CancellationToken ct) =>
+{
+    var connectionId = ClientConnectionId(httpContext.Request);
+    var report = await VpnSelfTest.RunAsync(session, hub, connectionId, probe, ct).ConfigureAwait(false);
+    return Results.Json(new
+    {
+        ok = report.Ok,
+        viaVpn = report.ViaVpn,
+        failedHop = report.FailedHop,
+        error = report.Error,
+        ip = report.Ip,
+        city = report.City,
+        region = report.Region,
+        country = report.Country,
+        hops = report.Hops.Select(h => new { id = h.Id, ok = h.Ok, detail = h.Detail })
+    }, statusCode: VpnSelfTest.StatusCodeFor(report));
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName);
+
+app.MapDelete("/vpn/profile", (bool? takeover, VpnSession session, HttpContext httpContext) =>
+{
+    if (!session.TryDelete(takeover == true, PresentedTunnelToken(httpContext.Request), out var error))
+    {
+        var inUse = session.Status(includeToken: false);
+        return Results.Json(new { error, exitDevice = inUse.ExitDevice }, statusCode: StatusCodes.Status409Conflict);
+    }
+
+    return Results.Ok(new { stored = false, enabled = false });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName)
+    .AddEndpointFilter<VpnProfileRefusalFilter>();
+
+app.Map("/vpn/tunnel", async (HttpContext httpContext, VpnTunnelHub hub, VpnSession session) =>
+{
+    if (session.ProfileUnreadable)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        await httpContext.Response.WriteAsJsonAsync(new { error = "vpn exit is offline" });
+        return;
+    }
+
+    if (!session.Enabled)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status409Conflict;
+        await httpContext.Response.WriteAsJsonAsync(new { error = "vpn is off" });
+        return;
+    }
+
+    // The carrier websocket is authorised by the same Auth0 access token as
+    // the other /vpn routes. The tunnel token is no longer required here so
+    // it does not have to be published on GET /vpn (which is clear HTTP).
+    var connectionId = ClientConnectionId(httpContext.Request);
+    if (connectionId is null)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await httpContext.Response.WriteAsJsonAsync(new { error = "X-Vardy-Connection is required" });
+        return;
+    }
+
+    if (!httpContext.WebSockets.IsWebSocketRequest)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await httpContext.Response.WriteAsJsonAsync(new { error = "websocket required" });
+        return;
+    }
+
+    // Accept flushes the 101. ConnectAsync can return before this method continues,
+    // so the tunnel is registered first and the socket is bound before the next await.
+    if (!hub.TryRegister(connectionId, out var tunnel) || tunnel is null)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status409Conflict;
+        await httpContext.Response.WriteAsJsonAsync(new { error = "tunnel is already open" });
+        return;
+    }
+
+    try
+    {
+        using var socket = await httpContext.WebSockets.AcceptWebSocketAsync();
+        tunnel.Bind(socket);
+        await tunnel.ReceiveLoopAsync(httpContext.RequestAborted);
+    }
+    finally
+    {
+        hub.Abandon(connectionId, tunnel);
     }
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
@@ -635,9 +1165,33 @@ static string CorrelationId(HttpRequest request)
     return value.Length == 0 ? "-" : value;
 }
 
+// Proof the browser's VPN path leaves through the VPN: an IP echo through the same proxy,
+// compared with this host's direct egress (logged; a match fails closed).
+static async Task<VpnEgressCheck> VerifyVpnEgressAsync(
+    HttpContext httpContext,
+    VpnSession session,
+    PopConnectProxy proxy,
+    string connectionId,
+    CancellationToken ct)
+{
+    var guard = httpContext.RequestServices.GetRequiredService<VpnEgressGuard>();
+    VpnSelfTest.TryValidateStoredConf(session, out _, out _, out var mode);
+    var exitDevice = session.Status(includeToken: false).ExitDevice;
+    return await guard.VerifyAsync(connectionId, proxy.ProxyUrl, exitDevice, mode, ct).ConfigureAwait(false);
+}
+
+static bool ClientWantsVpn(HttpRequest request) =>
+    VpnPlaybackGate.ClientWantsVpn(request.Headers[VpnPlaybackGate.ClientVpnHeader].ToString());
+
 static string? ClientConnectionId(HttpRequest request)
 {
     var value = request.Headers["X-Vardy-Connection"].ToString().Trim();
+    return value.Length == 0 ? null : value;
+}
+
+static string? PresentedTunnelToken(HttpRequest request)
+{
+    var value = request.Headers[VpnSession.TunnelTokenHeader].ToString().Trim();
     return value.Length == 0 ? null : value;
 }
 
@@ -722,8 +1276,19 @@ public partial class Program;
 
 sealed record DnsPreferenceBody(bool Enabled, string? Resolver);
 
+sealed record VpnProfileBody(string? Conf, bool Takeover = false);
+
+sealed record VpnEnableBody(string? ListenHost, int ListenPort, bool Takeover = false, bool OwnerKeepsKey = false, string? ExitCertSha256 = null);
+
+sealed record VpnDisableBody(bool Takeover = false);
+
+sealed record VpnReadyBody(bool Ready);
+
+sealed record VpnStageBody(string? Stage, string? FailedAt = null, string? Reason = null);
+
 sealed class HostStartBody
 {
     public string? ApiBaseUrl { get; set; }
     public string? CorrelationId { get; set; }
 }
+

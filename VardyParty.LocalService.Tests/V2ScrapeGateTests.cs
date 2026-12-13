@@ -33,3 +33,42 @@ public class V2ScrapeGateTests
     public void Enabled_KeepsAllCapabilities() =>
         Assert.Equal(DiscoveryCapabilities.All, new V2ScrapeGate(true).FilterCapabilities(DiscoveryCapabilities.All));
 }
+
+public class VpnCapabilityGateTests
+{
+    [Fact]
+    public void All_ContainsVpn()
+    {
+        // Arrange / Act / Assert
+        Assert.Contains(DiscoveryCapabilities.Vpn, DiscoveryCapabilities.All);
+        Assert.True(DiscoveryCapabilities.SupportsVpn(DiscoveryCapabilities.All));
+    }
+
+    [Fact]
+    public void Disabled_DropsOnlyVpnCapability()
+    {
+        // Arrange / Act
+        var caps = VpnCapabilityGate.FromValue(false).FilterCapabilities(DiscoveryCapabilities.All);
+
+        // Assert
+        Assert.DoesNotContain(DiscoveryCapabilities.Vpn, caps);
+        Assert.Contains(DiscoveryCapabilities.V2Chrome, caps);
+        Assert.Contains(DiscoveryCapabilities.PlayStreamQuery, caps);
+        Assert.False(DiscoveryCapabilities.SupportsVpn(caps));
+    }
+
+    [Fact]
+    public void Enabled_KeepsAllCapabilities() =>
+        Assert.Equal(DiscoveryCapabilities.All, VpnCapabilityGate.FromValue(true).FilterCapabilities(DiscoveryCapabilities.All));
+
+    [Fact]
+    public void TestingHost_AdvertisesVpn()
+    {
+        // Arrange / Act
+        var gate = VpnCapabilityGate.ForHost(testingHost: true);
+
+        // Assert
+        Assert.True(gate.Enabled);
+        Assert.Contains(DiscoveryCapabilities.Vpn, gate.FilterCapabilities(DiscoveryCapabilities.All));
+    }
+}

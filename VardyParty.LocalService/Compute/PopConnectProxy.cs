@@ -1,12 +1,13 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Microsoft.Extensions.Logging;
 
 namespace VardyParty.LocalService.Compute;
 
 /// <summary>
-/// Loopback HTTP proxy. CONNECT (and absolute-form HTTP) on ports 80 and 443
-/// is handed to <paramref name="open"/>, which dials through the paired phone.
+/// Loopback HTTP proxy. CONNECT (and absolute-form HTTP) to any port except the
+/// privileged service ports (<see cref="PopProxyPorts"/>; streams use 8443 and the like) is handed to <paramref name="open"/>, which dials through the paired phone.
 /// Chrome/Google infra is opened on Windows instead so it does not stall match assets.
 /// </summary>
 public sealed class PopConnectProxy : IAsyncDisposable
@@ -16,11 +17,17 @@ public sealed class PopConnectProxy : IAsyncDisposable
     private readonly Func<string, int, CancellationToken, Task<Stream>> _openDirect;
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _acceptLoop;
+    private readonly PopProxyStats? _stats;
+    private readonly ILogger? _logger;
 
     public PopConnectProxy(
         Func<string, int, CancellationToken, Task<Stream>> open,
-        Func<string, int, CancellationToken, Task<Stream>>? openDirect = null)
+        Func<string, int, CancellationToken, Task<Stream>>? openDirect = null,
+        PopProxyStats? stats = null,
+        ILogger? logger = null)
     {
+        _stats = stats;
+        _logger = logger;
         _open = open ?? throw new ArgumentNullException(nameof(open));
         _openDirect = openDirect ?? OpenDirectAsync;
         _listener = new TcpListener(IPAddress.Loopback, 0);
@@ -94,8 +101,19 @@ public sealed class PopConnectProxy : IAsyncDisposable
                 return;
             }
 
-            if (port is not (80 or 443))
+            if (!PopProxyPorts.Allowed(port))
             {
+                _stats?.Record(host, PopProxyOutcome.Rejected);
+                _logger?.LogWarning("[VpnProxy] refused {Host}:{Port}: privileged service ports are never relayed", host, port);
+                await WriteAsciiAsync(socket, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").ConfigureAwait(false);
+                return;
+            }
+
+            if (PopProxyBlocklist.IsBlocked(host))
+            {
+                // Trackers and ads: refused here, never dialled through the exit or the phone.
+                _stats?.Record(host, PopProxyOutcome.Rejected);
+                _logger?.LogDebug("[VpnProxy] blocked tracker/ad host {Host}:{Port}", host, port);
                 await WriteAsciiAsync(socket, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").ConfigureAwait(false);
                 return;
             }
@@ -105,9 +123,14 @@ public sealed class PopConnectProxy : IAsyncDisposable
             {
                 var open = PopProxyDirect.ShouldLeaveWindows(host) ? _openDirect : _open;
                 upstream = await open(host, port, _stop.Token).ConfigureAwait(false);
+                _stats?.Record(host, PopProxyOutcome.Opened);
             }
-            catch
+            catch (Exception ex)
             {
+                var counts = _stats?.Record(host, PopProxyOutcome.Failed);
+                _logger?.LogWarning(
+                    "[VpnProxy] open {Host}:{Port} failed through the exit ({Error}); host so far: {Counts}",
+                    host, port, ex.GetType().Name + ": " + ex.Message, counts?.ToString() ?? "n/a");
                 await WriteAsciiAsync(socket, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").ConfigureAwait(false);
                 return;
             }
@@ -272,5 +295,67 @@ public sealed class PopConnectProxy : IAsyncDisposable
     {
         var bytes = Encoding.ASCII.GetBytes(text);
         return stream.WriteAsync(bytes).AsTask();
+    }
+}
+
+/// <summary>
+/// Ports the loopback proxy relays: 80, 443 and every unprivileged port (stream hosts use
+/// 8443, 8080, 2083...). Any host is allowed (no host allow-list, Jon 6 Dec 2026); the
+/// privileged service ports (SSH, SMTP, mail submission...) are never relayed.
+/// </summary>
+public static class PopProxyPorts
+{
+    public static bool Allowed(int port) => port is 80 or 443 or (>= 1024 and <= 65535);
+}
+
+public enum PopProxyOutcome
+{
+    Opened,
+    Failed,
+    Rejected
+}
+
+/// <summary>Per-host CONNECT outcomes through the exit, for the log and /vpn.</summary>
+public sealed class PopProxyStats
+{
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, HostCounts> _hosts =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public HostCounts Record(string host, PopProxyOutcome outcome)
+    {
+        var counts = _hosts.GetOrAdd(host ?? string.Empty, _ => new HostCounts());
+        counts.Add(outcome);
+        return counts;
+    }
+
+    public IReadOnlyDictionary<string, HostCounts> Snapshot() =>
+        _hosts.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+
+    public string Summary(int top = 20) => string.Join(", ", _hosts
+        .OrderByDescending(kv => kv.Value.Opened + kv.Value.Failed + kv.Value.Rejected)
+        .Take(top)
+        .Select(kv => $"{kv.Key} {kv.Value}"));
+
+    public sealed class HostCounts
+    {
+        private int _opened;
+        private int _failed;
+        private int _rejected;
+
+        public int Opened => Volatile.Read(ref _opened);
+        public int Failed => Volatile.Read(ref _failed);
+        public int Rejected => Volatile.Read(ref _rejected);
+
+        internal void Add(PopProxyOutcome outcome)
+        {
+            switch (outcome)
+            {
+                case PopProxyOutcome.Opened: Interlocked.Increment(ref _opened); break;
+                case PopProxyOutcome.Failed: Interlocked.Increment(ref _failed); break;
+                default: Interlocked.Increment(ref _rejected); break;
+            }
+        }
+
+        public override string ToString() => $"opened {Opened} failed {Failed} refused {Rejected}";
     }
 }
