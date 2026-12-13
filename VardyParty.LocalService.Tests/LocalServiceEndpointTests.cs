@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
+using VardyParty.LocalService.Client.Discovery;
 
 namespace VardyParty.LocalService.Tests;
 
@@ -28,12 +29,16 @@ public sealed class LocalServiceEndpointTests : IClassFixture<LocalServiceWebApp
         Assert.Equal(JsonValueKind.Array, doc.RootElement.GetProperty("capabilities").ValueKind);
         var caps = doc.RootElement.GetProperty("capabilities").EnumerateArray()
             .Select(e => e.GetString())
+            .Where(s => s is not null)
+            .Select(s => s!)
             .ToArray();
         Assert.Contains("play.stream", caps);
         Assert.Contains("v2", caps);
         Assert.Contains("v2.chrome", caps);
         Assert.Contains("scrape.health", caps);
+        Assert.Contains("vpn", caps);
         Assert.DoesNotContain("madplay", caps);
+        Assert.True(DiscoveryCapabilities.SupportsVpn(caps));
     }
 
     [Fact]
@@ -261,7 +266,7 @@ public sealed class LocalServiceWebApplicationFactory : WebApplicationFactory<Pr
         builder.UseSolutionRelativeContentRoot("VardyParty.LocalService");
         builder.UseSetting("Testing:BypassAuth", "true");
         // Placeholder Auth0 values so hosts that disable bypass still start.
-        builder.UseSetting("Auth0:Domain", "example.auth0.com");
+        builder.UseSetting("Auth0:Domain", "idp.example.invalid");
         builder.UseSetting("Auth0:Audience", "https://api.example.test");
     }
 }

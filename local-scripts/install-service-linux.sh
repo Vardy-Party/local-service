@@ -117,6 +117,37 @@ fi
 systemd_reject_newline "$PUBLISH_DIR"
 WORKING_DIRECTORY="$(systemd_path "$PUBLISH_DIR")"
 
+# Must match VpnProfileAccess.ServiceAccountName. The profile and key directories
+# are mode 0700 and owned by this account, so the installing user cannot read them.
+SERVICE_USER="vardyparty"
+PROFILE_DIR="/var/lib/vardyparty-local-service"
+KEY_DIR="/var/lib/vardyparty-local-service-key"
+NOLOGIN="/usr/sbin/nologin"
+if [[ ! -x "$NOLOGIN" ]]; then
+  NOLOGIN="/bin/false"
+fi
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+  sudo useradd --system --user-group --home-dir "$PROFILE_DIR" --shell "$NOLOGIN" "$SERVICE_USER"
+fi
+SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
+
+sudo mkdir -p "$PROFILE_DIR" "$KEY_DIR"
+sudo chown "${SERVICE_USER}:${SERVICE_GROUP}" "$PROFILE_DIR" "$KEY_DIR"
+sudo chmod 0700 "$PROFILE_DIR" "$KEY_DIR"
+
+if [[ "$SELF_CONTAINED" == true ]]; then
+  if ! sudo -u "$SERVICE_USER" test -x "$APPHOST_PATH"; then
+    echo "The service account ${SERVICE_USER} cannot execute $APPHOST_PATH." >&2
+    echo "Move the publish out of a private home directory so every parent is traversable." >&2
+    exit 1
+  fi
+elif ! sudo -u "$SERVICE_USER" test -r "$DLL_PATH" || ! sudo -u "$SERVICE_USER" test -x "$DOTNET_PATH"; then
+  echo "The service account ${SERVICE_USER} cannot read $DLL_PATH or execute $DOTNET_PATH." >&2
+  echo "Move the publish out of a private home directory so every parent is traversable." >&2
+  exit 1
+fi
+
 sudo tee "$UNIT_FILE" >/dev/null <<EOF
 [Unit]
 Description=VardyParty Local Service
@@ -124,6 +155,8 @@ After=network.target
 
 [Service]
 Type=simple
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
 WorkingDirectory=$WORKING_DIRECTORY
 ExecStart=$EXEC_START
 Restart=always

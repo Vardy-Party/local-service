@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace VardyParty.LocalService.Compute;
 
 /// <summary>
-/// Guest header policy for a relayed <c>/mp</c> or <c>/play</c> call.
+/// Guest header policy for a relayed <c>/v2</c> or <c>/play</c> call.
 /// The host tunnel is the only pop-proxy the request may use.
 /// </summary>
 internal static class ComputeGuestHeaders

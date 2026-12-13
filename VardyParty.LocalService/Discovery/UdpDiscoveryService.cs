@@ -22,14 +22,36 @@ public sealed class UdpDiscoveryService(
 {
     private const int SioUdpConnReset = -1744830452;
 
+    /// <summary>
+    /// The probe reply. <c>httpsPort</c> and <c>certSha256</c> are present only when HTTPS is
+    /// served; the fingerprint is a hint on an unauthenticated broadcast, not a trust anchor.
+    /// </summary>
+    internal static string BuildReply(DiscoveryRuntimeState state, string serviceName, string instanceId, int discoveryPort) =>
+        JsonSerializer.Serialize(new
+        {
+            type = DiscoveryProtocol.ResponseType,
+            version = DiscoveryProtocol.Version,
+            serviceVersion = LocalServiceHostVersion.Current,
+            name = serviceName,
+            httpPort = state.HttpPort,
+            httpsPort = state.HttpsPort > 0 ? state.HttpsPort : (int?)null,
+            certSha256 = state.CertSha256?.Invoke(),
+            instanceId,
+            discoveryPort,
+            capabilities = state.Capabilities
+        });
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var udpPorts = DiscoveryProtocol.DiscoveryPorts
-            .Where(port => port > 0)
-            .Distinct()
-            .ToList();
+        // A conformance host answers on its own port only (never the shared discovery ports).
+        var conformancePort = config.GetValue("Conformance:DiscoveryPort", 0);
+        var udpPorts = conformancePort > 0
+            ? [conformancePort]
+            : DiscoveryProtocol.DiscoveryPorts
+                .Where(port => port > 0)
+                .Distinct()
+                .ToList();
 
-        var httpPort = runtimeState.HttpPort;
         var serviceName = config["Discovery:ServiceName"] ?? "VardyParty Local Service";
         var instanceId = Environment.MachineName;
 
@@ -38,7 +60,11 @@ public sealed class UdpDiscoveryService(
         foreach (var udpPort in udpPorts)
             try
             {
-                udp = new UdpClient(new IPEndPoint(IPAddress.Any, udpPort))
+                var bindAddress = conformancePort > 0
+                    && !string.Equals(config["Conformance:BindAddress"], "any", StringComparison.OrdinalIgnoreCase)
+                        ? IPAddress.Loopback
+                        : IPAddress.Any;
+                udp = new UdpClient(new IPEndPoint(bindAddress, udpPort))
                 {
                     EnableBroadcast = true
                 };
@@ -101,17 +127,7 @@ public sealed class UdpDiscoveryService(
                         logger.LogDebug("Discovery probe received from {Endpoint} on UDP port {Port}",
                             result.RemoteEndPoint, activeUdpPort);
 
-                        var reply = JsonSerializer.Serialize(new
-                        {
-                            type = DiscoveryProtocol.ResponseType,
-                            version = DiscoveryProtocol.Version,
-                            serviceVersion = LocalServiceHostVersion.Current,
-                            name = serviceName,
-                            httpPort,
-                            instanceId,
-                            discoveryPort = activeUdpPort,
-                            capabilities = DiscoveryProtocol.ServiceCapabilities
-                        });
+                        var reply = BuildReply(runtimeState, serviceName, instanceId, activeUdpPort);
 
                         var replyBytes = Encoding.UTF8.GetBytes(reply);
                         await udp.SendAsync(replyBytes, replyBytes.Length, result.RemoteEndPoint);

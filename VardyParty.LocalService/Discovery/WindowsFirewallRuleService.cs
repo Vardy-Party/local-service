@@ -13,6 +13,7 @@ public sealed class FirewallRuleService(
     private const string HttpPortRange = "5019-5573";
 
     private string? _httpRuleName;
+    private string? _httpsRuleName;
     private string? _httpRangeRuleName;
     private string? _udpRuleName;
     private string? _udpRangeRuleName;
@@ -54,6 +55,17 @@ public sealed class FirewallRuleService(
             "Allow inbound HTTP traffic for VardyParty.LocalService",
             cancellationToken);
 
+        if (runtimeState.HttpsPort > 0)
+        {
+            _httpsRuleName = BuildHttpRuleName(runtimeState.HttpsPort);
+            await EnsureRuleAsync(
+                _httpsRuleName,
+                "TCP",
+                runtimeState.HttpsPort,
+                "Allow inbound HTTPS traffic for VardyParty.LocalService",
+                cancellationToken);
+        }
+
         // Create a conservative HTTP port-range rule to cover clients expecting the wider range
         _httpRangeRuleName = BuildHttpRangeRuleName();
         await EnsureRangeRuleAsync(
@@ -90,6 +102,12 @@ public sealed class FirewallRuleService(
         {
             await RemoveRuleAsync(_httpRuleName, "TCP", runtimeState.HttpPort, cancellationToken);
             _httpRuleName = null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_httpsRuleName))
+        {
+            await RemoveRuleAsync(_httpsRuleName, "TCP", runtimeState.HttpsPort, cancellationToken);
+            _httpsRuleName = null;
         }
 
         // Remove range-based rules created at startup

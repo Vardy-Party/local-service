@@ -3,7 +3,7 @@ using System.Net;
 namespace VardyParty.LocalService.Compute;
 
 /// <summary>
-/// Loopback-only signal that this /mp or /play call must egress through the
+/// Loopback-only signal that this /v2 or /play call must egress through the
 /// paired phone. LAN clients cannot set it.
 /// </summary>
 public static class PopProxyHeader
