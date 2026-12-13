@@ -24,6 +24,8 @@
     <Project Path="packaging/windows/InstallerBootstrapper/InstallerBootstrapper.csproj" />
     <Project Path="VardyParty.LocalService.Client/VardyParty.LocalService.Client.csproj" />
     <Project Path="VardyParty.LocalService.MpClientProbe/VardyParty.LocalService.MpClientProbe.csproj" />
+    <Project Path="VardyParty.LocalService.StreamProbe/VardyParty.LocalService.StreamProbe.csproj" />
+    <Project Path="VardyParty.LocalService.StreamProbe.Tests/VardyParty.LocalService.StreamProbe.Tests.csproj" />
     <Project Path="VardyParty.LocalService.TestClient/VardyParty.LocalService.TestClient.csproj" />
     <Project Path="VardyParty.LocalService.Tests/VardyParty.LocalService.Tests.csproj" />
     <Project Path="VardyParty.LocalService/VardyParty.LocalService.csproj" />

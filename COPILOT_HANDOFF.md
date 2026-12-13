@@ -18,7 +18,10 @@ M3U8-resolver/
   VardyParty.LocalService/              ASP.NET Core host (LAN discovery, /health, /play, /v2)
   VardyParty.LocalService.Client/       Discover + call the local service (NuGet)
   VardyParty.LocalService.Tests/        CI unit / WebApplicationFactory tests
-  VardyParty.LocalService.TestClient/   Manual console probe
+  VardyParty.LocalService.TestClient/   Manual LAN discovery probe
+  VardyParty.LocalService.StreamProbe/  Opt-in V1/V2 stream probe (needs plugin packages)
+  VardyParty.LocalService.MpClientProbe/ Manual /v2 NDJSON client probe
+  VardyParty.LocalService.PlayClientProbe/ Manual /play + /v2 client probe
   docs/V2_CHROME.md                     V2 Chrome bring-up
   docs/V2_PROTOCOL.md                   POST /v2 contract
 ```
