@@ -119,15 +119,13 @@ curl -sS -N -X POST http://127.0.0.1:5019/v2 \
   -d '{"pageUrl":"https://www.example.test/football/match.html","listOnly":true}'
 ```
 
-The CLI wrapper does the same thing without the HTTP host:
+The StreamProbe console does the same thing without the HTTP host (opt-in build, needs the V2 scrape plugin package; see DEVELOPMENT.md, "Running the consoles locally"):
 
 ```bash
-dotnet run --project tools/FctvHls -- "https://www.example.test/football/match.html" --stream "Chip A" --headed
+dotnet run -p:BuildStreamProbe=true --project VardyParty.LocalService.StreamProbe -- --v2 "https://www.example.test/football/match.html" --stream "Chip A"
 ```
 
-(`tools/FctvHls` is a historical project folder name; it talks V2 `POST /v2` semantics.)
-
-`--list` prints chips only. Use a real match URL from the API when you try this live.
+Use a real match URL from the API when you try this live.
 
 Give `/v2` about **60 seconds**. Opening Chrome, waiting for chips, and capturing HLS is slower than `GET /play`.
 

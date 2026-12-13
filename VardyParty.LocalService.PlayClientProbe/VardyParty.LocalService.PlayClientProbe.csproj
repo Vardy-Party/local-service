@@ -6,11 +6,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>VardyParty.LocalService.PlayClientProbe</RootNamespace>
+      <V1ScrapeVersion Condition="'$(V1ScrapeVersion)' == ''">0.1.21</V1ScrapeVersion>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\Strategies\VardyParty.LocalService.V1.Scrape\VardyParty.LocalService.V1.Scrape.csproj" Condition="Exists('..\..\Strategies\VardyParty.LocalService.V1.Scrape\VardyParty.LocalService.V1.Scrape.csproj')" />
-    <PackageReference Include="VardyParty.LocalService.V1.Scrape" Version="0.1.19" Condition="!Exists('..\..\Strategies\VardyParty.LocalService.V1.Scrape\VardyParty.LocalService.V1.Scrape.csproj')" />
+    <!-- Package only, no Strategies source. Not in the solution: restore needs the GitHub Packages feed or a local
+         nupkg folder (-p:RestoreAdditionalProjectSources=<dir>); override the version with -p:V1ScrapeVersion=... -->
+    <PackageReference Include="VardyParty.LocalService.V1.Scrape" Version="$(V1ScrapeVersion)" />
   </ItemGroup>
 
 </Project>

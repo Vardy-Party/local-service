@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>VardyParty.LocalService.StreamProbe</RootNamespace>
+    <!-- Opt-in: the probe needs the V1/V2 scrape plugin packages, which are not on nuget.org, so it only compiles
+         with -p:BuildStreamProbe=true. Otherwise (the default solution build, CI) it stays in the solution as an
+         empty library and nothing depends on those packages restoring. No source of Strategies or the Client is
+         referenced: the packages come from the GitHub Packages feed, or from a folder of locally packed
+         nupkgs: -p:RestoreAdditionalProjectSources=<dir>. See DEVELOPMENT.md, "Running the consoles locally". -->
+    <ProbeEnabled Condition="'$(BuildStreamProbe)' == 'true'">true</ProbeEnabled>
+    <OutputType Condition="'$(ProbeEnabled)' == 'true'">Exe</OutputType>
+    <OutputType Condition="'$(ProbeEnabled)' != 'true'">Library</OutputType>
+    <!-- Defaults match packaging/plugins.json; override on the command line to probe other builds,
+         e.g. -p:V1ScrapeVersion=0.1.24-local.1 -->
+    <V1ScrapeVersion Condition="'$(V1ScrapeVersion)' == ''">0.1.21</V1ScrapeVersion>
+    <V2ScrapeVersion Condition="'$(V2ScrapeVersion)' == ''">0.1.30</V2ScrapeVersion>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(ProbeEnabled)' != 'true'">
+    <Compile Remove="**/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(ProbeEnabled)' == 'true'">
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
+    <PackageReference Include="VardyParty.LocalService.V1.Scrape" Version="$(V1ScrapeVersion)" />
+    <PackageReference Include="VardyParty.LocalService.V2.Scrape" Version="$(V2ScrapeVersion)" />
+  </ItemGroup>
+
+</Project>
