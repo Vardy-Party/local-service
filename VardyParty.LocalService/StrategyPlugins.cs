@@ -296,17 +296,14 @@ internal static class StrategyPlugins
 
     public static string? Text(object value, string name) => Get(value, name) as string;
 
+    /// <summary>
+    /// Telemetry only (scrape health): a missing or malformed <c>Timings.Total</c> yields null instead of
+    /// failing a request that already succeeded. Contract reads such as <see cref="EventType"/> stay strict.
+    /// </summary>
     public static long? TimingsTotal(object value)
     {
         var timings = Get(value, "Timings");
-        if (timings is null)
-        {
-            return null;
-        }
-
-        return Get(timings, "Total") as long?
-            ?? throw new InvalidOperationException(
-                $"Plugin result {timings.GetType().FullName} must expose a long Total property.");
+        return timings is null ? null : Get(timings, "Total") as long?;
     }
 
     public static string EventType(object value) =>

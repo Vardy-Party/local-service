@@ -280,15 +280,12 @@ public sealed class StrategyPluginContractTests
     }
 
     [Fact]
-    public void TimingsTotal_ReadsALongTotalAndRejectsOtherShapes()
+    public void TimingsTotal_ReadsALongTotalAndIsNullForAnythingElse()
     {
-        Assert.Null(StrategyPlugins.TimingsTotal(new { Timings = (object?)null }));
         Assert.Equal(42L, StrategyPlugins.TimingsTotal(new { Timings = new { Total = 42L } }));
-
-        var error = Assert.Throws<InvalidOperationException>(() =>
-            StrategyPlugins.TimingsTotal(new { Timings = new { Total = 42 } }));
-
-        Assert.Contains("long Total property", error.Message, StringComparison.Ordinal);
+        Assert.Null(StrategyPlugins.TimingsTotal(new { Timings = (object?)null }));
+        Assert.Null(StrategyPlugins.TimingsTotal(new { Timings = new { Total = 42 } }));
+        Assert.Null(StrategyPlugins.TimingsTotal(new { Timings = new { Other = 1L } }));
     }
 
     [Fact]
