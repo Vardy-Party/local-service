@@ -43,6 +43,14 @@ dotnet run -p:BuildStreamProbe=true `
   --project VardyParty.LocalService.StreamProbe -- --v1 https://www.example.test/live/page.html
 ```
 
+Per page (V1) or match page (V2) the probe prints one parsable `SUMMARY` line at the default log level, before the `RESULT` line of a V1 page and after the chips' `RESULT` lines of a V2 page:
+
+```text
+SUMMARY mode=v1 host=pages.example.test frames=3 clicked=0/7 filter-failed=6 failed-hosts=ads.example.test(4+2pending),cdn.example.test(2) pageload=2336ms elapsed=23046ms playlist=none plugins=Abstractions@0.2.10+c74acae,V1@0.1.8+c74acae,V1.Scrape@0.1.24+c74acae
+```
+
+`clicked=N/M` is the selector/poster click tracker (clicks that landed out of those tried), `filter-failed` and `failed-hosts` are the request failures per host the V1 plugin reports (the plugin does not report blocked/allowed counts), `pageload` is when navigation completed, `elapsed` is the whole run, `playlist=found(<how>)` says how the playlist was found, and `plugins` lists the loaded packs with their informational versions. Only host names are printed, never URLs or query strings. V2 events carry no click or request diagnostics, so those fields read `n/a` in `--v2` runs.
+
 Without the two version properties the pins in `packaging/plugins.json` are used, restored from the `github-vardy-party` feed (authenticate it as in `NuGet.config`). `--v2` needs system Chrome. For `--vpn-conf <wg.conf>` supply your own `--wireproxy <exe>`; use a second WireGuard profile, never the one the Client uses, and do not commit or paste profiles. Output goes through a redactor, but review it before pasting it anywhere. Build with `-c Debug` while a source LocalService is running, so its binaries are not replaced.
 
 Alternatively keep a git-ignored `NuGet.local.config` with an extra source for the folder and pass `--configfile NuGet.local.config` to `dotnet restore`.

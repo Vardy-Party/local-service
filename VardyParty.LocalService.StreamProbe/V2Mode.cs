@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using VardyParty.LocalService.Abstractions.Models;
@@ -26,6 +27,9 @@ internal static class V2Mode
             var host = ProbeResult.HostOf(page);
             var request = new V2PlayRequest { PageUrl = page, Stream = options.Stream, StreamResults = true };
             var sawResult = false;
+            var chips = 0;
+            var withPlaylist = 0;
+            var clock = Stopwatch.StartNew();
             try
             {
                 await foreach (var ev in plugin.StreamAsync(request, cancellationToken))
@@ -37,6 +41,8 @@ internal static class V2Mode
                             break;
                         case V2PlayEvent.TypeChip:
                             sawResult = true;
+                            chips++;
+                            withPlaylist += string.IsNullOrWhiteSpace(ev.Url) ? 0 : 1;
                             ProbeResult result;
                             try
                             {
@@ -85,8 +91,21 @@ internal static class V2Mode
                 results.Add(failed);
                 ProbeConsole.Result(failed);
             }
+
+            clock.Stop();
+            ProbeConsole.Line(Summarize(host, withPlaylist, clock.ElapsedMilliseconds).Format());
         }
     }
+
+    /// <summary>
+    /// V2 events carry no click or request-filter diagnostics (the V2 plugin reports chips and playlists only), so
+    /// those fields are n/a here; the line still shows the elapsed time, whether a playlist came out and the packs.
+    /// </summary>
+    internal static RunSummary Summarize(string host, int chipsWithPlaylist, long elapsedMs) =>
+        new("v2", host, null, null, null, null, [], null, elapsedMs,
+            chipsWithPlaylist > 0, chipsWithPlaylist > 0 ? $"chips={chipsWithPlaylist}" : null,
+            LoadedPlugins.Versions());
+
     private static async Task<ProbeResult> ProbeChipAsync(
         ProbeOptions options, ClientHealth health, V2PlayEvent ev, string host, string? proxy,
         CancellationToken cancellationToken)
