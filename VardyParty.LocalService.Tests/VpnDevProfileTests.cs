@@ -320,6 +320,7 @@ public sealed class VpnDevProfileTests : IDisposable
     }
 
     [UnixDevKeyFact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
     public void DevKeySeal_OnUnix_CreatesA0600KeyFileInA0700Directory()
     {
         // Arrange
