@@ -779,7 +779,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 durationMs: null);
         }
 
-        return await V2StreamResponse.CompleteFailureAsync(httpContext, wrote, jsonOptions, ct);
+        return await V2StreamResponse.CompleteFailureAsync(httpContext, wrote, jsonOptions, ct, correlationId);
     }
     finally
     {

@@ -47,6 +47,100 @@ public sealed class StrategyPluginContractTests
     }
 
     [Fact]
+    public async Task StreamAsync_CompilerGeneratedClassIterator_YieldsEveryEvent()
+    {
+        var provider = FixtureProvider();
+
+        var types = new List<string>();
+        await foreach (var item in StrategyPlugins.StreamAsync(provider, "fixture", "https://example.test/iterator", CancellationToken.None))
+        {
+            types.Add(StrategyPlugins.EventType(item));
+        }
+
+        Assert.Equal(["chips", "playlist"], types);
+    }
+
+    [Fact]
+    public async Task StreamAsync_CompilerGeneratedStructIterator_YieldsBoxedEvents()
+    {
+        var provider = FixtureProvider();
+
+        var events = new List<object>();
+        await foreach (var item in StrategyPlugins.StreamAsync(provider, "fixture", "https://example.test/structs", CancellationToken.None))
+        {
+            events.Add(item);
+        }
+
+        Assert.Equal(["chips", "playlist"], events.Select(StrategyPlugins.EventType));
+        Assert.All(events, item => Assert.IsType<StrategyPluginFixtureSink.FixtureStructEvent>(item));
+    }
+
+    [Fact]
+    public async Task StreamAsync_WhenIteratorThrowsMidStream_SurfacesTheOriginalExceptionAndDisposes()
+    {
+        var provider = FixtureProvider();
+        var before = Volatile.Read(ref StrategyPluginFixtureSink.IteratorDisposals);
+
+        var seen = new List<string>();
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var item in StrategyPlugins.StreamAsync(provider, "fixture", "https://example.test/throws", CancellationToken.None))
+            {
+                seen.Add(StrategyPlugins.EventType(item));
+            }
+        });
+
+        Assert.Equal("fixture failed mid-iteration", error.Message);
+        Assert.Equal(["chips"], seen);
+        Assert.Equal(before + 1, Volatile.Read(ref StrategyPluginFixtureSink.IteratorDisposals));
+    }
+
+    [Fact]
+    public async Task StreamAsync_WhenCancelledMidStream_StopsAndDisposesTheIterator()
+    {
+        var provider = FixtureProvider();
+        var before = Volatile.Read(ref StrategyPluginFixtureSink.IteratorDisposals);
+        using var cts = new CancellationTokenSource();
+
+        var seen = new List<string>();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var item in StrategyPlugins.StreamAsync(provider, "fixture", "https://example.test/waits", cts.Token))
+            {
+                seen.Add(StrategyPlugins.EventType(item));
+                cts.Cancel();
+            }
+        });
+
+        Assert.Equal(["chips"], seen);
+        Assert.Equal(before + 1, Volatile.Read(ref StrategyPluginFixtureSink.IteratorDisposals));
+    }
+
+    [Fact]
+    public async Task StreamAsync_WhenPluginReturnsSomethingElse_NamesTheOperationAndType()
+    {
+        var provider = FixtureProvider();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in StrategyPlugins.StreamAsync(provider, "fixture", "https://example.test/not-enumerable", CancellationToken.None))
+            {
+            }
+        });
+
+        Assert.Contains("fixture StreamAsync", error.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(StrategyPluginFixtureSink.FixtureEvent), error.Message, StringComparison.Ordinal);
+        Assert.Contains("IAsyncEnumerable", error.Message, StringComparison.Ordinal);
+    }
+
+    private static IServiceProvider FixtureProvider()
+    {
+        StrategyPluginFixtureSink.Reset();
+        LoadFixture(operation: "fixture", beginParameterCount: 8);
+        return new ServiceCollection().BuildServiceProvider();
+    }
+
+    [Fact]
     public void Begin_WhenPluginArityDiffers_ThrowsBeforeInvoke()
     {
         LoadFixture(operation: "fixture-short", beginParameterCount: 3);
@@ -121,7 +215,7 @@ public sealed class StrategyPluginContractTests
             var stream = type.DefineMethod(
                 "StreamAsync",
                 MethodAttributes.Public | MethodAttributes.Static,
-                typeof(IAsyncEnumerable<object>),
+                typeof(object),
                 [typeof(IServiceProvider), typeof(string), typeof(CancellationToken)]);
             var streamIl = stream.GetILGenerator();
             streamIl.Emit(OpCodes.Ldarg_0);
@@ -187,13 +281,79 @@ public static class StrategyPluginFixtureSink
         return new Marker();
     }
 
-    public static IAsyncEnumerable<object> Stream(
+    public static int IteratorDisposals;
+
+    /// <summary>
+    /// Returns object on purpose: a real plugin's static return type is IAsyncEnumerable of its own event type.
+    /// The host only ever sees the runtime object, which for the iterator cases is the compiler-generated class.
+    /// </summary>
+    public static object Stream(
         IServiceProvider services,
         string pageUrl,
         CancellationToken cancellationToken)
     {
         StreamPages.Add(pageUrl);
-        return new OneShot("playlist");
+        return pageUrl switch
+        {
+            var url when url.EndsWith("/iterator", StringComparison.Ordinal) => ClassEvents(cancellationToken),
+            var url when url.EndsWith("/structs", StringComparison.Ordinal) => StructEvents(cancellationToken),
+            var url when url.EndsWith("/throws", StringComparison.Ordinal) => Throws(cancellationToken),
+            var url when url.EndsWith("/waits", StringComparison.Ordinal) => Waits(cancellationToken),
+            var url when url.EndsWith("/not-enumerable", StringComparison.Ordinal) => new FixtureEvent("nope"),
+            _ => new OneShot("playlist")
+        };
+    }
+
+    public sealed record FixtureEvent(string Type);
+
+    public readonly record struct FixtureStructEvent(string Type, int Sequence);
+
+    // Real compiler-generated async iterators: the generated classes implement
+    // GetAsyncEnumerator, MoveNextAsync and Current as private explicit members.
+    private static async IAsyncEnumerable<FixtureEvent> ClassEvents(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        yield return new FixtureEvent("chips");
+        await Task.Yield();
+        yield return new FixtureEvent("playlist");
+    }
+
+    private static async IAsyncEnumerable<FixtureStructEvent> StructEvents(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        yield return new FixtureStructEvent("chips", 1);
+        await Task.Yield();
+        yield return new FixtureStructEvent("playlist", 2);
+    }
+
+    private static async IAsyncEnumerable<FixtureEvent> Throws(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        try
+        {
+            yield return new FixtureEvent("chips");
+            await Task.Yield();
+            throw new InvalidOperationException("fixture failed mid-iteration");
+        }
+        finally
+        {
+            Interlocked.Increment(ref IteratorDisposals);
+        }
+    }
+
+    private static async IAsyncEnumerable<FixtureEvent> Waits(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        try
+        {
+            yield return new FixtureEvent("chips");
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            yield return new FixtureEvent("never");
+        }
+        finally
+        {
+            Interlocked.Increment(ref IteratorDisposals);
+        }
     }
 
     private sealed class OneShot(string value) : IAsyncEnumerable<object>
