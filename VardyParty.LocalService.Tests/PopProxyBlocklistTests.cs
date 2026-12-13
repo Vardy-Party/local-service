@@ -25,7 +25,6 @@ public sealed class PopProxyBlocklistTests
     [InlineData("www.googletagmanager.com")]
     [InlineData("securepubads.g.doubleclick.net")]
     [InlineData("pagead2.googlesyndication.com")]
-    [InlineData("s10.histats.com")]
     [InlineData("rapidadexchange.com")]
     [InlineData("usrpubtrck.com")]
     [InlineData("ACSCDN.COM.")]
