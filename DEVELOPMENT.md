@@ -21,27 +21,31 @@ dotnet restore VardyParty.LocalService.slnx
 
 The projects in `VardyParty.LocalService.slnx` restore from nuget.org. The host does not `PackageReference` plugins. A release copies those plugin DLLs next to the host from the versions in [packaging/plugins.json](packaging/plugins.json).
 
-#### Local NuGet.config for probes
+#### Running the consoles locally (with locally packed Strategies)
 
-Probe projects that are not in the solution still pin plugin packages (`VardyParty.LocalService.V1.Scrape` and similar). Those pins must be versions already on the GitHub Packages feed. To restore one of those projects, authenticate that feed (`github-vardy-party` in `NuGet.config`) or add a local feed:
+The consoles live in this repo; the scraping code they call lives in [Vardy-Party/Strategies](https://github.com/Vardy-Party/Strategies) and arrives only as NuGet packages. No console references Strategies or Client source, so there is no sibling-checkout coupling.
 
-```xml
-<?xml version="1.0" encoding="utf-8"?>
-<configuration>
-  <packageSources>
-    <clear />
-    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
-    <add key="local-plugins" value="./local-nuget" />
-    <add key="github-vardy-party" value="https://nuget.pkg.github.com/Vardy-Party/index.json" />
-  </packageSources>
-</configuration>
-```
+| Console | Needs plugin packages | What it is for |
+| --- | --- | --- |
+| `VardyParty.LocalService.StreamProbe` | yes (`V1.Scrape`, `V2.Scrape`) | In-process probe: `--v1` page URLs, `--v2` match page chips, playlist health, optional `--play <ffmpeg>` decode, optional own WireGuard tunnel (`--vpn-conf` + `--wireproxy`). Opt-in build. |
+| `VardyParty.LocalService.PlayClientProbe` | yes (`V1.Scrape`) | Calls a running service's `GET /play` or `POST /v2` over HTTP and probes the returned playlist with and without the soak headers. Not in the solution. |
+| `VardyParty.LocalService.MpClientProbe` | no | Calls a running service's `POST /v2` the way the Client does (NDJSON) and prints each line with timings. |
+| `VardyParty.LocalService.TestClient` | no | LAN discovery check (UDP probe, `/health`). |
+
+The default solution build and CI never restore plugin packages: `StreamProbe` compiles to an empty library unless you pass `-p:BuildStreamProbe=true`, and `PlayClientProbe` is not in the solution.
+
+To run against Strategies packs you built locally, pack Strategies into a folder (`dotnet pack -c Release -o <dir>` in the Strategies checkout; give the packs a prerelease version such as `0.1.24-local.1`), then point the probe at that folder and version. The folder is a restore source only; nothing is committed:
 
 ```powershell
-dotnet restore VardyParty.LocalService.MpHttpProbe/VardyParty.LocalService.MpHttpProbe.csproj --configfile NuGet.local.config
+dotnet run -p:BuildStreamProbe=true `
+  -p:RestoreAdditionalProjectSources=<dir-with-nupkgs> `
+  -p:V1ScrapeVersion=0.1.24-local.1 -p:V2ScrapeVersion=0.1.35-local.1 `
+  --project VardyParty.LocalService.StreamProbe -- --v1 https://www.example.test/live/page.html
 ```
 
-The previous host instructions for an **Update Strategies packages** workflow no longer apply. This host does not take those package references. Before you commit a probe csproj, revert any pin that points at a local-only version.
+Without the two version properties the pins in `packaging/plugins.json` are used, restored from the `github-vardy-party` feed (authenticate it as in `NuGet.config`). `--v2` needs system Chrome. For `--vpn-conf <wg.conf>` supply your own `--wireproxy <exe>`; use a second WireGuard profile, never the one the Client uses, and do not commit or paste profiles. Output goes through a redactor, but review it before pasting it anywhere. Build with `-c Debug` while a source LocalService is running, so its binaries are not replaced.
+
+Alternatively keep a git-ignored `NuGet.local.config` with an extra source for the folder and pass `--configfile NuGet.local.config` to `dotnet restore`.
 
 ### 2. Build
 
