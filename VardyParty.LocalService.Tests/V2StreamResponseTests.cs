@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using VardyParty.LocalService.Compute;
 
 namespace VardyParty.LocalService.Tests;
@@ -16,7 +17,7 @@ public sealed class V2StreamResponseTests
         var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
         // Act
-        var result = await V2StreamResponse.CompleteFailureAsync(http, wrote: false, jsonOptions, CancellationToken.None);
+        var result = await V2StreamResponse.CompleteFailureAsync(http, wrote: false, jsonOptions, CancellationToken.None, "abc123");
 
         // Assert
         Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
@@ -34,9 +35,10 @@ public sealed class V2StreamResponseTests
 
         // Act
         var result = await V2StreamResponse.CompleteFailureAsync(http, wrote: false, jsonOptions, CancellationToken.None, "abc123");
-        var value = result.GetType().GetProperty("Value")?.GetValue(result);
-        Assert.NotNull(value);
-        var body = JsonSerializer.Serialize(value, jsonOptions);
+        http.RequestServices = new ServiceCollection().AddLogging().BuildServiceProvider();
+        await result.ExecuteAsync(http);
+        http.Response.Body.Position = 0;
+        var body = await new StreamReader(http.Response.Body, Encoding.UTF8).ReadToEndAsync();
 
         // Assert
         using var json = JsonDocument.Parse(body);
@@ -72,7 +74,7 @@ public sealed class V2StreamResponseTests
         await http.Response.WriteAsync("""{"type":"chips"}""" + "\n");
 
         // Act
-        var result = await V2StreamResponse.CompleteFailureAsync(http, wrote: true, jsonOptions, CancellationToken.None);
+        var result = await V2StreamResponse.CompleteFailureAsync(http, wrote: true, jsonOptions, CancellationToken.None, "abc123");
 
         // Assert
         Assert.False(result is IStatusCodeHttpResult { StatusCode: StatusCodes.Status500InternalServerError });
@@ -81,5 +83,48 @@ public sealed class V2StreamResponseTests
         Assert.Contains("chips", body, StringComparison.Ordinal);
         Assert.Contains("\"type\":\"error\"", body, StringComparison.Ordinal);
         Assert.Contains('\n', body);
+    }
+
+    [Fact]
+    public void FailureJson_CarriesTheErrorAndTheCorrelationId()
+    {
+        // Act
+        using var json = JsonDocument.Parse(V2StreamResponse.FailureJson("relay-7"));
+
+        // Assert
+        Assert.Equal(V2StreamResponse.ExecutionFailed, json.RootElement.GetProperty("error").GetString());
+        Assert.Equal("relay-7", json.RootElement.GetProperty("correlationId").GetString());
+    }
+
+    [Theory]
+    [InlineData("abc123", "abc123")]
+    [InlineData("  req-1.a:b_c  ", "req-1.a:b_c")]
+    [InlineData("a b<c>\r\n\"d\"", "abcd")]
+    public void NormalizeCorrelationId_KeepsOnlyTheAllowedCharacters(string raw, string expected)
+    {
+        Assert.Equal(expected, V2StreamResponse.NormalizeCorrelationId(raw));
+    }
+
+    [Fact]
+    public void NormalizeCorrelationId_CutsAtTheMaximumLength()
+    {
+        var value = V2StreamResponse.NormalizeCorrelationId(new string('a', 500));
+
+        Assert.Equal(V2StreamResponse.MaxCorrelationIdLength, value.Length);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("<>!!")]
+    public void NormalizeCorrelationId_WhenMissingOrUnusable_GeneratesAFreshId(string? raw)
+    {
+        var first = V2StreamResponse.NormalizeCorrelationId(raw);
+        var second = V2StreamResponse.NormalizeCorrelationId(raw);
+
+        Assert.Equal(12, first.Length);
+        Assert.NotEqual("-", first);
+        Assert.NotEqual(first, second);
     }
 }

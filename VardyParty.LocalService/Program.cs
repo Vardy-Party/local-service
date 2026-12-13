@@ -596,7 +596,7 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
             httpStatus: StatusCodes.Status500InternalServerError,
             durationMs: null);
 
-        return Results.Json(new { error = "play execution failed" },
+        return Results.Json(new { error = "play execution failed", correlationId },
             statusCode: StatusCodes.Status500InternalServerError);
     }
     finally
@@ -1159,11 +1159,8 @@ static void ConfigureWindowsHost(WebApplicationBuilder builder)
     builder.Logging.AddFilter<EventLogLoggerProvider>("Microsoft.AspNetCore.Http.Result", LogLevel.None);
 }
 
-static string CorrelationId(HttpRequest request)
-{
-    var value = request.Headers["X-Correlation-Id"].ToString().Trim();
-    return value.Length == 0 ? "-" : value;
-}
+static string CorrelationId(HttpRequest request) =>
+    V2StreamResponse.NormalizeCorrelationId(request.Headers["X-Correlation-Id"].ToString());
 
 // Proof the browser's VPN path leaves through the VPN: an IP echo through the same proxy,
 // compared with this host's direct egress (logged; a match fails closed).

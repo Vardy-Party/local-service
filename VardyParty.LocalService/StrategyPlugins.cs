@@ -48,7 +48,10 @@ internal static class StrategyPlugins
 
         foreach (var entry in Entries())
         {
-            entry.GetMethod("Register")?.Invoke(null, [services, configuration]);
+            if (entry.GetMethod("Register") is { } register)
+            {
+                Call(register, [services, configuration]);
+            }
         }
     }
 
@@ -62,7 +65,8 @@ internal static class StrategyPlugins
                 continue;
             }
 
-            return entry.GetMethod("GetPlugin")?.Invoke(null, [services]);
+            var getPlugin = entry.GetMethod("GetPlugin");
+            return getPlugin is null ? null : Call(getPlugin, [services]);
         }
 
         return null;
@@ -101,7 +105,7 @@ internal static class StrategyPlugins
                 proxy is null ? null : PhonePathBudget.WarmPlaylistWait,
                 proxy is null ? null : PhonePathBudget.WarmSegmentWait
             };
-            return begin.Invoke(null, args) as IDisposable ?? EmptyBegin.Instance;
+            return Call(begin, args) as IDisposable ?? EmptyBegin.Instance;
         }
 
         return EmptyBegin.Instance;
@@ -145,7 +149,7 @@ internal static class StrategyPlugins
                 continue;
             }
 
-            await InvokePending(method.Invoke(null, [services, template]));
+            await InvokePending(Call(method, [services, template]));
         }
     }
 
@@ -159,7 +163,7 @@ internal static class StrategyPlugins
                 continue;
             }
 
-            await InvokePending(method.Invoke(null, [services]));
+            await InvokePending(Call(method, [services]));
         }
     }
 
@@ -184,6 +188,7 @@ internal static class StrategyPlugins
     /// <summary>
     /// <see cref="MethodBase.Invoke(object?, object?[]?)"/> wraps whatever the plugin throws in a
     /// <see cref="TargetInvocationException"/>; rethrow the real exception so logs show it.
+    /// Every static call into a plugin goes through here.
     /// </summary>
     private static object? Call(MethodInfo method, object?[] args)
     {
@@ -204,9 +209,13 @@ internal static class StrategyPlugins
             ?? throw new InvalidOperationException(
                 $"Plugin method {method.DeclaringType?.FullName}.{method.Name} did not return a Task.");
         await task.ConfigureAwait(false);
-        var result = task.GetType().GetProperty("Result")
-            ?? throw new InvalidOperationException(
+        var result = task.GetType().GetProperty("Result");
+        if (result is null || result.PropertyType.FullName == "System.Threading.Tasks.VoidTaskResult")
+        {
+            throw new InvalidOperationException(
                 $"Plugin method {method.DeclaringType?.FullName}.{method.Name} returned {task.GetType().FullName}, which has no Result.");
+        }
+
         return result.GetValue(task)
             ?? throw new InvalidOperationException(
                 $"Plugin method {method.DeclaringType?.FullName}.{method.Name} returned a null result.");
@@ -234,38 +243,52 @@ internal static class StrategyPlugins
     /// never by member name: a compiler-generated <c>async IAsyncEnumerable&lt;T&gt;</c> iterator implements
     /// <c>GetAsyncEnumerator</c>, <c>MoveNextAsync</c> and <c>Current</c> as private explicit members that
     /// by-name reflection cannot see.
+    /// Unlike an iterator method, this validates eagerly: a null or non-enumerable plugin return throws from
+    /// <see cref="StreamAsync"/> itself, before the first <c>MoveNextAsync</c>. The value-type path relies on
+    /// runtime code generation (<c>MakeGenericMethod</c>), so it is not trim or NativeAOT safe.
     /// </summary>
     private static IAsyncEnumerable<object> Enumerate(
         object enumerable,
         CancellationToken cancellationToken,
         string operation)
     {
+        var type = enumerable.GetType();
+        var contracts = type.GetInterfaces()
+            .Where(candidate => candidate.IsGenericType && candidate.GetGenericTypeDefinition() == typeof(IAsyncEnumerable<>))
+            .ToArray();
+        if (contracts.Length == 0)
+        {
+            throw new InvalidOperationException(
+                $"Plugin {operation} StreamAsync returned {type.FullName}, which does not implement IAsyncEnumerable<T>.");
+        }
+
+        if (contracts.Length > 1)
+        {
+            throw new InvalidOperationException(
+                $"Plugin {operation} StreamAsync returned {type.FullName}, which implements IAsyncEnumerable<T> more than once.");
+        }
+
         if (enumerable is IAsyncEnumerable<object> boxed)
         {
             // Covariance covers every reference-type element.
-            return Box(boxed, cancellationToken);
+            return Box(boxed, operation, cancellationToken);
         }
 
-        var type = enumerable.GetType();
-        var contract = type.GetInterfaces().FirstOrDefault(candidate =>
-            candidate.IsGenericType && candidate.GetGenericTypeDefinition() == typeof(IAsyncEnumerable<>))
-            ?? throw new InvalidOperationException(
-                $"Plugin {operation} StreamAsync returned {type.FullName}, which does not implement IAsyncEnumerable<T>.");
-        return (IAsyncEnumerable<object>)(BoxMethod.MakeGenericMethod(contract.GetGenericArguments()[0])
-            .Invoke(null, [enumerable, cancellationToken])
+        return (IAsyncEnumerable<object>)(Call(BoxMethod.MakeGenericMethod(contracts[0].GetGenericArguments()[0]), [enumerable, operation, cancellationToken])
             ?? throw new InvalidOperationException(
                 $"Plugin {operation} StreamAsync returned {type.FullName}, which could not be adapted to IAsyncEnumerable<object>."));
     }
 
     private static async IAsyncEnumerable<object> Box<T>(
         IAsyncEnumerable<T> source,
+        string operation,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
         await foreach (var item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             yield return item
                 ?? throw new InvalidOperationException(
-                    $"Plugin stream {typeof(T).FullName} yielded a null event.");
+                    $"Plugin {operation} StreamAsync yielded a null event.");
         }
     }
 
@@ -276,10 +299,20 @@ internal static class StrategyPlugins
     public static long? TimingsTotal(object value)
     {
         var timings = Get(value, "Timings");
-        return timings is null ? null : Get(timings, "Total") as long?;
+        if (timings is null)
+        {
+            return null;
+        }
+
+        return Get(timings, "Total") as long?
+            ?? throw new InvalidOperationException(
+                $"Plugin result {timings.GetType().FullName} must expose a long Total property.");
     }
 
-    public static string EventType(object value) => Get(value, "Type") as string ?? "";
+    public static string EventType(object value) =>
+        Get(value, "Type") as string
+        ?? throw new InvalidOperationException(
+            $"Plugin event {value.GetType().FullName} must expose a string Type property.");
 
     public static int? EventStatus(object value) => Get(value, "StatusCode") as int?;
 
