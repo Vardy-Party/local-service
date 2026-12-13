@@ -1,6 +1,6 @@
 name: vardyparty-local-service
 base: core22
-version: "1.1.33"
+version: "1.1.34"
 summary: VardyParty Local Service
 license: Proprietary
 description: |
