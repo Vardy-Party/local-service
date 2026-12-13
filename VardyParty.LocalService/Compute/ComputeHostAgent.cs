@@ -535,7 +535,7 @@ public sealed class ComputeHostAgent(
         {
             logger.LogWarning(ex, "Compute relay {CorrelationId} call failed", cid);
             await ReportAsync(socket, cid, "error", ex.Message, CancellationToken.None).ConfigureAwait(false);
-            await SendTextAsync(socket, new { t = "rpc-result", id, cid, method, path, status = 500, body = """{"error":"mp play execution failed"}""" }, CancellationToken.None)
+            await SendTextAsync(socket, new { t = "rpc-result", id, cid, method, path, status = 500, body = V2StreamResponse.FailureJson(cid) }, CancellationToken.None)
                 .ConfigureAwait(false);
         }
         finally
