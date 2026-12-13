@@ -18,7 +18,7 @@ public sealed class StreamViewerAuthorizationTests
         string? claimNamespace = null,
         string? roleClaimType = null) => new()
     {
-        Domain = "example.auth0.com",
+        Domain = "idp.example.invalid",
         Audience = "https://api.example",
         ClaimNamespace = claimNamespace ?? "",
         RequiredRoleClaimType = roleClaimType ?? "",
@@ -127,13 +127,13 @@ public sealed class ResolveAuth0SettingsTests : IDisposable
     [Fact]
     public void EmptyConfig_ReadsWorkerDomainAndAudience()
     {
-        Environment.SetEnvironmentVariable("AUTH0_DOMAIN", "https://packaging.auth0.com/");
+        Environment.SetEnvironmentVariable("AUTH0_DOMAIN", "https://packaging.example.invalid/");
         Environment.SetEnvironmentVariable("AUTH0_AUDIENCE", "https://api.packaging.test");
 
         var settings = LocalServiceAuthExtensions.ResolveAuth0Settings(EmptyConfig());
 
-        Assert.Equal("https://packaging.auth0.com/", settings.Domain);
-        Assert.Equal("packaging.auth0.com", settings.NormalizedDomain);
+        Assert.Equal("https://packaging.example.invalid/", settings.Domain);
+        Assert.Equal("packaging.example.invalid", settings.NormalizedDomain);
         Assert.Equal("https://api.packaging.test", settings.Audience);
         Assert.True(settings.IsConfigured);
     }
@@ -209,7 +209,7 @@ public sealed class ResolveAuth0SettingsTests : IDisposable
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Auth0:Domain"] = "configured.auth0.com",
+                ["Auth0:Domain"] = "configured.example.invalid",
                 ["Auth0:Audience"] = "https://api.configured",
                 ["Auth0:RequiredPermission"] = "read:from-config",
                 ["Auth0:RequiredRole"] = "config-role"
@@ -220,7 +220,7 @@ public sealed class ResolveAuth0SettingsTests : IDisposable
 
         Assert.Equal("read:from-env", settings.RequiredPermission);
         Assert.Equal("config-role", settings.RequiredRole);
-        Assert.Equal("configured.auth0.com", settings.Domain);
+        Assert.Equal("configured.example.invalid", settings.Domain);
     }
 
     [Fact]
@@ -231,7 +231,7 @@ public sealed class ResolveAuth0SettingsTests : IDisposable
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Auth0:Domain"] = "configured.auth0.com",
+                ["Auth0:Domain"] = "configured.example.invalid",
                 ["Auth0:Audience"] = "https://api.configured",
                 ["Auth0:RequiredRole"] = "config-role"
             })
@@ -259,9 +259,9 @@ public sealed class ResolveAuth0SettingsTests : IDisposable
 public sealed class Auth0SettingsNormalizationTests
 {
     [Theory]
-    [InlineData("tenant.auth0.com", "tenant.auth0.com")]
-    [InlineData("https://tenant.auth0.com/", "tenant.auth0.com")]
-    [InlineData("https://Tenant.Auth0.Com/", "tenant.auth0.com")]
+    [InlineData("tenant.example.invalid", "tenant.example.invalid")]
+    [InlineData("https://tenant.example.invalid/", "tenant.example.invalid")]
+    [InlineData("https://Tenant.Example.Invalid/", "tenant.example.invalid")]
     public void NormalizedDomain_StripsHttpsSlashAndLowercases(string domain, string expected)
     {
         var settings = new Auth0Settings { Domain = domain, Audience = "https://api.example" };
@@ -271,10 +271,10 @@ public sealed class Auth0SettingsNormalizationTests
     }
 
     [Theory]
-    [InlineData("http://tenant.auth0.com")]
-    [InlineData("https://tenant.auth0.com/path")]
-    [InlineData("tenant.auth0.com:443")]
-    [InlineData("user@tenant.auth0.com")]
+    [InlineData("http://tenant.example.invalid")]
+    [InlineData("https://tenant.example.invalid/path")]
+    [InlineData("tenant.example.invalid:443")]
+    [InlineData("user@tenant.example.invalid")]
     [InlineData("*")]
     public void NormalizedDomain_RejectsInvalidHosts(string domain)
     {
@@ -340,7 +340,7 @@ public sealed class LocalServiceAuthRequiredWebApplicationFactory : WebApplicati
         builder.UseEnvironment("Testing");
         builder.UseSolutionRelativeContentRoot("VardyParty.LocalService");
         builder.UseSetting("Testing:BypassAuth", "false");
-        builder.UseSetting("Auth0:Domain", "example.auth0.com");
+        builder.UseSetting("Auth0:Domain", "idp.example.invalid");
         builder.UseSetting("Auth0:Audience", "https://api.example.test");
         builder.UseSetting("Auth0:RequiredRole", "stream-viewer");
         builder.UseSetting("Auth0:RequiredPermission", "read:streams");
@@ -420,7 +420,7 @@ public sealed class LoopbackAuthBypassWebApplicationFactory(IPAddress defaultRem
         builder.UseEnvironment("Testing");
         builder.UseSolutionRelativeContentRoot("VardyParty.LocalService");
         builder.UseSetting("Testing:BypassAuth", "false");
-        builder.UseSetting("Auth0:Domain", "example.auth0.com");
+        builder.UseSetting("Auth0:Domain", "idp.example.invalid");
         builder.UseSetting("Auth0:Audience", "https://api.example.test");
         builder.UseSetting("Auth0:RequiredRole", "stream-viewer");
         builder.UseSetting("Auth0:RequiredPermission", "read:streams");

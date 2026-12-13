@@ -49,7 +49,8 @@ public static class LocalServiceAuthExtensions
         this IServiceCollection services,
         IHostEnvironment environment,
         IConfiguration configuration,
-        Auth0Settings settings)
+        Auth0Settings settings,
+        bool allowOfflineSigningKeys = false)
     {
         services.AddSingleton(settings);
 
@@ -80,7 +81,10 @@ public static class LocalServiceAuthExtensions
                     "(appsettings, user-secrets, Auth0__Domain/Auth0__Audience, or AUTH0_DOMAIN/AUTH0_AUDIENCE).");
             }
 
-            ConfigureJwtBearer(services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme), settings);
+            var offlineKeys = allowOfflineSigningKeys
+                ? OfflineSigningKeys.Load(configuration[OfflineSigningKeys.ConfigurationKey])
+                : null;
+            ConfigureJwtBearer(services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme), settings, offlineKeys);
         }
 
         services.AddAuthorization(options =>
@@ -139,7 +143,7 @@ public static class LocalServiceAuthExtensions
         }
     }
 
-    private static void ConfigureJwtBearer(AuthenticationBuilder auth, Auth0Settings settings)
+    private static void ConfigureJwtBearer(AuthenticationBuilder auth, Auth0Settings settings, IReadOnlyList<SecurityKey>? offlineKeys = null)
     {
         auth.AddJwtBearer(options =>
         {
@@ -158,6 +162,21 @@ public static class LocalServiceAuthExtensions
                 NameClaimType = ClaimTypes.NameIdentifier,
                 RoleClaimType = "roles"
             };
+            if (offlineKeys is not null)
+            {
+                // Isolated hosts only (Testing or conformance): the issuer's signing keys come
+                // from a local JWKS file instead of the issuer's metadata. Same validation rules.
+                options.Configuration = new Microsoft.IdentityModel.Protocols.OpenIdConnect.OpenIdConnectConfiguration
+                {
+                    Issuer = settings.Authority
+                };
+                foreach (var key in offlineKeys)
+                {
+                    options.Configuration.SigningKeys.Add(key);
+                }
+
+                options.TokenValidationParameters.IssuerSigningKeys = offlineKeys;
+            }
             options.Events = new JwtBearerEvents
             {
                 OnAuthenticationFailed = context =>

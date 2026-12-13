@@ -72,6 +72,24 @@ Or invoke `dotnet` directly:
 dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj --no-launch-profile
 ```
 
+##### VPN when running from source
+
+The VPN profile store is sealed to the service account (Network Service / LocalSystem on Windows, user `vardyparty` on Linux and macOS), so a source run as your own user refuses every `/vpn` profile call with a named 403 ("Run it as the installed service"). That seal is deliberate and is not weakened. To test VPN-gated `/play` and `/v2` resolving, the egress guard and VPN-routed fetches from source, opt in to the developer profile:
+
+```powershell
+$env:Vpn__DevUserProfile = 'true'   # or Vpn:DevUserProfile=true in appsettings.Local.json
+pwsh ./scripts/run-from-source.ps1
+```
+
+- Off by default. A test scans every file git tracks (`git ls-files`; a plain file walk only when git is unavailable) and fails if any names the key (`Vpn:DevUserProfile`, `Vpn__DevUserProfile`, or a JSON, YAML or XML entry), so no shipped appsettings, launch settings, example file, MSIX manifest, snap, installer or CI file sets it, and a hard-coded assignment in `Program.cs` is caught too. Files are decoded by byte order mark (UTF-8, UTF-16, UTF-32). `bin`, `obj`, `.git` and `node_modules` are skipped at any depth; `docs`, `artifacts` and `browsers` (downloaded Playwright binaries) only at the repository root; `*.md` and the source files that define or describe the key are skipped. Your own git-ignored `appsettings.Local.json` and shell environment are not tracked, so they are not scanned: setting the key there is the documented opt-in and does not fail `dotnet test`.
+- The profile and its key live in a separate user-owned store, never the service store: `%LOCALAPPDATA%\VardyParty.LocalService.Dev\vpn-profile.dat` on Windows, `$XDG_DATA_HOME` or `~/.local/share/vardyparty-local-service-dev/vpn-profile.dat` on Linux and macOS. `Vpn:ProfilePath` overrides it, except a path that resolves to the service profile or anywhere under its directory, which is ignored with a warning in favour of the dev default. The comparison canonicalises both sides first, so `..`, a `\\?\` prefix, 8.3 short names, junctions and symbolic links (such as macOS `/var` -> `/private/var`) are all caught; any UNC root and any device-prefixed name that is not a drive path is refused; case is ignored on Windows and macOS. The profile is AES-GCM encrypted, but the key beside it (DPAPI current-user on Windows, a 0600 file elsewhere) is usable by your own account, so it is not sealed against other processes you run. Do not use it on a shared machine.
+- The `vpn` capability is advertised and `/vpn` calls work as for the service. Startup logs one warning (`VPN dev profile mode: ...`) with the store path only, never the key or the profile.
+- The real service account ignores the switch (it logs a warning and keeps the sealed store), so setting it by mistake on an installed service changes nothing.
+- Without the switch, a source run answers `/vpn` profile calls with a 403 whose text names `Vpn:DevUserProfile` (`Vpn__DevUserProfile`) as the source-run option; that is the cue to enable it.
+- In dev mode the Client uploads its VPN profile to this dev store, so the profile is whatever the Client last uploaded. Set the key before the run starts; it is read at startup.
+- Only one LocalService runs at a time: stop the installed service before a source run.
+- Never write a profile, config or key into docs, logs, issues or commits.
+
 #### As a Windows Service
 
 ##### Debug build (for local development)
@@ -405,7 +423,7 @@ This yaml is only the template for `build-local-release.ps1`. M3U8-resolver's `r
 5. **Test from a client on LAN:**
    - On your Android TV, phone, or another PC on the network
    - Open the VardyParty app and check for service discovery
-   - Or manually test: `curl http://192.168.x.x:5019/health` (replace with your PC's IP)
+   - Or manually test: `curl -k https://192.168.x.x:5020/health` (replace with your PC's IP; `-k` because the certificate is self-signed and Clients pin it instead of using a chain; the HTTP listener on 5019 is deprecated, see `docs/LOCALSERVICE_TLS.md`)
 
 **Manual Firewall Rule Creation (if installer fails):**
    ```powershell
@@ -449,14 +467,14 @@ This repo does not build installers. CI is [ci.yml](.github/workflows/ci.yml). H
 **Stored in:** `<Version>` in `VardyParty.LocalService/VardyParty.LocalService.csproj` (kept in sync with `snap/snapcraft.yaml`).
 The Runtime NuGet version is that value. This repo does **not** cut GitHub Releases and does **not** own the bump decision.
 
-**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / plugin pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages. A hand bump here is allowed only to republish the host when an M3U8-resolver release needs a version tag that is already taken or has no Runtime package; `packaging/RUNTIME_CHANGELOG.md` records which versions were bumped that way, and M3U8-resolver's next patch bump starts from the `<Version>` in `VardyParty.LocalService.csproj`.
+**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / plugin pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages. A hand bump here is allowed only to republish the host when an M3U8-resolver release needs a version tag that is already taken or has no Runtime package; `packaging/RUNTIME_CHANGELOG.md` records which versions were bumped that way, and M3U8-resolver's next patch bump starts from the `<Version>` in `VardyParty.LocalService.csproj`. 1.1.34 is such a hand bump: it publishes the Mullvad VPN host (see `packaging/RUNTIME_CHANGELOG.md`), which 1.1.33 does not contain.
 
 When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets** pushes the new host packages (`--skip-duplicate`, so an unchanged version will not overwrite an existing feed entry).
 
 > **Caution:** Do not put the bracketed skip-ci token in PR titles, PR bodies, or squash/merge commit messages. If that token appears in any commit message on a push, GitHub skips **all** Actions for the push.
 
 
-`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.1 targets `net11.0` and `netstandard2.1`. The public local-service repository does not push that package; the workflow only pushes when it runs as `Vardy-Party/M3U8-resolver`.
+`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.2 targets `net11.0` and `netstandard2.1`. The public local-service repository does not push that package; the workflow only pushes when it runs as `Vardy-Party/M3U8-resolver`.
 
 **One-time setup**
 

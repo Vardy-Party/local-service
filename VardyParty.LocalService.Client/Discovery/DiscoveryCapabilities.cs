@@ -30,7 +30,13 @@ public static class DiscoveryCapabilities
     /// </summary>
     public const string ScrapeHealth = "scrape.health";
 
-    public static readonly string[] All = [PlayStreamQuery, Mp, V2Chrome, ComputeHost, ScrapeHealth];
+    /// <summary>
+    /// Local service can store a sealed WireGuard profile and proxy
+    /// <c>/play</c>/<c>/v2</c> through a Client VPN tunnel (<c>/vpn/*</c>).
+    /// </summary>
+    public const string Vpn = "vpn";
+
+    public static readonly string[] All = [PlayStreamQuery, Mp, V2Chrome, ComputeHost, ScrapeHealth, Vpn];
 
     public static bool SupportsPlayStreamQuery(IEnumerable<string>? capabilities) =>
         Has(capabilities, PlayStreamQuery);
@@ -43,6 +49,9 @@ public static class DiscoveryCapabilities
 
     public static bool SupportsScrapeHealth(IEnumerable<string>? capabilities) =>
         Has(capabilities, ScrapeHealth);
+
+    public static bool SupportsVpn(IEnumerable<string>? capabilities) =>
+        Has(capabilities, Vpn);
 
     /// <summary>
     /// True when the service advertises <c>v2</c> (or legacy <c>mp</c> / <c>madplay</c>).
