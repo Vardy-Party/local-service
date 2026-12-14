@@ -130,12 +130,14 @@ jobs:
   #
   # Hosted macOS runners are scarce: a job can sit in the queue until GitHub
   # cancels it after 15 minutes, which blocked PR #10 and #6 although nothing was
-  # wrong with the code. Policy (enforced by the macos-build-gate job below):
-  #   - the macOS build/test RAN and FAILED  -> the gate fails (blocks the PR)
+  # wrong with the code. Policy: macOS is NOT released yet, so it is
+  # informational only and never blocks a PR:
+  #   - the macOS build/test RAN and FAILED  -> a ::warning:: annotation, the
+  #     workflow stays green
   #   - the job timed out / was cancelled in the runner queue, or was skipped
-  #     -> the gate passes (does not block the PR)
-  # continue-on-error keeps a failed or cancelled macOS job from turning the
-  # whole workflow run red by itself; the gate is the single place that decides.
+  #     -> nothing runs, so no annotation (the job itself still shows cancelled)
+  # continue-on-error keeps a failed macOS job from failing the workflow run.
+  # Remove it (and make the gate fail again) once macOS ships.
   # The steps are a copy of the build-and-test matrix job with publish_rid empty;
   # keep the two in sync. The check name is unchanged so existing references
   # to "Build + Test (macos-latest)" still match.
@@ -226,6 +228,11 @@ jobs:
             exit 1
           }
 
+      - name: Warn that macOS failures are informational
+        if: failure()
+        shell: bash
+        run: echo "::warning title=macOS build failed (non-blocking)::macOS is not released yet, so this failure is informational and does not block the PR."
+
       # Always runs once the job has started, so the gate can tell a real failure
       # from a job that never ran. (Job-level continue-on-error can report the
       # job as success to needs.*.result, so the gate also reads this output.)
@@ -237,10 +244,10 @@ jobs:
           JOB_STATUS: ${{ job.status }}
         run: echo "status=${JOB_STATUS}" >> "$GITHUB_OUTPUT"
 
-  # Gate for the macOS job. Add "macOS build gate" (not "Build + Test
-  # (macos-latest)") to the required status checks in repo settings
-  # (Settings > Branches / Rulesets) so a real macOS failure blocks the PR
-  # while a runner-queue timeout or cancellation does not.
+  # Gate for the macOS job. Currently warn-only: macOS is not released, so a
+  # real macOS failure surfaces as a warning annotation and the gate passes.
+  # To make macOS blocking again, change the warning below back to an error
+  # plus exit 1, and require "macOS build gate" in the repo settings.
   macos-build-gate:
     name: macOS build gate
     if: always()
@@ -256,10 +263,10 @@ jobs:
         run: |
           echo "build-and-test-macos result='${NEEDS_RESULT}' recorded status='${JOB_STATUS}'"
           if [ "${NEEDS_RESULT}" = "failure" ] || [ "${JOB_STATUS}" = "failure" ]; then
-            echo "::error::macOS build or tests failed."
-            exit 1
+            echo "::warning title=macOS build failed (non-blocking)::macOS is not released yet, so this failure is informational and does not block the PR."
+            exit 0
           fi
-          # success, cancelled (queue timeout), skipped: do not block the PR.
+          # success, cancelled (queue timeout), skipped: nothing to report.
           echo "macOS job did not fail (success, cancelled in the runner queue, or skipped)."
 
   # Pester tests for .github/scripts (Runtime NuGet pack helpers and leftover
