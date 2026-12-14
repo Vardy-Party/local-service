@@ -257,6 +257,95 @@ Describe 'A publish with no plugin packages' {
     }
 }
 
+Describe 'The Playwright driver stays in the runtime nupkg' {
+    BeforeAll {
+        function New-PlaywrightPublishDir {
+            param([Parameter(Mandatory)][string]$Dir, [string]$NodeFolder = 'linux-x64')
+            New-MinimalPublishDir -Dir $Dir -Version '1.2.1'
+            $node = Join-Path $Dir ".playwright/node/$NodeFolder"
+            New-Item -ItemType Directory -Force -Path $node | Out-Null
+            New-Item -ItemType Directory -Force -Path (Join-Path $Dir '.playwright/package') | Out-Null
+            [IO.File]::WriteAllBytes((Join-Path $node 'node'), [byte[]](7, 7))
+            [IO.File]::WriteAllBytes((Join-Path $Dir '.playwright/package/cli.js'), [byte[]](6))
+        }
+
+        function Get-NupkgEntryNames {
+            param([Parameter(Mandatory)][string]$Nupkg)
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($Nupkg)
+            try { return @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }) }
+            finally { $zip.Dispose() }
+        }
+    }
+
+    It 'packs the dot-prefixed .playwright folder and restores it' {
+        # Arrange
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("host-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+        try {
+            New-PlaywrightPublishDir -Dir $dir
+
+            # Act
+            New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.linux-x64' -Version '1.2.1' -OutputPath $nupkg -RequirePlaywrightDriver
+            $names = Get-NupkgEntryNames -Nupkg $nupkg
+            $restored = Join-Path $dir 'restored'
+            Expand-RuntimeNupkg -Nupkg $nupkg -Destination $restored
+
+            # Assert
+            $names | Should -Contain 'tools/publish/.playwright/node/linux-x64/node'
+            $names | Should -Contain 'tools/publish/.playwright/package/cli.js'
+            Test-Path -LiteralPath (Join-Path $restored '.playwright/node/linux-x64/node') | Should -BeTrue
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'refuses to pack when the publish output has no Playwright driver' {
+        # Arrange
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("host-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+        try {
+            New-MinimalPublishDir -Dir $dir -Version '1.2.1'
+
+            # Act
+            $pack = { New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.linux-x64' -Version '1.2.1' -OutputPath $nupkg -RequirePlaywrightDriver }
+
+            # Assert
+            $pack | Should -Throw '*Playwright driver*'
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'fails the pack check when a publish file is not in the nupkg' {
+        # Arrange
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $nupkg = Join-Path ([IO.Path]::GetTempPath()) ("host-" + [guid]::NewGuid().ToString('n') + '.nupkg')
+        try {
+            New-PlaywrightPublishDir -Dir $dir
+            New-RuntimeNupkg -PublishDir $dir -PackageId 'VardyParty.LocalService.Runtime.linux-x64' -Version '1.2.1' -OutputPath $nupkg
+            [IO.File]::WriteAllBytes((Join-Path $dir '.playwright/late.txt'), [byte[]](1))
+
+            # Act
+            $check = { Assert-NupkgHasPublishFiles -Nupkg $nupkg -PublishDir $dir }
+
+            # Assert
+            $check | Should -Throw '*.playwright/late.txt*'
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            Remove-Item -LiteralPath $nupkg -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Describe 'Assert-LocalServiceDispatch' {
     It 'accepts a local-service Actions run URL and a 40-hex SHA' {
         $sha = 'a' * 40
