@@ -323,6 +323,75 @@ Describe 'The Playwright driver stays in the runtime nupkg' {
         }
     }
 
+    It 'names only <Missing> when <Case>' -ForEach @(
+        @{ Case = 'package/cli.js is the only missing file'; Remove = '.playwright/package/cli.js'; Missing = '.playwright/package/cli.js'; NotMissing = '.playwright/node/<platform>/node' }
+        @{ Case = 'the node binary is the only missing file'; Remove = '.playwright/node/linux-x64/node'; Missing = '.playwright/node/<platform>/node'; NotMissing = '.playwright/package/cli.js' }
+    ) {
+        # Arrange
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        try {
+            New-PlaywrightPublishDir -Dir $dir
+            Remove-Item -LiteralPath (Join-Path $dir $Remove) -Force
+
+            # Act
+            $message = try { Assert-PublishHasPlaywrightDriver -PublishDir $dir; '' } catch { $_.Exception.Message }
+
+            # Assert
+            $message | Should -BeLike "*$Missing*"
+            $message | Should -Not -BeLike "*$NotMissing*"
+        }
+        finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+    }
+
+    It 'accepts the <NodeFile> binary under <NodeFolder>' -ForEach @(
+        @{ NodeFolder = 'linux-x64'; NodeFile = 'node' }
+        @{ NodeFolder = 'linux-arm64'; NodeFile = 'node' }
+        @{ NodeFolder = 'win32_x64'; NodeFile = 'node.exe' }
+    ) {
+        # Arrange
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        try {
+            New-PlaywrightPublishDir -Dir $dir -NodeFolder $NodeFolder
+            if ($NodeFile -ne 'node') {
+                Rename-Item -LiteralPath (Join-Path $dir ".playwright/node/$NodeFolder/node") -NewName $NodeFile
+            }
+
+            # Act
+            $check = { Assert-PublishHasPlaywrightDriver -PublishDir $dir }
+
+            # Assert
+            $check | Should -Not -Throw
+        }
+        finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+    }
+
+    It 'removes and detects a plugin DLL inside a dot-prefixed folder' {
+        # Arrange
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        try {
+            New-FixtureDeps $dir | Out-Null
+            $hidden = Join-Path $dir '.sidecar/plugins'
+            New-Item -ItemType Directory -Force -Path $hidden | Out-Null
+            [IO.File]::WriteAllBytes((Join-Path $hidden 'VardyParty.LocalService.V1.dll'), [byte[]](9, 9))
+            [IO.File]::WriteAllBytes((Join-Path $hidden 'VardyParty.LocalService.V1.pdb'), [byte[]](8))
+
+            # Act
+            $detected = try { Assert-PublishHasNoPlugins -PublishDir $dir; '' } catch { $_.Exception.Message }
+            $removed = @(Remove-PluginAssemblies -PublishDir $dir)
+
+            # Assert
+            $detected | Should -BeLike '*.sidecar*VardyParty.LocalService.V1.dll*'
+            $removed | Should -Contain 'VardyParty.LocalService.V1.dll'
+            Test-Path -LiteralPath (Join-Path $hidden 'VardyParty.LocalService.V1.dll') | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $hidden 'VardyParty.LocalService.V1.pdb') | Should -BeFalse
+            { Assert-PublishHasNoPlugins -PublishDir $dir } | Should -Not -Throw
+        }
+        finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+    }
+
     It 'fails the pack check when a publish file is not in the nupkg' {
         # Arrange
         $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('n'))
