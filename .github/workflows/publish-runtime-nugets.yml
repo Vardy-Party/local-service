@@ -85,7 +85,7 @@ jobs:
           Remove-PluginAssemblies -PublishDir $publish | Out-Null
           $id = "VardyParty.LocalService.Runtime.${{ matrix.rid }}"
           $out = Join-Path $env:GITHUB_WORKSPACE "artifacts/nuget/$id.$version.nupkg"
-          New-RuntimeNupkg -PublishDir $publish -PackageId $id -Version $version -OutputPath $out
+          New-RuntimeNupkg -PublishDir $publish -PackageId $id -Version $version -OutputPath $out -RequirePlaywrightDriver
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Packed $id $version"
 

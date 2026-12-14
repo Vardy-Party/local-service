@@ -15,7 +15,7 @@ After CI succeeds on `main`, **Publish runtime NuGets** pushes:
 
 Each package is a self-contained host for one RID. Plugin assemblies are **not** included.
 
-`osx-x64` is **no longer published** (the last `Runtime.osx-x64` package is 1.1.32). Vardy Party does not ship on macOS, so there is no macOS installer. CI still builds and tests the host on macOS, reported through the `macOS build gate` job in `ci.yml`, but that build is not packaged or published.
+`osx-x64` is **no longer published** (the last `Runtime.osx-x64` package is 1.1.32). Vardy Party does not ship on macOS, so there is no macOS installer. CI still builds and tests the host on macOS, reported through the `macOS build gate` job in `ci.yml` (informational only: a macOS failure is a warning and never blocks a PR), but that build is not packaged or published.
 
 ## Consume into an installer (MSIX / snap / etc.)
 

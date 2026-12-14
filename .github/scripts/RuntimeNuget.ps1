@@ -53,6 +53,23 @@ function Get-PluginAssemblyNames {
     return @($names)
 }
 
+# Every file under the publish directory, dot-prefixed files and folders
+# included. On Linux and macOS PowerShell treats those as hidden, so
+# Get-ChildItem needs -Force to see them. The Playwright driver lives in
+# `.playwright/` and was silently left out of the linux nupkgs (1.2.1) until
+# -Force was added. Packing, the pack check, and the plugin guards all list
+# files through this one helper so they cannot disagree about what exists.
+function Get-PublishFiles {
+    param(
+        [Parameter(Mandatory)][string]$PublishDir,
+        [string]$Filter
+    )
+
+    $params = @{ LiteralPath = $PublishDir; Recurse = $true; File = $true; Force = $true }
+    if ($Filter) { $params.Filter = $Filter }
+    return @(Get-ChildItem @params)
+}
+
 function Remove-PluginAssemblies {
     param([Parameter(Mandatory)][string]$PublishDir)
 
@@ -70,7 +87,7 @@ function Remove-PluginAssemblies {
     $names = @(Get-PluginAssemblyNames -Deps $deps -PackageKeys @($packages.Key))
     $removed = @()
     foreach ($name in $names) {
-        $matches = @(Get-ChildItem -LiteralPath $PublishDir -Recurse -File -Filter $name)
+        $matches = @(Get-PublishFiles -PublishDir $PublishDir -Filter $name)
         foreach ($file in $matches) {
             Remove-Item -LiteralPath $file.FullName -Force
             $removed += $file.Name
@@ -97,11 +114,62 @@ function Assert-PublishHasNoPlugins {
     $names = @(Get-PluginAssemblyNames -Deps $deps -PackageKeys @($packages.Key))
     $left = @()
     foreach ($name in $names) {
-        $left += @(Get-ChildItem -LiteralPath $PublishDir -Recurse -File -Filter $name)
+        $left += @(Get-PublishFiles -PublishDir $PublishDir -Filter $name)
     }
     if ($left.Count -gt 0) {
         $list = ($left | ForEach-Object { $_.FullName }) -join ', '
         throw "Plugin assemblies are still in the publish output: $list"
+    }
+}
+
+# Relative paths (forward slashes) of every publish file, from Get-PublishFiles.
+function Get-PublishRelativeFiles {
+    param([Parameter(Mandatory)][string]$PublishDir)
+
+    $root = (Resolve-Path -LiteralPath $PublishDir).Path.TrimEnd('\', '/')
+    return @(Get-PublishFiles -PublishDir $PublishDir | ForEach-Object {
+        $_.FullName.Substring($root.Length).TrimStart('\', '/').Replace('\', '/')
+    })
+}
+
+# The Playwright driver (Node binary plus the playwright package) that
+# Microsoft.Playwright copies next to the host. Without it the host cannot start
+# the Playwright driver, so the snap/MSIX built from the package cannot launch
+# or install Chromium. Microsoft.Playwright 1.58 ships playwright.ps1 only, not
+# playwright.sh, so that file is not required.
+function Assert-PublishHasPlaywrightDriver {
+    param([Parameter(Mandatory)][string]$PublishDir)
+
+    $files = @(Get-PublishRelativeFiles -PublishDir $PublishDir)
+    $missing = @()
+    if (-not ($files -contains '.playwright/package/cli.js')) { $missing += '.playwright/package/cli.js' }
+    if (-not @($files | Where-Object { $_ -cmatch '^\.playwright/node/[^/]+/node(\.exe)?$' })) {
+        $missing += '.playwright/node/<platform>/node'
+    }
+    if ($missing.Count -gt 0) {
+        throw "Publish output is missing the Playwright driver: $($missing -join ', ') (in $PublishDir)"
+    }
+}
+
+# Every file in the publish directory must be an entry in the nupkg.
+function Assert-NupkgHasPublishFiles {
+    param(
+        [Parameter(Mandatory)][string]$Nupkg,
+        [Parameter(Mandatory)][string]$PublishDir
+    )
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($Nupkg)
+    try {
+        $entries = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($entry in $zip.Entries) { [void]$entries.Add($entry.FullName.Replace('\', '/')) }
+    }
+    finally { $zip.Dispose() }
+
+    $missing = @(Get-PublishRelativeFiles -PublishDir $PublishDir | Where-Object { -not $entries.Contains("tools/publish/$_") })
+    if ($missing.Count -gt 0) {
+        $sample = ($missing | Select-Object -First 5) -join ', '
+        throw "Nupkg is missing $($missing.Count) publish file(s), for example: $sample"
     }
 }
 
@@ -147,10 +215,14 @@ function New-RuntimeNupkg {
         [Parameter(Mandatory)][string]$PackageId,
         [Parameter(Mandatory)][string]$Version,
         [Parameter(Mandatory)][string]$OutputPath,
-        [string]$ChangelogPath
+        [string]$ChangelogPath,
+        [switch]$RequirePlaywrightDriver
     )
 
     Assert-PublishHasNoPlugins -PublishDir $PublishDir
+    if ($RequirePlaywrightDriver) {
+        Assert-PublishHasPlaywrightDriver -PublishDir $PublishDir
+    }
     $outDir = Split-Path -Parent $OutputPath
     if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
     if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force }
@@ -192,7 +264,8 @@ function New-RuntimeNupkg {
         try { $readmeWriter.Write($readme) } finally { $readmeWriter.Dispose() }
 
         $root = (Resolve-Path -LiteralPath $PublishDir).Path.TrimEnd('\', '/')
-        foreach ($file in Get-ChildItem -LiteralPath $PublishDir -Recurse -File) {
+        # Same listing as the guards and the pack check (includes `.playwright` on Linux).
+        foreach ($file in Get-PublishFiles -PublishDir $PublishDir) {
             $relative = $file.FullName.Substring($root.Length).TrimStart('\', '/').Replace('\', '/')
             $entry = $zip.CreateEntry("tools/publish/$relative", [IO.Compression.CompressionLevel]::Optimal)
             $input = [IO.File]::OpenRead($file.FullName)
@@ -204,6 +277,8 @@ function New-RuntimeNupkg {
         }
     }
     finally { $zip.Dispose() }
+
+    Assert-NupkgHasPublishFiles -Nupkg $OutputPath -PublishDir $PublishDir
 }
 
 function Expand-RuntimeNupkg {
