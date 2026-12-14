@@ -191,6 +191,8 @@ Describe 'Runtime package README' {
             finally { $zip.Dispose() }
 
             $text | Should -Match 'Package README: consume-into-installer guidance \+ changelog'
+            $text | Should -Match '\*\*1\.2\.2\*\*'
+            $text | Should -Match '\*\*1\.2\.1\*\*'
             $text | Should -Match '\*\*1\.2\.0\*\*'
             $text | Should -Match '\*\*1\.1\.34\*\*'
             $text | Should -Match '\*\*1\.1\.33\*\*'
