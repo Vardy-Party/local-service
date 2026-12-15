@@ -7,6 +7,8 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -129,6 +131,7 @@ public sealed class VpnClientLiaisonBusinessRuleTests
     [InlineData("/v2")]
     public async Task WhenTheClientWantsVpn_AndThisLocalServiceHasNoProfile_NoRequestIsEverServedDirect(string route)
     {
+        // Arrange
         await using var h = await VpnHarness.StartAsync();
 
         // Act: header absent = the Client wants VPN; this LocalService has never stored a profile.
@@ -150,6 +153,7 @@ public sealed class VpnClientLiaisonBusinessRuleTests
     [InlineData("yes")]
     public async Task WhenTheVpnHeaderIsAnythingButZero_TheClientStillWantsVpn_AndIsRefusedWithoutAProfile(string header)
     {
+        // Arrange
         await using var h = await VpnHarness.StartAsync();
 
         // Act
@@ -170,6 +174,7 @@ public sealed class VpnClientLiaisonBusinessRuleTests
     [InlineData("/v2", "v2 plugin not registered")]
     public async Task WhenTheClientSendsVpnOff_AndThereIsNoProfile_TheRequestStillGoesDirect(string route, string expectedPluginError)
     {
+        // Arrange
         await using var h = await VpnHarness.StartAsync();
 
         // Act: X-Vardy-Vpn: 0 (Use VPN off on the device).
@@ -188,6 +193,7 @@ public sealed class VpnClientLiaisonBusinessRuleTests
     [InlineData("/v2", "v2 plugin not registered")]
     public async Task WhenTheClientWantsVpn_AndTheExitIsReady_TheRequestGoesThroughTheExit(string route, string expectedPluginError)
     {
+        // Arrange
         await using var h = await VpnHarness.StartAsync();
         var token = await h.EnableAsync(TvConnection);
         await using var carrier = await h.AttachCarrierAsync(TvConnection, token);
@@ -198,10 +204,104 @@ public sealed class VpnClientLiaisonBusinessRuleTests
             ? await h.SendAsync(HttpMethod.Get, PlayPath, TvConnection)
             : await h.SendAsync(HttpMethod.Post, "/v2", TvConnection, body: new { pageUrl = V2Page });
 
-        // Assert: past the gate and the egress proof, which only run when the plugin would be handed the exit proxy.
+        // Assert: past the gate and the egress proof. The test host has no plugin, so what the plugin
+        // would be handed cannot be observed here; the exit proxy itself is asserted in
+        // VpnPlaybackGateTests.Open_WhenTheClientWantsVpn_AndTheExitIsReady_HandsOutTheExitProxy, and
+        // the traffic through the exit by the egress probe below.
         Assert.Equal(expectedPluginError, await ErrorOf(response));
         Assert.Contains(carrier.Opens, o => o.Host == EchoProbe.EchoHost);
         Assert.True(h.ExitEcho.Requests > 0);
+    }
+
+    [Fact(Timeout = 60000)]
+    [Trait("Protocol", "SRV-FC-03")]
+    public async Task WhenTheClientWantsVpn_AndTheStoredProfileIsDisabled_NoRequestIsServedDirect()
+    {
+        // Arrange
+        await using var h = await VpnHarness.StartAsync();
+        var token = await h.EnableAsync(TvConnection);
+        using (var disable = await h.SendAsync(HttpMethod.Post, "/vpn/disable", TvConnection, body: new { takeover = false }, tunnelToken: token))
+        {
+            Assert.Equal(HttpStatusCode.OK, disable.StatusCode);
+        }
+
+        // Act: the profile is stored but off; the Client still wants VPN.
+        using var play = await h.SendAsync(HttpMethod.Get, PlayPath, TvConnection);
+        using var mp = await h.SendAsync(HttpMethod.Post, "/v2", TvConnection, body: new { pageUrl = V2Page });
+
+        // Assert
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, play.StatusCode);
+        Assert.Equal("vpn exit is offline", await ErrorOf(play));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, mp.StatusCode);
+        Assert.Equal("vpn exit is offline", await ErrorOf(mp));
+        Assert.Equal(0, h.HostEcho.Requests);
+    }
+
+    [Fact(Timeout = 60000)]
+    [Trait("Protocol", "SRV-FC-03")]
+    public async Task WhenTheClientWantsVpn_AndTheStoredProfileIsUnreadable_NoRequestIsServedDirect()
+    {
+        // Arrange
+        await using var h = await VpnHarness.StartAsync();
+        await h.EnableAsync(TvConnection);
+        File.WriteAllBytes(h.ProfilePath, [1, 2, 3, 4]);
+
+        // Act
+        using var play = await h.SendAsync(HttpMethod.Get, PlayPath, TvConnection);
+        using var mp = await h.SendAsync(HttpMethod.Post, "/v2", TvConnection, body: new { pageUrl = V2Page });
+
+        // Assert: told the profile is the problem, not that there is none.
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, play.StatusCode);
+        Assert.Equal("vpn exit is offline", await ErrorOf(play));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, mp.StatusCode);
+        Assert.Equal("vpn exit is offline", await ErrorOf(mp));
+        Assert.Equal(0, h.HostEcho.Requests);
+    }
+
+    /// <summary>
+    /// The compute-share relay: the host agent calls this host's own loopback /v2 and /play for a paired
+    /// phone, with the pop-proxy set to the relay tunnel (egress is the phone, not this PC). The guest's
+    /// headers are copied, so its "wants VPN" (header absent, or "1") must not make a host with no
+    /// profile answer 503, and a relayed call must never be routed through this host's own exit.
+    /// </summary>
+    [Theory(Timeout = 60000)]
+    [Trait("Protocol", "SRV-FC-03")]
+    [InlineData("/play", "play plugin not registered", null, false)]
+    [InlineData("/v2", "v2 plugin not registered", null, false)]
+    [InlineData("/play", "play plugin not registered", "1", false)]
+    [InlineData("/v2", "v2 plugin not registered", "1", false)]
+    [InlineData("/play", "play plugin not registered", null, true)]
+    [InlineData("/v2", "v2 plugin not registered", null, true)]
+    public async Task WhenAPairedPhoneRelaysACall_TheHostDoesNotRefuseIt_AndDoesNotUseItsOwnExit(
+        string route, string expectedPluginError, string? guestVpnHeader, bool hostHasAReadyExit)
+    {
+        // Arrange
+        await using var h = await VpnHarness.StartAsync(loopbackCaller: true);
+        await using var carrier = hostHasAReadyExit ? await h.StartReadyExitAsync() : null;
+        var guestHeaders = guestVpnHeader is null
+            ? """{"X-Vardy-Connection":"phone-guest-1","X-Vardy-Pop-Proxy":"http://127.0.0.1:9"}"""
+            : $$"""{"X-Vardy-Connection":"phone-guest-1","X-Vardy-Vpn":"{{guestVpnHeader}}","X-Vardy-Pop-Proxy":"http://127.0.0.1:9"}""";
+        using var guest = JsonDocument.Parse(guestHeaders);
+        using var request = new HttpRequestMessage(route == "/play" ? HttpMethod.Get : HttpMethod.Post, route == "/play" ? PlayPath : route);
+        ComputeGuestHeaders.Copy(request, guest.RootElement);
+        ComputeGuestHeaders.AssignHostPopProxy(request, "http://127.0.0.1:4321");
+        if (route == "/v2")
+        {
+            request.Content = JsonContent.Create(new { pageUrl = V2Page });
+        }
+
+        // Act
+        using var response = await h.Client.SendAsync(request);
+
+        // Assert: past the gate (the test host has no plugin), nothing left this host, the exit was not used.
+        Assert.NotEqual(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(expectedPluginError, await ErrorOf(response));
+        Assert.Equal(0, h.HostEcho.Requests);
+        Assert.Equal(0, h.ExitEcho.Requests);
+        if (carrier is not null)
+        {
+            Assert.Empty(carrier.Opens);
+        }
     }
 
     [Fact(Timeout = 60000)]
@@ -439,7 +539,22 @@ public sealed class VpnClientLiaisonBusinessRuleTests
 
         public HttpClient Client => _client;
 
-        public static async Task<VpnHarness> StartAsync([CallerMemberName] string test = "")
+        public string ProfilePath => Services.GetRequiredService<VpnProfileStore>().FilePath;
+
+        /// <summary>Enables the profile for the TV connection and brings its exit up.</summary>
+        public async Task<FakeCarrier> StartReadyExitAsync()
+        {
+            var token = await EnableAsync(TvConnection);
+            var carrier = await AttachCarrierAsync(TvConnection, token);
+            await MarkReadyAsync(TvConnection, token);
+            return carrier;
+        }
+
+        /// <param name="loopbackCaller">
+        /// Requests arrive from 127.0.0.1, as the compute-share host agent's calls do (the pop-proxy header
+        /// is only accepted from loopback).
+        /// </param>
+        public static async Task<VpnHarness> StartAsync(bool loopbackCaller = false, [CallerMemberName] string test = "")
         {
             var trace = new HarnessTrace(test);
             // What the internet sees from the exit (France, another network) and from this host (UK, BT).
@@ -453,6 +568,10 @@ public sealed class VpnClientLiaisonBusinessRuleTests
                     services.AddSingleton<ILoggerProvider>(new TraceLoggerProvider(trace));
                     services.RemoveAll<IVpnSelfTestProbe>();
                     services.AddSingleton<IVpnSelfTestProbe>(probe);
+                    if (loopbackCaller)
+                    {
+                        services.AddSingleton<IStartupFilter>(new LoopbackCallerStartupFilter());
+                    }
                 });
             });
             trace.Step("host starting");
@@ -768,6 +887,20 @@ public sealed class VpnClientLiaisonBusinessRuleTests
             {
             }
         }
+    }
+
+    private sealed class LoopbackCallerStartupFilter : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) =>
+            app =>
+            {
+                app.Use(async (context, nextMiddleware) =>
+                {
+                    context.Connection.RemoteIpAddress = IPAddress.Loopback;
+                    await nextMiddleware();
+                });
+                next(app);
+            };
     }
 
     private sealed class TraceLoggerProvider(HarnessTrace trace) : ILoggerProvider

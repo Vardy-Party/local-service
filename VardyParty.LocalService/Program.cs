@@ -520,8 +520,7 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
     var playback = VpnPlaybackGate.Open(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request));
     if (playback.Offline)
     {
-        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted ({Reason})", correlationId, remoteIp, playback.Error);
-        return Results.Json(new { error = playback.Error }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        return VpnRefused(requestLogger, "/play", correlationId, remoteIp, playback.Error);
     }
 
     PopConnectProxy? vpnProxy = playback.Proxy;
@@ -621,45 +620,41 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     var connectionId = ClientConnectionId(httpContext.Request);
     var vpnSession = httpContext.RequestServices.GetRequiredService<VpnSession>();
     var vpnHub = httpContext.RequestServices.GetRequiredService<VpnTunnelHub>();
-    if (VpnPlaybackGate.Refusal(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request)) is { } vpnRefusal)
+
+    // One read of the VPN state decides the route before anything else runs (so a refused request
+    // never starts Chrome). The proxy it opens is disposed on every early return below.
+    var playback = VpnPlaybackGate.Open(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request));
+    if (playback.Offline)
     {
-        requestLogger.LogWarning("[{CorrelationId}] /v2 refused from {RemoteIp}: VPN is wanted ({Reason})", correlationId, remoteIp, vpnRefusal);
-        return Results.Json(new { error = vpnRefusal }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        return VpnRefused(requestLogger, "/v2", correlationId, remoteIp, playback.Error);
     }
 
+    PopConnectProxy? vpnProxy = playback.Proxy;
     if (!mpScrapeGate.Enabled)
     {
         requestLogger.LogInformation("[{CorrelationId}] /v2 rejected from {RemoteIp}: v2 scrape disabled ({Env}=0)", correlationId, remoteIp, V2ScrapeGate.EnvironmentVariable);
-        return Results.Json(new { error = "v2 scrape disabled on this local service" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        return await DisposeThen(vpnProxy, Results.Json(new { error = "v2 scrape disabled on this local service" }, statusCode: StatusCodes.Status503ServiceUnavailable));
     }
 
     if (string.IsNullOrEmpty(pageUrl))
     {
         requestLogger.LogWarning("[{CorrelationId}] /v2 request rejected from {RemoteIp}: pageUrl is required", correlationId, remoteIp);
-        return Results.BadRequest(new { error = "pageUrl is required" });
+        return await DisposeThen(vpnProxy, Results.BadRequest(new { error = "pageUrl is required" }));
     }
 
     if (!PopProxyHeader.TryRead(httpContext.Connection.RemoteIpAddress, httpContext.Request.Headers[PopProxyHeader.Name], out var popProxy, out var popError))
     {
         requestLogger.LogWarning("[{CorrelationId}] /v2 request rejected from {RemoteIp}: {Error}", correlationId, remoteIp, popError);
-        return Results.BadRequest(new { error = popError });
+        return await DisposeThen(vpnProxy, Results.BadRequest(new { error = popError }));
     }
 
     if (!PlayDns.TryReadTemplate(httpContext.Request, out var dohTemplate, out var dohError))
     {
         requestLogger.LogWarning("[{CorrelationId}] /v2 request rejected from {RemoteIp}: {Error}", correlationId, remoteIp, dohError);
-        return Results.BadRequest(new { error = dohError });
+        return await DisposeThen(vpnProxy, Results.BadRequest(new { error = dohError }));
     }
 
     dohTemplate = PlayDns.SuppressWhenPopProxy(dohTemplate, popProxy);
-    var playback = VpnPlaybackGate.Open(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request));
-    if (playback.Offline)
-    {
-        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted ({Reason})", correlationId, remoteIp, playback.Error);
-        return Results.Json(new { error = playback.Error }, statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
-
-    PopConnectProxy? vpnProxy = playback.Proxy;
     if (vpnProxy is not null
         && await VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy, connectionId!, ct) is { Verified: false } refusedEgress)
     {
@@ -1176,6 +1171,22 @@ static async Task<VpnEgressCheck> VerifyVpnEgressAsync(
     VpnSelfTest.TryValidateStoredConf(session, out _, out _, out var mode);
     var exitDevice = session.Status(includeToken: false).ExitDevice;
     return await guard.VerifyAsync(connectionId, proxy.ProxyUrl, exitDevice, mode, ct).ConfigureAwait(false);
+}
+
+static IResult VpnRefused(ILogger logger, string route, string correlationId, string remoteIp, string? reason)
+{
+    logger.LogWarning("[{CorrelationId}] {Route} refused from {RemoteIp}: VPN is wanted ({Reason})", correlationId, route, remoteIp, reason);
+    return Results.Json(new { error = reason }, statusCode: StatusCodes.Status503ServiceUnavailable);
+}
+
+static async Task<IResult> DisposeThen(PopConnectProxy? proxy, IResult result)
+{
+    if (proxy is not null)
+    {
+        await proxy.DisposeAsync();
+    }
+
+    return result;
 }
 
 static bool ClientWantsVpn(HttpRequest request) =>

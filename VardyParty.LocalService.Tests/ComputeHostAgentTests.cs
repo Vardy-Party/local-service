@@ -55,6 +55,30 @@ public sealed class ComputeHostAgentTests
             && h.Value.Contains("http://127.0.0.1:9"));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("1")]
+    [InlineData("yes")]
+    [InlineData("0")]
+    public void RelayedCall_IsMarkedAsNotUsingTheHostsOwnNetwork_WhateverTheGuestSent(string? guestVpnHeader)
+    {
+        // Arrange
+        using var request = new HttpRequestMessage();
+        var headers = guestVpnHeader is null
+            ? """{"X-Vardy-Connection":"phone-guest-1"}"""
+            : $$"""{"X-Vardy-Connection":"phone-guest-1","X-Vardy-Vpn":"{{guestVpnHeader}}"}""";
+        using var guest = JsonDocument.Parse(headers);
+
+        // Act
+        ComputeGuestHeaders.Copy(request, guest.RootElement);
+        ComputeGuestHeaders.AssignHostPopProxy(request, "http://127.0.0.1:4321");
+
+        // Assert: the relay tunnel is the egress, so the host stamps VPN-off exactly once and keeps the guest's connection id.
+        Assert.Equal("0", request.Headers.GetValues(VpnPlaybackGate.ClientVpnHeader).Single());
+        Assert.False(VpnPlaybackGate.ClientWantsVpn(request.Headers.GetValues(VpnPlaybackGate.ClientVpnHeader).Single()));
+        Assert.Equal("phone-guest-1", request.Headers.GetValues("X-Vardy-Connection").Single());
+    }
+
     [Fact]
     public void AbortInFlightCompute_CancelsTheRunningMp()
     {

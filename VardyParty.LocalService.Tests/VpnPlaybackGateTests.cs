@@ -142,6 +142,48 @@ public sealed class VpnPlaybackGateTests
 
     [Theory]
     [Trait("Protocol", "SRV-FC-03")]
+    [InlineData(ProfileState.Missing, VpnExitState.Missing)]
+    [InlineData(ProfileState.Unreadable, VpnExitState.Unreadable)]
+    [InlineData(ProfileState.Disabled, VpnExitState.Disabled)]
+    [InlineData(ProfileState.EnabledNotReady, VpnExitState.EnabledNotReady)]
+    [InlineData(ProfileState.EnabledReady, VpnExitState.Ready)]
+    public void ExitState_NamesTheStoredProfileState(ProfileState state, VpnExitState expected)
+    {
+        // Arrange
+        using var harness = new Harness(state);
+
+        // Act
+        var actual = harness.Session.ExitState();
+
+        // Assert
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [Trait("Protocol", "SRV-FC-03")]
+    [InlineData(ProfileState.Unreadable)]
+    [InlineData(ProfileState.Disabled)]
+    [InlineData(ProfileState.EnabledNotReady)]
+    [InlineData(ProfileState.EnabledReady)]
+    public async Task Open_UnsealsTheStoredProfileOnce(ProfileState state)
+    {
+        // Arrange
+        using var harness = new Harness(state);
+        var before = harness.Unseals;
+
+        // Act
+        var decision = VpnPlaybackGate.Open(harness.Session, harness.Hub, Connection, clientWantsVpn: true);
+
+        // Assert: one snapshot decides the route, so a profile written mid-request cannot give a mixed answer.
+        Assert.Equal(1, harness.Unseals - before);
+        if (decision.Proxy is not null)
+        {
+            await decision.Proxy.DisposeAsync();
+        }
+    }
+
+    [Theory]
+    [Trait("Protocol", "SRV-FC-03")]
     [InlineData(null, true)]
     [InlineData("", true)]
     [InlineData("1", true)]
@@ -159,13 +201,15 @@ public sealed class VpnPlaybackGateTests
     private sealed class Harness : IDisposable
     {
         private readonly string _directory;
+        private readonly CountingProtector _protector;
 
         public Harness(ProfileState state)
         {
             _directory = Path.Combine(Path.GetTempPath(), "vardy-vpn-gate-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_directory);
             var path = Path.Combine(_directory, "vpn-profile.dat");
-            var store = new VpnProfileStore(path, new VpnProfileProtector(new EphemeralVpnKeySeal()), sealToService: false);
+            _protector = new CountingProtector(new VpnProfileProtector(new EphemeralVpnKeySeal()));
+            var store = new VpnProfileStore(path, _protector, sealToService: false);
             Hub = new VpnTunnelHub();
             Session = new VpnSession(store, Hub, NullLogger<VpnSession>.Instance);
 
@@ -195,6 +239,9 @@ public sealed class VpnPlaybackGateTests
 
         public VpnSession Session { get; }
 
+        /// <summary>How many times the stored profile has been unsealed (one per store read of an existing file).</summary>
+        public int Unseals => _protector.Unprotects;
+
         public VpnTunnelHub Hub { get; }
 
         public void Dispose()
@@ -221,6 +268,21 @@ public sealed class VpnPlaybackGateTests
                 AllowedIPs = 0.0.0.0/0,::0/0
                 Endpoint = 192.0.2.10:51820
                 """;
+        }
+    }
+
+    private sealed class CountingProtector(IHostShareProtector inner) : IHostShareProtector
+    {
+        private int _unprotects;
+
+        public int Unprotects => Volatile.Read(ref _unprotects);
+
+        public byte[] Protect(byte[] plaintext) => inner.Protect(plaintext);
+
+        public byte[] Unprotect(byte[] protectedPayload)
+        {
+            Interlocked.Increment(ref _unprotects);
+            return inner.Unprotect(protectedPayload);
         }
     }
 }

@@ -146,6 +146,8 @@ Applies to `POST /v2` and `GET /play`. The Client states what it wants with `X-V
 | `vpn exit is offline` | A profile exists but cannot carry the request: unreadable, not enabled, exit not ready, or this connection's tunnel is not up. |
 | `vpn egress not verified` | A live exit failed the egress proof (the `detail` field says why). |
 
+**Compute-share relay.** The host agent calls this host's own loopback `/v2` and `/play` for a paired phone, with `X-Vardy-Pop-Proxy` set to the relay tunnel, so page and stream traffic leaves from the phone and not from the host PC's network (Chrome's own Google infrastructure hosts, see `PopProxyDirect`, still leave the host directly, as before). Those calls are not subject to the rule above: the agent replaces whatever `X-Vardy-Vpn` the guest sent with `0`, and never routes a relayed call through this host's own VPN exit. A guest could already send `X-Vardy-Vpn: 0` itself, so this grants nothing new; it stops a host with no profile from answering every relayed call with `503 no vpn profile on this local-service`. Covered by `ComputeHostAgentTests.RelayedCall_IsMarkedAsNotUsingTheHostsOwnNetwork_WhateverTheGuestSent` and `VpnClientLiaisonBusinessRuleTests.WhenAPairedPhoneRelaysACall_TheHostDoesNotRefuseIt_AndDoesNotUseItsOwnExit`.
+
 The 503 is returned before any plugin runs, so a refused request never starts Chrome. The success response does not say which route was used; a Client that wants VPN knows it was the exit because the alternative is a 503.
 
 ## Split of work

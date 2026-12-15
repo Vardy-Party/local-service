@@ -15,6 +15,25 @@ public static class VpnReleaseReasons
     public const string OwnerGone = "owner-gone";
 }
 
+/// <summary>What <see cref="VpnSession.ExitState"/> found: the stored profile and whether its exit is live.</summary>
+public enum VpnExitState
+{
+    /// <summary>No profile has ever been stored on this local-service.</summary>
+    Missing,
+
+    /// <summary>A sealed profile exists but cannot be read.</summary>
+    Unreadable,
+
+    /// <summary>A profile is stored but no Client holds it (VPN off).</summary>
+    Disabled,
+
+    /// <summary>A Client holds the profile but its exit is not live (owner not ready, or its tunnel dropped).</summary>
+    EnabledNotReady,
+
+    /// <summary>A Client holds the profile and its tunnel is the live exit.</summary>
+    Ready
+}
+
 /// <summary>
 /// The VPN state clients poll. <see cref="ReleaseReason"/> and <see cref="ReleasedAtUtc"/>
 /// are additive and defaulted (old clients ignore them): they are set only while the
@@ -119,16 +138,31 @@ public sealed class VpnSession(
         }
     }
 
-    /// <summary>True when this local-service has no stored VPN profile at all (not one that is merely unreadable).</summary>
-    public bool ProfileMissing
+    /// <summary>
+    /// The state of the stored profile and its exit, from one lock and one read of the store, so a
+    /// decision built on it cannot mix two answers while a profile is written or deleted.
+    /// </summary>
+    public VpnExitState ExitState()
     {
-        get
+        lock (_gate)
         {
-            lock (_gate)
+            var read = store.Read();
+            if (read.Unreadable)
             {
-                var read = store.Read();
-                return !read.Unreadable && read.Profile is null;
+                return VpnExitState.Unreadable;
             }
+
+            if (read.Profile is null)
+            {
+                return VpnExitState.Missing;
+            }
+
+            if (!read.Profile.Enabled)
+            {
+                return VpnExitState.Disabled;
+            }
+
+            return IsLiveExitUnlocked(read.Profile) ? VpnExitState.Ready : VpnExitState.EnabledNotReady;
         }
     }
 

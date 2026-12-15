@@ -40,18 +40,12 @@ internal static class VpnPlaybackGate
             return null;
         }
 
-        if (session.ProfileMissing)
+        return session.ExitState() switch
         {
-            return NoProfileError;
-        }
-
-        return session.ProfileUnreadable
-            || !session.RequiresExit
-            || !session.ExitReady
-            || string.IsNullOrEmpty(connectionId)
-            || !hub.IsConnected(connectionId)
-            ? ExitOfflineError
-            : null;
+            VpnExitState.Missing => NoProfileError,
+            VpnExitState.Ready when !string.IsNullOrEmpty(connectionId) && hub.IsConnected(connectionId) => null,
+            _ => ExitOfflineError
+        };
     }
 
     public static bool BlocksPlayback(VpnSession session, VpnTunnelHub hub, string? connectionId, bool clientWantsVpn = true) =>
