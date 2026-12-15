@@ -7,46 +7,65 @@ namespace VardyParty.LocalService.Compute;
 /// </summary>
 internal static class VpnPlaybackGate
 {
-    internal readonly record struct Decision(bool Offline, PopConnectProxy? Proxy)
+    /// <summary>503 body text: the exit is not usable (unreadable or disabled profile, no live tunnel).</summary>
+    public const string ExitOfflineError = "vpn exit is offline";
+
+    /// <summary>503 body text: the Client wants VPN but this local-service has never stored a VPN profile.</summary>
+    public const string NoProfileError = "no vpn profile on this local-service";
+
+    internal readonly record struct Decision(bool Offline, PopConnectProxy? Proxy, string? Error = null)
     {
         public static Decision Direct { get; } = new(false, null);
 
-        public static Decision Unavailable { get; } = new(true, null);
+        public static Decision Unavailable(string error) => new(true, null, error);
     }
 
     /// <summary>
     /// Header a client sends as "0" while Use VPN is off on that device. Its play calls go
-    /// direct; fail-closed stays for clients that want VPN (absent header, old clients).
+    /// direct; everything else (absent header, old clients, any other value) wants VPN.
     /// </summary>
     public const string ClientVpnHeader = "X-Vardy-Vpn";
 
     public static bool ClientWantsVpn(string? headerValue) => headerValue?.Trim() != "0";
 
-    public static bool BlocksPlayback(VpnSession session, VpnTunnelHub hub, string? connectionId, bool clientWantsVpn = true)
+    /// <summary>
+    /// The reason a request must be refused with a 503, or null when it may continue. A client
+    /// that wants VPN is refused unless a live exit is ready for its connection: the stored state
+    /// of this local-service never turns that into a direct route.
+    /// </summary>
+    public static string? Refusal(VpnSession session, VpnTunnelHub hub, string? connectionId, bool clientWantsVpn = true)
     {
-        if (!clientWantsVpn || !session.RequiresExit)
+        if (!clientWantsVpn)
         {
-            return false;
+            return null;
+        }
+
+        if (session.ProfileMissing)
+        {
+            return NoProfileError;
         }
 
         return session.ProfileUnreadable
+            || !session.RequiresExit
             || !session.ExitReady
             || string.IsNullOrEmpty(connectionId)
-            || !hub.IsConnected(connectionId);
+            || !hub.IsConnected(connectionId)
+            ? ExitOfflineError
+            : null;
     }
+
+    public static bool BlocksPlayback(VpnSession session, VpnTunnelHub hub, string? connectionId, bool clientWantsVpn = true) =>
+        Refusal(session, hub, connectionId, clientWantsVpn) is not null;
 
     public static Decision Open(VpnSession session, VpnTunnelHub hub, string? connectionId, bool clientWantsVpn = true)
     {
-        if (!clientWantsVpn || !session.RequiresExit)
+        if (!clientWantsVpn)
         {
             return Decision.Direct;
         }
 
-        if (BlocksPlayback(session, hub, connectionId) || string.IsNullOrEmpty(connectionId))
-        {
-            return Decision.Unavailable;
-        }
-
-        return new Decision(false, hub.CreateProxy(connectionId));
+        return Refusal(session, hub, connectionId, clientWantsVpn) is { } error
+            ? Decision.Unavailable(error)
+            : new Decision(false, hub.CreateProxy(connectionId!));
     }
 }

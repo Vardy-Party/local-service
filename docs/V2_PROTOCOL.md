@@ -129,8 +129,24 @@ The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-res
 | 409 | Tab wiped to `about:blank` |
 | 422 | Chrome executable not found |
 | 500 | Unexpected exception |
+| 503 | VPN is wanted and no live exit can carry the request (see below), or v2 is disabled on this host |
 
 `GET /play` uses the same Auth0 gate. `GET /health` remains anonymous for discovery.
+
+### VPN: fail closed when the Client wants it
+
+Applies to `POST /v2` and `GET /play`. The Client states what it wants with `X-Vardy-Vpn`: `0` means Use VPN is off on that device; header absent (or any other value) means the Client wants VPN.
+
+- `X-Vardy-Vpn: 0`: served direct, as before.
+- Anything else: the request is served through the VPN exit of a live, ready tunnel, or it is refused with `503` and `{"error": "<reason>"}`. It is never served on the host PC's own network, whatever the stored profile state.
+
+| `error` | Meaning |
+| --- | --- |
+| `no vpn profile on this local-service` | This local-service has never stored a VPN profile (a fresh install, or a source run without `Vpn:DevUserProfile`). |
+| `vpn exit is offline` | A profile exists but cannot carry the request: unreadable, not enabled, exit not ready, or this connection's tunnel is not up. |
+| `vpn egress not verified` | A live exit failed the egress proof (the `detail` field says why). |
+
+The 503 is returned before any plugin runs, so a refused request never starts Chrome. The success response does not say which route was used; a Client that wants VPN knows it was the exit because the alternative is a 503.
 
 ## Split of work
 

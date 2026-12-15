@@ -119,6 +119,19 @@ public sealed class VpnSession(
         }
     }
 
+    /// <summary>True when this local-service has no stored VPN profile at all (not one that is merely unreadable).</summary>
+    public bool ProfileMissing
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var read = store.Read();
+                return !read.Unreadable && read.Profile is null;
+            }
+        }
+    }
+
     public bool Enabled
     {
         get

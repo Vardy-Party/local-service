@@ -162,7 +162,7 @@ public sealed class VpnSessionStaleClaimTests
 
     [Fact]
     [Trait("Protocol", "SRV-GR-01")]
-    public void RequiresExit_WhenSeenOwnerReleasedPastGrace_UnblocksPlaybackGate()
+    public void RequiresExit_WhenSeenOwnerReleasedPastGrace_UnblocksOnlyClientsThatHaveVpnOff()
     {
         // Arrange
         using var harness = new Harness();
@@ -177,7 +177,8 @@ public sealed class VpnSessionStaleClaimTests
 
         // Assert
         Assert.False(harness.Session.RequiresExit);
-        Assert.False(VpnPlaybackGate.BlocksPlayback(harness.Session, harness.Hub, "viewer"));
+        Assert.False(VpnPlaybackGate.BlocksPlayback(harness.Session, harness.Hub, "viewer", clientWantsVpn: false));
+        Assert.True(VpnPlaybackGate.BlocksPlayback(harness.Session, harness.Hub, "viewer"));
     }
 
     [Fact]

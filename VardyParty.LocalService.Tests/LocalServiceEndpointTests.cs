@@ -15,6 +15,9 @@ public sealed class LocalServiceEndpointTests : IClassFixture<LocalServiceWebApp
     public LocalServiceEndpointTests(LocalServiceWebApplicationFactory factory)
     {
         _client = factory.CreateClient();
+        // These tests exercise request validation and the plugin lookup on the direct route. A request
+        // that wants VPN (header absent) is refused with a 503 on a host with no VPN profile.
+        _client.DefaultRequestHeaders.TryAddWithoutValidation("X-Vardy-Vpn", "0");
     }
 
     [Fact]

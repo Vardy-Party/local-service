@@ -520,8 +520,8 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
     var playback = VpnPlaybackGate.Open(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request));
     if (playback.Offline)
     {
-        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted but the exit is offline", correlationId, remoteIp);
-        return Results.Json(new { error = "vpn exit is offline" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted ({Reason})", correlationId, remoteIp, playback.Error);
+        return Results.Json(new { error = playback.Error }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     PopConnectProxy? vpnProxy = playback.Proxy;
@@ -621,9 +621,10 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     var connectionId = ClientConnectionId(httpContext.Request);
     var vpnSession = httpContext.RequestServices.GetRequiredService<VpnSession>();
     var vpnHub = httpContext.RequestServices.GetRequiredService<VpnTunnelHub>();
-    if (VpnPlaybackGate.BlocksPlayback(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request)))
+    if (VpnPlaybackGate.Refusal(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request)) is { } vpnRefusal)
     {
-        return Results.Json(new { error = "vpn exit is offline" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        requestLogger.LogWarning("[{CorrelationId}] /v2 refused from {RemoteIp}: VPN is wanted ({Reason})", correlationId, remoteIp, vpnRefusal);
+        return Results.Json(new { error = vpnRefusal }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     if (!mpScrapeGate.Enabled)
@@ -654,8 +655,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     var playback = VpnPlaybackGate.Open(vpnSession, vpnHub, connectionId, ClientWantsVpn(httpContext.Request));
     if (playback.Offline)
     {
-        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted but the exit is offline", correlationId, remoteIp);
-        return Results.Json(new { error = "vpn exit is offline" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        requestLogger.LogWarning("[{CorrelationId}] play refused from {RemoteIp}: VPN is wanted ({Reason})", correlationId, remoteIp, playback.Error);
+        return Results.Json(new { error = playback.Error }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     PopConnectProxy? vpnProxy = playback.Proxy;

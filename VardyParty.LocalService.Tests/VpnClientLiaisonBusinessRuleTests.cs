@@ -115,9 +115,98 @@ public sealed class VpnClientLiaisonBusinessRuleTests
         Assert.Equal("play plugin not registered", await ErrorOf(play));
     }
 
+    private const string NoProfileError = "no vpn profile on this local-service";
+    private const string V2Page = "https://streams.example/live";
+
+    /// <summary>
+    /// Business rule (Jon, 2026-12-15): when the Client wants VPN, every /v2 and /play request goes
+    /// through the VPN exit or is refused with a 503. Never direct. A LocalService with no VPN profile
+    /// at all used to serve it on the PC's own network.
+    /// </summary>
+    [Theory(Timeout = 60000)]
+    [Trait("Protocol", "SRV-FC-03")]
+    [InlineData("/play")]
+    [InlineData("/v2")]
+    public async Task WhenTheClientWantsVpn_AndThisLocalServiceHasNoProfile_NoRequestIsEverServedDirect(string route)
+    {
+        await using var h = await VpnHarness.StartAsync();
+
+        // Act: header absent = the Client wants VPN; this LocalService has never stored a profile.
+        using var response = route == "/play"
+            ? await h.SendAsync(HttpMethod.Get, PlayPath, TvConnection)
+            : await h.SendAsync(HttpMethod.Post, "/v2", TvConnection, body: new { pageUrl = V2Page });
+
+        // Assert: refused before the plugin is looked up (the plugin would have got a null proxy), nothing left this host.
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(NoProfileError, await ErrorOf(response));
+        Assert.Equal(0, h.HostEcho.Requests);
+        Assert.Equal(0, h.ExitEcho.Requests);
+    }
+
+    [Theory(Timeout = 60000)]
+    [Trait("Protocol", "SRV-FC-03")]
+    [InlineData("1")]
+    [InlineData("")]
+    [InlineData("yes")]
+    public async Task WhenTheVpnHeaderIsAnythingButZero_TheClientStillWantsVpn_AndIsRefusedWithoutAProfile(string header)
+    {
+        await using var h = await VpnHarness.StartAsync();
+
+        // Act
+        using var request = new HttpRequestMessage(HttpMethod.Get, PlayPath);
+        request.Headers.TryAddWithoutValidation("X-Vardy-Connection", TvConnection);
+        request.Headers.TryAddWithoutValidation(VpnPlaybackGate.ClientVpnHeader, header);
+        using var response = await h.Client.SendAsync(request);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(NoProfileError, await ErrorOf(response));
+    }
+
+    [Theory(Timeout = 60000)]
+    [Trait("Protocol", "SRV-OFF-01")]
+    [Trait("Protocol", "SRV-FC-03")]
+    [InlineData("/play", "play plugin not registered")]
+    [InlineData("/v2", "v2 plugin not registered")]
+    public async Task WhenTheClientSendsVpnOff_AndThereIsNoProfile_TheRequestStillGoesDirect(string route, string expectedPluginError)
+    {
+        await using var h = await VpnHarness.StartAsync();
+
+        // Act: X-Vardy-Vpn: 0 (Use VPN off on the device).
+        using var response = route == "/play"
+            ? await h.SendAsync(HttpMethod.Get, PlayPath, TvConnection, vpnOff: true)
+            : await h.SendAsync(HttpMethod.Post, "/v2", TvConnection, body: new { pageUrl = V2Page }, vpnOff: true);
+
+        // Assert: past the gate, at the plugin lookup (the test host has no plugins).
+        Assert.NotEqual(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(expectedPluginError, await ErrorOf(response));
+    }
+
+    [Theory(Timeout = 60000)]
+    [Trait("Protocol", "SRV-FC-03")]
+    [InlineData("/play", "play plugin not registered")]
+    [InlineData("/v2", "v2 plugin not registered")]
+    public async Task WhenTheClientWantsVpn_AndTheExitIsReady_TheRequestGoesThroughTheExit(string route, string expectedPluginError)
+    {
+        await using var h = await VpnHarness.StartAsync();
+        var token = await h.EnableAsync(TvConnection);
+        await using var carrier = await h.AttachCarrierAsync(TvConnection, token);
+        await h.MarkReadyAsync(TvConnection, token);
+
+        // Act
+        using var response = route == "/play"
+            ? await h.SendAsync(HttpMethod.Get, PlayPath, TvConnection)
+            : await h.SendAsync(HttpMethod.Post, "/v2", TvConnection, body: new { pageUrl = V2Page });
+
+        // Assert: past the gate and the egress proof, which only run when the plugin would be handed the exit proxy.
+        Assert.Equal(expectedPluginError, await ErrorOf(response));
+        Assert.Contains(carrier.Opens, o => o.Host == EchoProbe.EchoHost);
+        Assert.True(h.ExitEcho.Requests > 0);
+    }
+
     [Fact(Timeout = 60000)]
     [Trait("Protocol", "SRV-KEY-02")]
-    public async Task ClaimRelease_NeedsTheTunnelToken_AndAfterReleasePlayIsDirect()
+    public async Task ClaimRelease_NeedsTheTunnelToken_AndAfterReleaseOnlyAVpnOffClientIsDirect()
     {
         await using var h = await VpnHarness.StartAsync();
         var token = await h.EnableAsync(TvConnection);
@@ -126,12 +215,14 @@ public sealed class VpnClientLiaisonBusinessRuleTests
         using var withoutToken = await h.SendAsync(HttpMethod.Post, "/vpn/disable", WindowsConnection, body: new { takeover = false });
         using var blocked = await h.SendAsync(HttpMethod.Get, PlayPath, WindowsConnection);
         using var withToken = await h.SendAsync(HttpMethod.Post, "/vpn/disable", TvConnection, body: new { takeover = false }, tunnelToken: token);
-        using var after = await h.SendAsync(HttpMethod.Get, PlayPath, WindowsConnection);
+        using var afterWantingVpn = await h.SendAsync(HttpMethod.Get, PlayPath, WindowsConnection);
+        using var after = await h.SendAsync(HttpMethod.Get, PlayPath, WindowsConnection, vpnOff: true);
 
         // Assert
         Assert.Equal(HttpStatusCode.Conflict, withoutToken.StatusCode);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, blocked.StatusCode);
         Assert.Equal(HttpStatusCode.OK, withToken.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, afterWantingVpn.StatusCode);
         Assert.Equal("play plugin not registered", await ErrorOf(after));
     }
 
@@ -345,6 +436,8 @@ public sealed class VpnClientLiaisonBusinessRuleTests
         public IpEcho HostEcho { get; }
 
         public IServiceProvider Services => _factory.Services;
+
+        public HttpClient Client => _client;
 
         public static async Task<VpnHarness> StartAsync([CallerMemberName] string test = "")
         {

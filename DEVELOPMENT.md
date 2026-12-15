@@ -99,6 +99,7 @@ pwsh ./scripts/run-from-source.ps1
 - The real service account ignores the switch (it logs a warning and keeps the sealed store), so setting it by mistake on an installed service changes nothing.
 - Without the switch, a source run answers `/vpn` profile calls with a 403 whose text names `Vpn:DevUserProfile` (`Vpn__DevUserProfile`) as the source-run option; that is the cue to enable it.
 - In dev mode the Client uploads its VPN profile to this dev store, so the profile is whatever the Client last uploaded. Set the key before the run starts; it is read at startup.
+- A source run with no stored profile answers `/play` and `/v2` with `503 {"error":"no vpn profile on this local-service"}` to any Client that wants VPN (the `X-Vardy-Vpn: 0` header is absent). It never serves them on your own network. To test without VPN, switch Use VPN off in the Client (it then sends `X-Vardy-Vpn: 0`); to test with VPN, enable the dev profile above. There is deliberately no bypass switch.
 - Only one LocalService runs at a time: stop the installed service before a source run.
 - Never write a profile, config or key into docs, logs, issues or commits.
 
