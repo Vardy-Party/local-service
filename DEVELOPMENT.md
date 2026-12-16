@@ -5,7 +5,7 @@
 - **.NET 11 SDK** (11.0.100 or a later 11.0 feature band). The root `global.json` pins it, and CI reads the same file via `actions/setup-dotnet` `global-json-file`, so a machine that only has SDK 10 gets a clear "install SDK 11" error.
 - **PowerShell** (`pwsh` or Windows PowerShell for Windows)
 - Git
-- **Google Chrome** if you will exercise `POST /v2`. Playwright Chromium is not enough for those pages.
+- For `POST /v2`: nothing extra. The service installs the full Playwright `chromium` build on first run and `/v2` prefers it. Installed Google Chrome / Chromium / Edge is a last-resort fallback, and `CHROME` / `Chrome:ExecutablePath` overrides both.
 
 V2 local bring-up (headed Chrome, `curl`, chip list, what the client can GET): **[docs/V2_CHROME.md](docs/V2_CHROME.md)**. Protocol vs `GET /play`: **[docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md)**.
 
@@ -51,7 +51,7 @@ SUMMARY mode=v1 host=pages.example.test frames=3 clicked=0/7 filter-failed=6 fai
 
 `clicked=N/M` is the selector/poster click tracker (clicks that landed out of those tried), `filter-failed` and `failed-hosts` are the request failures per host the V1 plugin reports (the plugin does not report blocked/allowed counts), `pageload` is when navigation completed, `elapsed` is the whole run, `playlist=found(<how>)` says how the playlist was found, and `plugins` lists the loaded packs with their informational versions. Only host names are printed, never URLs or query strings. V2 events carry no click or request diagnostics, so those fields read `n/a` in `--v2` runs.
 
-Without the two version properties the pins in `packaging/plugins.json` are used, restored from the `github-vardy-party` feed (authenticate it as in `NuGet.config`). `--v2` needs system Chrome. For `--vpn-conf <wg.conf>` supply your own `--wireproxy <exe>`; use a second WireGuard profile, never the one the Client uses, and do not commit or paste profiles. Output goes through a redactor, but review it before pasting it anywhere. Build with `-c Debug` while a source LocalService is running, so its binaries are not replaced.
+Without the two version properties the pins in `packaging/plugins.json` are used, restored from the `github-vardy-party` feed (authenticate it as in `NuGet.config`). `--v2` uses the Playwright `chromium` (or an installed Chrome as a last resort). For `--vpn-conf <wg.conf>` supply your own `--wireproxy <exe>`; use a second WireGuard profile, never the one the Client uses, and do not commit or paste profiles. Output goes through a redactor, but review it before pasting it anywhere. Build with `-c Debug` while a source LocalService is running, so its binaries are not replaced.
 
 Alternatively keep a git-ignored `NuGet.local.config` with an extra source for the folder and pass `--configfile NuGet.local.config` to `dotnet restore`.
 
@@ -181,7 +181,7 @@ The release build includes:
 dotnet test VardyParty.LocalService.slnx -c Debug --filter "Category!=Integration"
 ```
 
-Live Chrome fixture (requires installed Chrome; tests live in Strategies):
+Live Chrome fixture (requires a browser V2 can find: Playwright `chromium` or installed Chrome; tests live in Strategies):
 
 ```bash
 dotnet test ../Strategies/VardyParty.LocalService.V2.Scrape.Tests -c Debug --filter "Category=Integration"

@@ -608,8 +608,8 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
 // POST /v2
-// Match pages that wipe a Playwright-launched browser. The v2 plugin starts
-// installed Chrome and writes one V2PlayEvent JSON line as each chip is captured.
+// Match pages that wipe a Playwright-launched browser. The v2 plugin starts the
+// Playwright-installed chromium (or an explicit / installed Chrome) itself and writes one V2PlayEvent JSON line as each chip is captured.
 app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, ScrapeHealthReporter scrapeHealth, ScrapeHealthApiBaseAllowlist scrapeHealthAllowlist, ILogger<Program> requestLogger, CancellationToken ct) =>
 {
     var remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";

@@ -127,7 +127,7 @@ The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-res
 | 403 | Authenticated but missing `stream-viewer` / `read:streams` |
 | 404 | No chips / named stream / m3u8 |
 | 409 | Tab wiped to `about:blank` |
-| 422 | Chrome executable not found |
+| 422 | No browser found, or the explicit `Chrome:ExecutablePath` / `CHROME` file does not exist |
 | 500 | Unexpected exception |
 | 503 | VPN is wanted and no live exit can carry the request (see below), or v2 is disabled on this host |
 
@@ -154,7 +154,7 @@ The 503 is returned before any plugin runs, so a refused request never starts Ch
 
 ### Must run on the desktop (LocalService + Chrome)
 
-1. Open the MP match URL in **installed** Chrome (no `--enable-automation`).
+1. Open the MP match URL in a real Chrome-family browser process (the Playwright-installed `chromium` by default; no `--enable-automation`).
 2. Survive JS navigation to the player + `player.html` iframe.
 3. Select a chip when the client asked for a named stream.
 4. Observe the real `.m3u8` request and the **rewritten** media requests (`_s2=` / `video/mp2t`).
@@ -174,7 +174,7 @@ The 503 is returned before any plugin runs, so a refused request never starts Ch
 
 ## How LocalService implements the browser step
 
-1. Resolve Chrome via `CHROME`, `Chrome:ExecutablePath`, then OS-specific paths (Chrome, then Chromium, then Edge).
+1. Resolve the browser: an explicit `Chrome:ExecutablePath` or `CHROME` (it always wins; a missing file fails with 422), then the Playwright-installed full `chromium` under `PLAYWRIGHT_BROWSERS_PATH`, then, as a last resort, OS-specific installed paths (Chrome, then Chromium, then Edge).
 2. `Process.Start` with a throwaway `--user-data-dir`, `--remote-debugging-port`, `--exclude-switches=enable-automation`, and `--disable-blink-features=AutomationControlled`. Start tab is `about:blank`. Append `--dns-over-https-mode=automatic` and `--dns-over-https-templates=https://{ip}/dns-query` only when `X-Vardy-Doh` is `1` and `X-Vardy-Doh-Resolver` parses as an IP. A missing `X-Vardy-Doh` header, or `0`, means system DNS, so those flags are not passed. When `X-Vardy-Pop-Proxy` is accepted, do not pass `--dns-over-https-mode` or `--dns-over-https-templates` on that launch.
 3. Wait until `http://127.0.0.1:{port}/json/version` is up.
 4. Attach a **Network/Page/Input-only** CDP session (not Playwright `ConnectOverCDP`). Playwright enables Runtime and live MP tabs wipe to `about:blank`.

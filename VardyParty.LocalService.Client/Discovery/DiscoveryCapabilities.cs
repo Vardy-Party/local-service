@@ -13,8 +13,9 @@ public static class DiscoveryCapabilities
     public const string Mp = "v2";
 
     /// <summary>
-    /// Local service resolves v2 pages with installed Chrome
-    /// (<c>POST /v2</c>), not Playwright-launched Chromium.
+    /// Local service resolves v2 pages (<c>POST /v2</c>) with a browser it starts
+    /// itself (the Playwright-installed chromium, or an explicit / installed Chrome),
+    /// not a Playwright-launched Chromium.
     /// </summary>
     public const string V2Chrome = "v2.chrome";
 

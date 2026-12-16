@@ -75,7 +75,7 @@ dotnet nuget add source "C:\path\to\Strategies\artifacts\nuget" --name plugins-l
 |---|---|---|
 | `GET` | `/health` | Anonymous — `{ status, version, capabilities }` — `version` is the LocalService package semver |
 | `GET` | `/play/{*url}?stream=` | Auth0 Bearer required — V1/FB via Playwright (`V1ScrapePlugin`) |
-| `POST` | `/v2` | Auth0 Bearer required — V2 via installed Chrome (v2 plugin DLL, NDJSON) |
+| `POST` | `/v2` | Auth0 Bearer required — V2 via the Playwright-installed `chromium` (or an explicit/installed Chrome; v2 plugin DLL, NDJSON) |
 
 Error responses for unhandled execution failures return a stable `{ "error": "..." }` object only.
 Exception type/message stay in server logs.

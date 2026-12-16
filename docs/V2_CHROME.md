@@ -1,8 +1,8 @@
 # MP Chrome on your machine
 
-LocalService has a **second play protocol** for **V2** match pages. **V1/FB** pages stay on `GET /play/{url}`. V2 pages use **`POST /v2`**, which starts **installed Chrome** (Linux or Windows), not Playwright’s bundled Chromium.
+LocalService has a **second play protocol** for **V2** match pages. **V1/FB** pages stay on `GET /play/{url}`. V2 pages use **`POST /v2`**, which starts a real browser process with `Process.Start`. It prefers the full **`chromium`** build that Playwright installed under `PLAYWRIGHT_BROWSERS_PATH`; an explicit `CHROME` / `Chrome:ExecutablePath` overrides it; an installed Chrome / Chromium / Edge found by auto-detect is the last resort. V1 uses `chromium_headless_shell`, so a host that runs both installs both builds.
 
-Playwright-launched Chromium sets `navigator.webdriver`. Live V2 pages then wipe the tab to `about:blank` before any `.m3u8` is requested. This path `Process.Start`s real Chrome and attaches **Network-only CDP** (not Playwright `ConnectOverCDP`). `--remote-debugging-port` would otherwise imply `--enable-automation`; `/v2` passes `--exclude-switches=enable-automation`.
+A Playwright-*launched* Chromium sets `navigator.webdriver`. Live V2 pages then wipe the tab to `about:blank` before any `.m3u8` is requested. So `/v2` never launches the browser through Playwright: it `Process.Start`s the browser itself (headless=new when `Chrome:Headless` is true) and attaches **Network-only CDP** (not Playwright `ConnectOverCDP`). `--remote-debugging-port` would otherwise imply `--enable-automation`; `/v2` passes `--exclude-switches=enable-automation`.
 
 Read this file to run the work on a desktop. The request/response contract is in [V2_PROTOCOL.md](./V2_PROTOCOL.md). The plugin DLLs that implement the browser step are copied beside the host from [packaging/plugins.json](../packaging/plugins.json). The host project does not package-reference them.
 
@@ -10,18 +10,18 @@ Read this file to run the work on a desktop. The request/response contract is in
 
 - .NET 11 SDK
 - This repo on the PR branch (not `main` until it merges)
-- **Google Chrome** (preferred), or Chromium / Edge
+- Nothing extra on a host that runs the service with `Playwright:InstallBrowserOnStartup` (the default): it installs the full Playwright `chromium` build. Google Chrome / Chromium / Edge is only a last-resort fallback when no Playwright `chromium` is found.
 - A LAN client (phone / TV / desktop app) is optional for the first check — `curl` is enough
 
-The Linux Snap installs the Playwright Chromium build into its persistent common data on first launch. The Snap does not override the host library path, so both Playwright Chromium and the installed `/v2` browser use compatible system libraries.
+The Linux Snap installs the Playwright Chromium build into its persistent common data on first launch. The Snap does not override the host library path, so both V1 and `/v2` use compatible system libraries.
 
-| OS | Typical Chrome path |
+| OS | Typical installed Chrome path (last-resort auto-detect) |
 | --- | --- |
 | Windows | `C:\Program Files\Google\Chrome\Application\chrome.exe` |
 | Linux | `/usr/bin/google-chrome-stable` or `/usr/bin/google-chrome` |
 | macOS | `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` |
 
-Override with environment variable `CHROME` or `appsettings` `Chrome:ExecutablePath`.
+Override with environment variable `CHROME` or `appsettings` `Chrome:ExecutablePath`. An explicit path always wins; if the file does not exist, `/v2` fails with HTTP 422 and does not fall back to another browser.
 
 ## Checkout and build
 
@@ -43,7 +43,7 @@ dotnet test ../Strategies/VardyParty.LocalService.V2.Scrape.Tests -c Debug --fil
 
 ## Run LocalService as a console (best for first bring-up)
 
-Do **not** install the Windows service until `POST /v2` works in a console. A console lets you see Chrome (if headed) and the logs.
+Do **not** install the Windows service until `POST /v2` works in a console. A console lets you see the browser (if headed) and the logs.
 
 Auth0 **Domain** + **Audience** are required (same tenant as the Client). Set via user-secrets or env (`AUTH0_DOMAIN` / `AUTH0_AUDIENCE`). See [DEVELOPMENT.md](../DEVELOPMENT.md#auth0-required).
 
@@ -149,21 +149,21 @@ V1/FB and other classic sites: keep using `GET /play/{escapedUrl}`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Chrome:Headless` | `true` | `--headless=new` when true. Windows keeps Chromium's process sandbox (no `--no-sandbox`). |
-| `Chrome:ExecutablePath` | unset | Full path to `chrome.exe` / `google-chrome` |
+| `Chrome:ExecutablePath` | unset | Full path to a browser executable. Overrides the Playwright `chromium`; a missing file gives 422 |
 | env `CHROME` | unset | Same override as executable path |
 
-Playwright Chromium is **still** installed for `GET /play`. `/v2` must not launch it.
+The browser order is: explicit `Chrome:ExecutablePath` / `CHROME`, then the Playwright-installed full `chromium` under `PLAYWRIGHT_BROWSERS_PATH` (V2 does not use `chromium-headless-shell`, which is V1's), then an installed Chrome / Chromium / Edge. `/v2` must not *launch* Chromium through Playwright.
 
 ## Linux Snap
 
-The Snap runs LocalService as a daemon. On first launch it downloads Playwright Chromium (for `GET /play`) into `$SNAP_COMMON/browsers`, which is `/var/snap/vardyparty-local-service/common/browsers`. `POST /v2` still uses a host-installed Google Chrome or Chromium, found by the auto-detection described above; install one on the host, or set `CHROME` / `Chrome:ExecutablePath`.
+The Snap runs LocalService as a daemon. On first launch it downloads Playwright Chromium (for `GET /play`) into `$SNAP_COMMON/browsers`, which is `/var/snap/vardyparty-local-service/common/browsers`. `POST /v2` uses the full Playwright `chromium` build from the same folder, so nothing needs installing on the host. The snap sets no `Chrome__ExecutablePath`; set `CHROME` / `Chrome:ExecutablePath` only to override it.
 
 ## Troubleshooting on your machine
 
 | Symptom | What to check |
 | --- | --- |
-| HTTP 422, Chrome not found | Install Chrome, or set `CHROME` / `Chrome:ExecutablePath` |
-| HTTP 409, `wipedToAboutBlank` | Confirm logs say `system-chrome` and the path is Google Chrome, not `.playwright`. Do not open DevTools on that tab. `/v2` must not use Playwright `ConnectOverCDP`. Try `Headless: false`. DoH follows the client (`X-Vardy-Doh` / `X-Vardy-Doh-Resolver`); missing header means system DNS. |
+| HTTP 422, no browser found, or an explicit browser path that does not exist | Fix or remove `CHROME` / `Chrome:ExecutablePath` (a missing explicit path never falls back), let the service install Playwright `chromium` (not only the headless shell), or install Chrome |
+| HTTP 409, `wipedToAboutBlank` | Confirm the logs show the browser source and file name you expect (a full `chromium`, not the headless shell). Do not open DevTools on that tab. `/v2` must not use Playwright `ConnectOverCDP`. Try `Headless: false`. DoH follows the client (`X-Vardy-Doh` / `X-Vardy-Doh-Resolver`); missing header means system DNS. |
 | HTTP 404, no m3u8 | Match not live / countdown, wrong chip, or HLS only in a player popup/iframe. `/v2` blocks ad/popunder hosts and must not `--block-new-web-contents`. Try `--list` / `listOnly`. |
 | Client health fails on `.json` | Expected. Probe `rewrittenSegments` with iframe `Origin`. |
 | `/v2` times out from the app | Raise the HTTP timeout to ≥ 60s for this endpoint only. `GET /play` can stay shorter. |
