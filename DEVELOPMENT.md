@@ -372,7 +372,6 @@ The host restores from nuget.org and the plugins come from `local-nuget/`, so th
 | --- | --- |
 | `ASPNETCORE_CONTENTROOT` | A snap daemon's cwd is not the payload dir; without it `appsettings.json` (Auth0 injected at release) and `appsettings.Local.json` are not found |
 | `Discovery__ManageFirewallRules=false` | Disables `FirewallRuleService` for the snap on **every** OS the yaml is used on (not Windows-only). The Linux ufw / firewall-cmd / iptables paths are skipped, so HTTP 5019-5573 and UDP 40129-40189 must already be reachable through the host firewall for LAN discovery |
-| `Chrome__ExecutablePath` | Points `/v2` at `$SNAP/opt/vardyparty-local-service/chrome-launcher`. Nothing in this repo creates that file; the payload must supply it, otherwise `/v2` has no working Chrome (an explicit missing path overrides system Chrome auto-detection) |
 | `Playwright__InstallBrowserOnStartup=true` | Maps to `Playwright:InstallBrowserOnStartup` (default `true`, so a no-op today). Set explicitly so a future default change does not silently alter the snap |
 | `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` | Runs .NET without ICU culture data (no ICU dependency in the snap) |
 | `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` | `ubuntu22.04-x64` in the yaml (amd64). `build-local-release.ps1` rewrites it to `ubuntu22.04-arm64` for the arm64 snap (a Windows host cross-build or an arm64 Linux host); any other arm64 build must do the same |
