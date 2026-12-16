@@ -10,7 +10,7 @@ Read this file to run the work on a desktop. The request/response contract is in
 
 - .NET 11 SDK
 - This repo on the PR branch (not `main` until it merges)
-- Nothing extra on a host that runs the service with `Playwright:InstallBrowserOnStartup` (the default): it installs the full Playwright `chromium` build. Google Chrome / Chromium / Edge is only a last-resort fallback when no Playwright `chromium` is found.
+- Nothing to install by hand while `Playwright:InstallBrowserOnStartup` is `true` (the default). On start the service installs the Playwright browsers (`playwright install chromium`: the full `chromium` build for V2 and the headless shell for V1, side by side) when **either** build is missing, so an upgraded host gets the full build on its next start and a host with both downloads nothing. Offline hosts: run `playwright install chromium` once with internet access, or set `CHROME` / `Chrome:ExecutablePath`. Google Chrome / Chromium / Edge is only a last-resort fallback when no Playwright `chromium` is found.
 - A LAN client (phone / TV / desktop app) is optional for the first check — `curl` is enough
 
 The Linux Snap installs the Playwright Chromium build into its persistent common data on first launch. The Snap does not override the host library path, so both V1 and `/v2` use compatible system libraries.

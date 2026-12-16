@@ -329,27 +329,10 @@ if (!skipLanHost)
     {
         Console.WriteLine("Playwright browser installation on startup is disabled by configuration.");
     }
-    else if (!PlaywrightBrowsers.HasLaunchableHeadlessShell(browsersPath))
+    else
     {
-        Console.WriteLine($"Playwright Chromium not usable at '{browsersPath}' (missing or incomplete) — running install (requires internet access)...");
-
-        try
-        {
-            Directory.CreateDirectory(browsersPath);
-            var exitCode = Microsoft.Playwright.Program.Main(["install", "chromium"]);
-            if (exitCode != 0)
-            {
-                Console.Error.WriteLine($"Playwright Chromium install failed with exit code {exitCode}. Service discovery will continue, but /play requests may fail until browsers are installed.");
-            }
-            else
-            {
-                Console.WriteLine("Playwright Chromium installed.");
-            }
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"Playwright Chromium install failed: {ex.Message}. Service discovery will continue, but /play requests may fail until browsers are installed.");
-        }
+        // Installs when either the V1 headless shell or the V2 full chromium is missing.
+        PlaywrightBrowsers.EnsureInstalled(browsersPath, Microsoft.Playwright.Program.Main, Console.Out, Console.Error);
     }
 }
 

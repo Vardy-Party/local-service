@@ -5,7 +5,7 @@
 - **.NET 11 SDK** (11.0.100 or a later 11.0 feature band). The root `global.json` pins it, and CI reads the same file via `actions/setup-dotnet` `global-json-file`, so a machine that only has SDK 10 gets a clear "install SDK 11" error.
 - **PowerShell** (`pwsh` or Windows PowerShell for Windows)
 - Git
-- For `POST /v2`: nothing extra. The service installs the full Playwright `chromium` build on first run and `/v2` prefers it. Installed Google Chrome / Chromium / Edge is a last-resort fallback, and `CHROME` / `Chrome:ExecutablePath` overrides both.
+- For `POST /v2`: nothing to install by hand. On start the service installs the Playwright browsers (`playwright install chromium`: the full `chromium` build for V2 and the headless shell for V1, side by side) when **either** build is missing, so an upgraded host gets the full build on its next start and a host with both downloads nothing. Offline hosts: run `playwright install chromium` once with internet access, or set `CHROME` / `Chrome:ExecutablePath`. `/v2` prefers the full build; an installed Google Chrome / Chromium / Edge is a last-resort fallback, and `CHROME` / `Chrome:ExecutablePath` overrides both.
 
 V2 local bring-up (headed Chrome, `curl`, chip list, what the client can GET): **[docs/V2_CHROME.md](docs/V2_CHROME.md)**. Protocol vs `GET /play`: **[docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md)**.
 

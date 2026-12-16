@@ -95,6 +95,8 @@ These fields are carried on the NDJSON `chip` line (and `streams` on the `chips`
 }
 ```
 
+The `browser` object above is an example only. `chromePath` and `engine` reflect whichever browser ran; by default that is the Playwright-installed `chromium` under `PLAYWRIGHT_BROWSERS_PATH`, not a system Chrome such as `/usr/bin/google-chrome-stable` (used only for an explicit `CHROME` / `Chrome:ExecutablePath`, or as the last-resort auto-detect).
+
 `url` + `requestHeaders` are enough for existing `M3U8Response` deserializers. Extra fields are for health and later playback.
 
 ### Streaming response
