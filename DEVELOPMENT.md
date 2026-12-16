@@ -5,7 +5,7 @@
 - **.NET 11 SDK** (11.0.100 or a later 11.0 feature band). The root `global.json` pins it, and CI reads the same file via `actions/setup-dotnet` `global-json-file`, so a machine that only has SDK 10 gets a clear "install SDK 11" error.
 - **PowerShell** (`pwsh` or Windows PowerShell for Windows)
 - Git
-- **Google Chrome** if you will exercise `POST /v2`. Playwright Chromium is not enough for those pages.
+- For `POST /v2`: nothing to install by hand. On start the service installs the Playwright browsers (`playwright install chromium`: the full `chromium` build for V2 and the headless shell for V1, side by side) when **either** build is missing, so an upgraded host gets the full build on its next start and a host with both downloads nothing. Offline hosts: run `playwright install chromium` once with internet access, or set `CHROME` / `Chrome:ExecutablePath`. `/v2` prefers the full build; an installed Google Chrome / Chromium / Edge is a last-resort fallback, and `CHROME` / `Chrome:ExecutablePath` overrides both.
 
 V2 local bring-up (headed Chrome, `curl`, chip list, what the client can GET): **[docs/V2_CHROME.md](docs/V2_CHROME.md)**. Protocol vs `GET /play`: **[docs/V2_PROTOCOL.md](docs/V2_PROTOCOL.md)**.
 
@@ -51,7 +51,7 @@ SUMMARY mode=v1 host=pages.example.test frames=3 clicked=0/7 filter-failed=6 fai
 
 `clicked=N/M` is the selector/poster click tracker (clicks that landed out of those tried), `filter-failed` and `failed-hosts` are the request failures per host the V1 plugin reports (the plugin does not report blocked/allowed counts), `pageload` is when navigation completed, `elapsed` is the whole run, `playlist=found(<how>)` says how the playlist was found, and `plugins` lists the loaded packs with their informational versions. Only host names are printed, never URLs or query strings. V2 events carry no click or request diagnostics, so those fields read `n/a` in `--v2` runs.
 
-Without the two version properties the pins in `packaging/plugins.json` are used, restored from the `github-vardy-party` feed (authenticate it as in `NuGet.config`). `--v2` needs system Chrome. For `--vpn-conf <wg.conf>` supply your own `--wireproxy <exe>`; use a second WireGuard profile, never the one the Client uses, and do not commit or paste profiles. Output goes through a redactor, but review it before pasting it anywhere. Build with `-c Debug` while a source LocalService is running, so its binaries are not replaced.
+Without the two version properties the pins in `packaging/plugins.json` are used, restored from the `github-vardy-party` feed (authenticate it as in `NuGet.config`). `--v2` uses the Playwright `chromium` (or an installed Chrome as a last resort). For `--vpn-conf <wg.conf>` supply your own `--wireproxy <exe>`; use a second WireGuard profile, never the one the Client uses, and do not commit or paste profiles. Output goes through a redactor, but review it before pasting it anywhere. Build with `-c Debug` while a source LocalService is running, so its binaries are not replaced.
 
 Alternatively keep a git-ignored `NuGet.local.config` with an extra source for the folder and pass `--configfile NuGet.local.config` to `dotnet restore`.
 
@@ -99,6 +99,7 @@ pwsh ./scripts/run-from-source.ps1
 - The real service account ignores the switch (it logs a warning and keeps the sealed store), so setting it by mistake on an installed service changes nothing.
 - Without the switch, a source run answers `/vpn` profile calls with a 403 whose text names `Vpn:DevUserProfile` (`Vpn__DevUserProfile`) as the source-run option; that is the cue to enable it.
 - In dev mode the Client uploads its VPN profile to this dev store, so the profile is whatever the Client last uploaded. Set the key before the run starts; it is read at startup.
+- A source run with no stored profile answers `/play` and `/v2` with `503 {"error":"no vpn profile on this local-service"}` to any Client that wants VPN (the `X-Vardy-Vpn: 0` header is absent). It never serves them on your own network. To test without VPN, switch Use VPN off in the Client (it then sends `X-Vardy-Vpn: 0`); to test with VPN, enable the dev profile above. There is deliberately no bypass switch.
 - Only one LocalService runs at a time: stop the installed service before a source run.
 - Never write a profile, config or key into docs, logs, issues or commits.
 
@@ -180,7 +181,7 @@ The release build includes:
 dotnet test VardyParty.LocalService.slnx -c Debug --filter "Category!=Integration"
 ```
 
-Live Chrome fixture (requires installed Chrome; tests live in Strategies):
+Live Chrome fixture (requires a browser V2 can find: Playwright `chromium` or installed Chrome; tests live in Strategies):
 
 ```bash
 dotnet test ../Strategies/VardyParty.LocalService.V2.Scrape.Tests -c Debug --filter "Category=Integration"
@@ -371,7 +372,6 @@ The host restores from nuget.org and the plugins come from `local-nuget/`, so th
 | --- | --- |
 | `ASPNETCORE_CONTENTROOT` | A snap daemon's cwd is not the payload dir; without it `appsettings.json` (Auth0 injected at release) and `appsettings.Local.json` are not found |
 | `Discovery__ManageFirewallRules=false` | Disables `FirewallRuleService` for the snap on **every** OS the yaml is used on (not Windows-only). The Linux ufw / firewall-cmd / iptables paths are skipped, so HTTP 5019-5573 and UDP 40129-40189 must already be reachable through the host firewall for LAN discovery |
-| `Chrome__ExecutablePath` | Points `/v2` at `$SNAP/opt/vardyparty-local-service/chrome-launcher`. Nothing in this repo creates that file; the payload must supply it, otherwise `/v2` has no working Chrome (an explicit missing path overrides system Chrome auto-detection) |
 | `Playwright__InstallBrowserOnStartup=true` | Maps to `Playwright:InstallBrowserOnStartup` (default `true`, so a no-op today). Set explicitly so a future default change does not silently alter the snap |
 | `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` | Runs .NET without ICU culture data (no ICU dependency in the snap) |
 | `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` | `ubuntu22.04-x64` in the yaml (amd64). `build-local-release.ps1` rewrites it to `ubuntu22.04-arm64` for the arm64 snap (a Windows host cross-build or an arm64 Linux host); any other arm64 build must do the same |
@@ -479,7 +479,7 @@ This repo does not build installers. CI is [ci.yml](.github/workflows/ci.yml). H
 **Stored in:** `<Version>` in `VardyParty.LocalService/VardyParty.LocalService.csproj` (kept in sync with `snap/snapcraft.yaml`).
 The Runtime NuGet version is that value. This repo does **not** cut GitHub Releases and does **not** own the bump decision.
 
-**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / plugin pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages. A hand bump here is allowed only to republish the host when an M3U8-resolver release needs a version tag that is already taken or has no Runtime package; `packaging/RUNTIME_CHANGELOG.md` records which versions were bumped that way, and M3U8-resolver's next patch bump starts from the `<Version>` in `VardyParty.LocalService.csproj`. 1.1.34 is such a hand bump: it publishes the Mullvad VPN host (see `packaging/RUNTIME_CHANGELOG.md`), which 1.1.33 does not contain. 1.2.0 is another: the next release has to be higher than the 1.1.48 already installed. 1.2.1 is another: it publishes the plugin bridge fix for compiler-generated async iterators, and M3U8-resolver's next patch bump starts from 1.2.1.
+**Ship a new version number:** the private M3U8-resolver release path patch-bumps LocalService (and related Client / plugin pins), commits those bumps so HEAD matches the artifacts, then consumes the published `VardyParty.LocalService.Runtime.<rid>` packages. Do not bump `<Version>` in ordinary product PRs on this repo just to republish packages. A hand bump here is allowed only to republish the host when an M3U8-resolver release needs a version tag that is already taken or has no Runtime package; `packaging/RUNTIME_CHANGELOG.md` records which versions were bumped that way, and M3U8-resolver's next patch bump starts from the `<Version>` in `VardyParty.LocalService.csproj`. 1.1.34 is such a hand bump: it publishes the Mullvad VPN host (see `packaging/RUNTIME_CHANGELOG.md`), which 1.1.33 does not contain. 1.2.0 is another: the next release has to be higher than the 1.1.48 already installed. 1.2.1 is another: it publishes the plugin bridge fix for compiler-generated async iterators. 1.2.2 is another: it republishes the Linux Runtime packages with the Playwright driver that 1.2.1 left out, and it ships the VPN fail-closed rule (`/v2` and `/play` for a Client that wants VPN go through the exit or get a 503, never direct), and M3U8-resolver's next patch bump starts from 1.2.2.
 
 When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets** pushes the new host packages (`--skip-duplicate`, so an unchanged version will not overwrite an existing feed entry).
 

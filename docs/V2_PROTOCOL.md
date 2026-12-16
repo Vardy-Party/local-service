@@ -95,6 +95,8 @@ These fields are carried on the NDJSON `chip` line (and `streams` on the `chips`
 }
 ```
 
+The `browser` object above is an example only. `chromePath` and `engine` reflect whichever browser ran; by default that is the Playwright-installed `chromium` under `PLAYWRIGHT_BROWSERS_PATH`, not a system Chrome such as `/usr/bin/google-chrome-stable` (used only for an explicit `CHROME` / `Chrome:ExecutablePath`, or as the last-resort auto-detect).
+
 `url` + `requestHeaders` are enough for existing `M3U8Response` deserializers. Extra fields are for health and later playback.
 
 ### Streaming response
@@ -127,16 +129,34 @@ The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-res
 | 403 | Authenticated but missing `stream-viewer` / `read:streams` |
 | 404 | No chips / named stream / m3u8 |
 | 409 | Tab wiped to `about:blank` |
-| 422 | Chrome executable not found |
+| 422 | No browser found, or the explicit `Chrome:ExecutablePath` / `CHROME` file does not exist |
 | 500 | Unexpected exception |
+| 503 | VPN is wanted and no live exit can carry the request (see below), or v2 is disabled on this host |
 
 `GET /play` uses the same Auth0 gate. `GET /health` remains anonymous for discovery.
+
+### VPN: fail closed when the Client wants it
+
+Applies to `POST /v2` and `GET /play`. The Client states what it wants with `X-Vardy-Vpn`: `0` means Use VPN is off on that device; header absent (or any other value) means the Client wants VPN.
+
+- `X-Vardy-Vpn: 0`: served direct, as before.
+- Anything else: the request is served through the VPN exit of a live, ready tunnel, or it is refused with `503` and `{"error": "<reason>"}`. It is never served on the host PC's own network, whatever the stored profile state.
+
+| `error` | Meaning |
+| --- | --- |
+| `no vpn profile on this local-service` | This local-service has never stored a VPN profile (a fresh install, or a source run without `Vpn:DevUserProfile`). |
+| `vpn exit is offline` | A profile exists but cannot carry the request: unreadable, not enabled, exit not ready, or this connection's tunnel is not up. |
+| `vpn egress not verified` | A live exit failed the egress proof (the `detail` field says why). |
+
+**Compute-share relay.** The host agent calls this host's own loopback `/v2` and `/play` for a paired phone, with `X-Vardy-Pop-Proxy` set to the relay tunnel, so page and stream traffic leaves from the phone and not from the host PC's network (Chrome's own Google infrastructure hosts, see `PopProxyDirect`, still leave the host directly, as before). Those calls are not subject to the rule above: the agent replaces whatever `X-Vardy-Vpn` the guest sent with `0`, and never routes a relayed call through this host's own VPN exit. A guest could already send `X-Vardy-Vpn: 0` itself, so this grants nothing new; it stops a host with no profile from answering every relayed call with `503 no vpn profile on this local-service`. Covered by `ComputeHostAgentTests.RelayedCall_IsMarkedAsNotUsingTheHostsOwnNetwork_WhateverTheGuestSent` and `VpnClientLiaisonBusinessRuleTests.WhenAPairedPhoneRelaysACall_TheHostDoesNotRefuseIt_AndDoesNotUseItsOwnExit`.
+
+The 503 is returned before any plugin runs, so a refused request never starts Chrome. The success response does not say which route was used; a Client that wants VPN knows it was the exit because the alternative is a 503.
 
 ## Split of work
 
 ### Must run on the desktop (LocalService + Chrome)
 
-1. Open the MP match URL in **installed** Chrome (no `--enable-automation`).
+1. Open the MP match URL in a real Chrome-family browser process (the Playwright-installed `chromium` by default; no `--enable-automation`).
 2. Survive JS navigation to the player + `player.html` iframe.
 3. Select a chip when the client asked for a named stream.
 4. Observe the real `.m3u8` request and the **rewritten** media requests (`_s2=` / `video/mp2t`).
@@ -156,7 +176,7 @@ The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-res
 
 ## How LocalService implements the browser step
 
-1. Resolve Chrome via `CHROME`, `Chrome:ExecutablePath`, then OS-specific paths (Chrome, then Chromium, then Edge).
+1. Resolve the browser: an explicit `Chrome:ExecutablePath` or `CHROME` (it always wins; a missing file fails with 422), then the Playwright-installed full `chromium` under `PLAYWRIGHT_BROWSERS_PATH`, then, as a last resort, OS-specific installed paths (Chrome, then Chromium, then Edge).
 2. `Process.Start` with a throwaway `--user-data-dir`, `--remote-debugging-port`, `--exclude-switches=enable-automation`, and `--disable-blink-features=AutomationControlled`. Start tab is `about:blank`. Append `--dns-over-https-mode=automatic` and `--dns-over-https-templates=https://{ip}/dns-query` only when `X-Vardy-Doh` is `1` and `X-Vardy-Doh-Resolver` parses as an IP. A missing `X-Vardy-Doh` header, or `0`, means system DNS, so those flags are not passed. When `X-Vardy-Pop-Proxy` is accepted, do not pass `--dns-over-https-mode` or `--dns-over-https-templates` on that launch.
 3. Wait until `http://127.0.0.1:{port}/json/version` is up.
 4. Attach a **Network/Page/Input-only** CDP session (not Playwright `ConnectOverCDP`). Playwright enables Runtime and live MP tabs wipe to `about:blank`.

@@ -26,11 +26,76 @@ env:
   NUGET_FEED_URL: https://nuget.pkg.github.com/Vardy-Party/index.json
 
 jobs:
-  pack-runtime:
-    name: Pack runtime (${{ matrix.rid }})
+  # The CI run's own conclusion is not used: the informational macOS job is often cancelled
+  # for runner capacity, which turns the whole run into a failure although every required
+  # job passed. This gate reads the job records of that run and publishes when the six
+  # required jobs succeeded (see .github/scripts/PublishGate.ps1). Everything else is kept:
+  # only this repository, only CI runs triggered by a push to main of this repository (never
+  # a fork or a pull request), and --skip-duplicate on the push.
+  #
+  # A manual dispatch is not checked against CI, so it is only allowed on main: NuGet versions
+  # are immutable, and a dispatch from a feature branch would publish untested code for good.
+  # On main the code is what merged through the required checks. If a required job is MISSING
+  # from the CI run (a job was renamed in ci.yml), the gate fails so the drift is red; a
+  # required job that failed or was cancelled only stops the publish (a warning annotation).
+  gate:
+    name: Required CI jobs passed
     if: |
       github.repository == 'Vardy-Party/local-service' &&
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Read the required CI jobs
+        id: decide
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            'publish=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host 'Manual dispatch on main: publishing.'
+            exit 0
+          }
+          . ./.github/scripts/PublishGate.ps1
+          $json = gh api "repos/${{ github.repository }}/actions/runs/$($env:RUN_ID)/jobs?per_page=100" --paginate --jq '.jobs[] | {name, conclusion}'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the CI run jobs.' }
+          $jobs = @($json | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
+          $jobs | ForEach-Object { Write-Host "$($_.name): $($_.conclusion)" }
+          $result = Test-RequiredCiJobsPassed -Jobs $jobs
+          if ($result.Passed) {
+            'publish=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host 'All required CI jobs passed; the macOS result is ignored.'
+          }
+          else {
+            'publish=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            if ($result.Missing.Count -gt 0) {
+              # A required name with no job record: ci.yml and PublishGate.ps1 have drifted apart.
+              Write-Host "::error title=Publish gate::Required CI job(s) not found in the CI run: $($result.Missing -join '; '). A job was renamed in ci.yml: update Get-RequiredCiJobNames in .github/scripts/PublishGate.ps1."
+              exit 1
+            }
+
+            Write-Host "::warning title=Publish gate::Not publishing: $($result.Problems -join '; ')"
+          }
+
+  pack-runtime:
+    name: Pack runtime (${{ matrix.rid }})
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
