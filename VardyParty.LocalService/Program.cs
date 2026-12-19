@@ -286,11 +286,7 @@ if (!skipLanHost)
     StrategyPlugins.Register(builder.Services, builder.Configuration);
 
     // ── LAN discovery ─────────────────────────────────────────────────────────────
-    builder.Services.AddSingleton<FirewallRuleService>();
-    builder.Services.AddSingleton<IFirewallRuleService>(sp => sp.GetRequiredService<FirewallRuleService>());
-    builder.Services.AddHostedService(sp => sp.GetRequiredService<FirewallRuleService>());
-    builder.Services.AddHostedService<UdpDiscoveryService>();
-    builder.Services.AddHostedService<MdnsAdvertisementService>();
+    builder.Services.AddDiscoveryServices(builder.Configuration);
 
     // ── Playwright first-run browser install ─────────────────────────────────────
     var configuredBrowsersPath = builder.Configuration["Playwright:BrowsersPath"] ?? "./browsers";
@@ -442,13 +438,26 @@ lifetime.ApplicationStarted.Register(() =>
             runtimeState.HttpPort,
             httpEnabled ? "deprecated (kept for one release for older clients)" : "off on the LAN (loopback kept for remote compute)");
     }
-    logger.LogInformation("✓ Discovery configured: UDP [{UdpPorts}], mDNS {ServiceType}, HTTP ports [{HttpPorts}], active port {HttpPort}",
-        string.Join(", ", configuredUdpPorts),
-        DiscoveryProtocol.ServiceType,
-        string.Join(", ", DiscoveryProtocol.HttpPorts),
-        runtimeState.HttpPort);
-    logger.LogInformation("ℹ Firewall rules will be created for both 'Private' and 'Public' network profiles to ensure LAN discovery.");
-    logger.LogInformation("ℹ If clients still cannot discover this service, check: (1) Firewall rules exist in Windows Defender, (2) Network is not in 'Public' profile, (3) UDP/TCP ports are not blocked by corporate policies.");
+    var discoveryOn = DiscoverySwitch.IsEnabled(app.Configuration);
+    if (DiscoverySwitch.InvalidValue(app.Configuration) is { } invalidDiscovery)
+    {
+        logger.LogWarning("{Key}='{Value}' is not true or false; discovery stays on.", DiscoverySwitch.EnabledKey, invalidDiscovery);
+    }
+
+    if (discoveryOn)
+    {
+        logger.LogInformation("✓ Discovery configured: UDP [{UdpPorts}], mDNS {ServiceType}, HTTP ports [{HttpPorts}], active port {HttpPort}",
+            string.Join(", ", configuredUdpPorts),
+            DiscoveryProtocol.ServiceType,
+            string.Join(", ", DiscoveryProtocol.HttpPorts),
+            runtimeState.HttpPort);
+        logger.LogInformation("ℹ Firewall rules will be created for both 'Private' and 'Public' network profiles to ensure LAN discovery.");
+        logger.LogInformation("ℹ If clients still cannot discover this service, check: (1) Firewall rules exist in Windows Defender, (2) Network is not in 'Public' profile, (3) UDP/TCP ports are not blocked by corporate policies.");
+    }
+    else
+    {
+        logger.LogWarning("Discovery is off ({Key}=false): no UDP replies, no mDNS advertisement and no firewall rule changes. Clients must be given this address ({HttpPort}).", DiscoverySwitch.EnabledKey, runtimeState.HttpPort);
+    }
     if (!skipLanHost)
     {
         _ = ResumeSavedHostShareAsync(app.Services, lifetime.ApplicationStopping);

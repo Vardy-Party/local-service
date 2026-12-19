@@ -364,6 +364,10 @@ The host restores from nuget.org and the plugins come from `local-nuget/`, so th
 
 (`build-release-msix-pair.ps1` forwards to the same script.)
 
+#### Running a second instance without answering for the first
+
+`Discovery:Enabled` (env `Discovery__Enabled`, default `true`). `false` skips the UDP discovery replies, the mDNS advertisement and the firewall rule manager, while HTTP and HTTPS keep listening. With discovery off the instance creates **no firewall rules at all**, including the rules for its own HTTP and HTTPS ports, so those ports must already be reachable (it also no longer removes or re-creates the machine-wide `VardyParty*` rules the first instance depends on). Use it for a test instance on a machine that already runs a service (WSL mirrored networking shares ports and UDP with Windows), together with a free HTTP port. Anything other than `true`/`false` is ignored with a warning and discovery stays on. A conformance host (`Conformance:*`) has its own discovery settings and ignores this key.
+
 #### Snap env (classic)
 
 `snap/snapcraft.yaml` sets the following for the `service` daemon (Linux only; Windows and macOS installs are unaffected):
