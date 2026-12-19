@@ -289,8 +289,7 @@ if (!skipLanHost)
     builder.Services.AddSingleton<FirewallRuleService>();
     builder.Services.AddSingleton<IFirewallRuleService>(sp => sp.GetRequiredService<FirewallRuleService>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<FirewallRuleService>());
-    builder.Services.AddHostedService<UdpDiscoveryService>();
-    builder.Services.AddHostedService<MdnsAdvertisementService>();
+    builder.Services.AddDiscoveryResponders(builder.Configuration);
 
     // ── Playwright first-run browser install ─────────────────────────────────────
     var configuredBrowsersPath = builder.Configuration["Playwright:BrowsersPath"] ?? "./browsers";
@@ -441,6 +440,10 @@ lifetime.ApplicationStarted.Register(() =>
             runtimeState.CertSha256?.Invoke(),
             runtimeState.HttpPort,
             httpEnabled ? "deprecated (kept for one release for older clients)" : "off on the LAN (loopback kept for remote compute)");
+    }
+    if (!DiscoverySwitch.IsEnabled(app.Configuration))
+    {
+        logger.LogWarning("Discovery is off ({Key}=false): no UDP replies and no mDNS advertisement. Clients must be given this address.", DiscoverySwitch.EnabledKey);
     }
     logger.LogInformation("✓ Discovery configured: UDP [{UdpPorts}], mDNS {ServiceType}, HTTP ports [{HttpPorts}], active port {HttpPort}",
         string.Join(", ", configuredUdpPorts),
