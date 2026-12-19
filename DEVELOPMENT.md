@@ -366,13 +366,16 @@ The host restores from nuget.org and the plugins come from `local-nuget/`, so th
 
 #### Snap env (classic)
 
+### Running a second instance without answering for the first
+
+`Discovery:Enabled` (env `Discovery__Enabled`, default `true`). `false` skips the UDP discovery replies, the mDNS advertisement and the firewall rule manager (it would otherwise remove and re-create the machine-wide `VardyParty*` rules the first instance depends on), while HTTP and HTTPS keep listening. Use it for a test instance on a machine that already runs a service (WSL mirrored networking shares ports and UDP with Windows), together with a free HTTP port. Anything other than `true`/`false` is ignored with a warning and discovery stays on. A conformance host (`Conformance:*`) has its own discovery settings and ignores this key.
+
 `snap/snapcraft.yaml` sets the following for the `service` daemon (Linux only; Windows and macOS installs are unaffected):
 
 | Variable | Why |
 | --- | --- |
 | `ASPNETCORE_CONTENTROOT` | A snap daemon's cwd is not the payload dir; without it `appsettings.json` (Auth0 injected at release) and `appsettings.Local.json` are not found |
 | `Discovery__ManageFirewallRules=false` | Disables `FirewallRuleService` for the snap on **every** OS the yaml is used on (not Windows-only). The Linux ufw / firewall-cmd / iptables paths are skipped, so HTTP 5019-5573 and UDP 40129-40189 must already be reachable through the host firewall for LAN discovery |
-| `Discovery__Enabled` (not set in the yaml) | `Discovery:Enabled`, default `true`. `false` skips the UDP discovery replies and the mDNS advertisement while HTTP/HTTPS keep listening. Use it for a second test instance on a machine that already runs a service (e.g. WSL mirrored networking shares ports and UDP with Windows), together with a free HTTP port |
 | `Playwright__InstallBrowserOnStartup=true` | Maps to `Playwright:InstallBrowserOnStartup` (default `true`, so a no-op today). Set explicitly so a future default change does not silently alter the snap |
 | `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` | Runs .NET without ICU culture data (no ICU dependency in the snap) |
 | `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` | `ubuntu22.04-x64` in the yaml (amd64). `build-local-release.ps1` rewrites it to `ubuntu22.04-arm64` for the arm64 snap (a Windows host cross-build or an arm64 Linux host); any other arm64 build must do the same |

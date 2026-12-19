@@ -36,8 +36,15 @@ public sealed class DiscoverySwitchTests
 
     [Theory]
     [InlineData("true", true)]
+    [InlineData("TRUE", true)]
     [InlineData("false", false)]
-    public void IsEnabled_HonoursConfiguredValue(string value, bool expected)
+    [InlineData("False", false)]
+    [InlineData("", true)]
+    [InlineData("  ", true)]
+    [InlineData("off", true)]
+    [InlineData("0", true)]
+    [InlineData("no", true)]
+    public void IsEnabled_ParsesBooleansAnyCaseAndKeepsDiscoveryOnForAnythingElse(string value, bool expected)
     {
         // Arrange
         var configuration = BuildConfiguration(value);
@@ -49,36 +56,80 @@ public sealed class DiscoverySwitchTests
         Assert.Equal(expected, enabled);
     }
 
+    [Theory]
+    [InlineData("off", "off")]
+    [InlineData("0", "0")]
+    [InlineData("false", null)]
+    [InlineData("True", null)]
+    [InlineData("", null)]
+    public void InvalidValue_ReportsOnlyTextThatIsNotABoolean(string value, string? expected)
+    {
+        // Arrange
+        var configuration = BuildConfiguration(value);
+
+        // Act
+        var invalid = DiscoverySwitch.InvalidValue(configuration);
+
+        // Assert
+        Assert.Equal(expected, invalid);
+    }
+
     [Fact]
-    public void AddDiscoveryResponders_WhenUnset_RegistersUdpAndMdns()
+    public void IsEnabled_ReadsTheDoubleUnderscoreEnvironmentForm()
+    {
+        // Arrange
+        var variable = "Discovery__Enabled";
+        var previous = Environment.GetEnvironmentVariable(variable);
+        Environment.SetEnvironmentVariable(variable, "false");
+        try
+        {
+            var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
+
+            // Act
+            var enabled = DiscoverySwitch.IsEnabled(configuration);
+
+            // Assert
+            Assert.False(enabled);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+        }
+    }
+
+    [Fact]
+    public void AddDiscoveryServices_WhenUnset_RegistersFirewallUdpAndMdnsInOrder()
     {
         // Arrange
         var services = new ServiceCollection();
         var configuration = BuildConfiguration(null);
 
         // Act
-        services.AddDiscoveryResponders(configuration);
+        services.AddDiscoveryServices(configuration);
 
         // Assert
         var registered = HostedServiceTypes(services);
-        Assert.Contains(typeof(UdpDiscoveryService), registered);
-        Assert.Contains(typeof(MdnsAdvertisementService), registered);
+        Assert.Equal(3, registered.Count);
+        Assert.Null(registered[0]); // FirewallRuleService is registered through a factory
+        Assert.Equal(typeof(UdpDiscoveryService), registered[1]);
+        Assert.Equal(typeof(MdnsAdvertisementService), registered[2]);
+        Assert.Contains(services, d => d.ServiceType == typeof(FirewallRuleService));
     }
 
     [Fact]
-    public void AddDiscoveryResponders_WhenDisabled_RegistersNeitherResponder()
+    public void AddDiscoveryServices_WhenDisabled_RegistersNoHostedServiceAndNoRealFirewallManager()
     {
         // Arrange
         var services = new ServiceCollection();
-        var unrelated = Guid.NewGuid().ToString("N");
-        services.AddSingleton(unrelated);
         var configuration = BuildConfiguration("false");
 
         // Act
-        services.AddDiscoveryResponders(configuration);
+        services.AddDiscoveryServices(configuration);
 
         // Assert
         Assert.Empty(HostedServiceTypes(services));
-        Assert.Contains(services, d => d.ServiceType == typeof(string));
+        Assert.DoesNotContain(services, d => d.ServiceType == typeof(FirewallRuleService));
+        var firewall = Assert.Single(services, d => d.ServiceType == typeof(IFirewallRuleService));
+        Assert.Equal(typeof(NoFirewallRules), firewall.ImplementationType);
     }
 }
