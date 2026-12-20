@@ -451,8 +451,15 @@ lifetime.ApplicationStarted.Register(() =>
             DiscoveryProtocol.ServiceType,
             string.Join(", ", DiscoveryProtocol.HttpPorts),
             runtimeState.HttpPort);
-        logger.LogInformation("ℹ Firewall rules will be created for both 'Private' and 'Public' network profiles to ensure LAN discovery.");
-        logger.LogInformation("ℹ If clients still cannot discover this service, check: (1) Firewall rules exist in Windows Defender, (2) Network is not in 'Public' profile, (3) UDP/TCP ports are not blocked by corporate policies.");
+        if (FirewallManagementSwitch.StartupNote(app.Configuration) == FirewallStartupNote.RulesWillBeCreated)
+        {
+            logger.LogInformation("ℹ Firewall rules will be created for both 'Private' and 'Public' network profiles to ensure LAN discovery.");
+            logger.LogInformation("ℹ If clients still cannot discover this service, check: (1) Firewall rules exist in Windows Defender, (2) Network is not in 'Public' profile, (3) UDP/TCP ports are not blocked by corporate policies.");
+        }
+        else
+        {
+            logger.LogInformation("ℹ Firewall management is off ({Key}=false): this service creates no firewall rules. Making HTTP, HTTPS and UDP discovery ports reachable on the LAN is the operator's job.", FirewallManagementSwitch.ManageKey);
+        }
     }
     else
     {

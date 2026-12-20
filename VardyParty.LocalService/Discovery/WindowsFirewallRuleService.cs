@@ -22,8 +22,7 @@ public sealed class FirewallRuleService(
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        _enabled = config.GetValue<bool?>("Discovery:ManageFirewallRules")
-            ?? config.GetValue("Discovery:ManageWindowsFirewallRules", true);
+        _enabled = FirewallManagementSwitch.IsManaged(config);
 
         if (!_enabled)
         {
