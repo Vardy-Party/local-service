@@ -146,7 +146,7 @@ public sealed class VpnEgressGuardTests
 
         // Assert
         Assert.False(check.Verified);
-        Assert.StartsWith(VpnEgressGuard.NetworkUnknownReason, check.Error, StringComparison.Ordinal);
+        Assert.StartsWith(VpnEgressGuard.ExitNetworkUnknownReason, check.Error, StringComparison.Ordinal);
     }
 
     [Fact]

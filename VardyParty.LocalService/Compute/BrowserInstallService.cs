@@ -44,7 +44,7 @@ public sealed class BrowserInstallService : IHostedService
         _readiness = readiness;
         _logger = logger;
         _retryDelays = retryDelays is { Length: > 0 } ? retryDelays : DefaultRetryDelays;
-        _listDrivers = listDrivers ?? (() => ListPlaywrightDrivers(DriverRoot()));
+        _listDrivers = listDrivers ?? (() => ListInstallProcesses(DriverRoot()));
         _kill = kill ?? KillTree;
     }
 
@@ -177,6 +177,100 @@ public sealed class BrowserInstallService : IHostedService
     {
         var prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
         return Path.GetFullPath(executable).StartsWith(prefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The processes a download may be running in: node processes started from this host's driver folder, plus, on
+    /// Linux, every node process below this one. The second set does not depend on how the executable path
+    /// reads back (a symlinked install folder, the snap's mount), which is how a Linux stop found no driver to kill (issue 39).
+    /// </summary>
+    internal static IReadOnlyCollection<int> ListInstallProcesses(string driverRoot, string processName = "node")
+    {
+        var ids = new HashSet<int>(ListPlaywrightDrivers(driverRoot));
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                ids.UnionWith(DescendantsNamed(Environment.ProcessId, processName, ReadLinuxProcessTable()));
+            }
+            catch (Exception)
+            {
+                // /proc unreadable: the path-based list stands.
+            }
+        }
+
+        return ids;
+    }
+
+    /// <summary>One process as <c>/proc</c> reports it.</summary>
+    internal readonly record struct ProcessEntry(int Pid, int ParentPid, string Name);
+
+    /// <summary>Pids below <paramref name="rootPid"/> (children, grandchildren, ...) whose process name is <paramref name="name"/>.</summary>
+    internal static IReadOnlyCollection<int> DescendantsNamed(int rootPid, string name, IEnumerable<ProcessEntry> table)
+    {
+        var all = table.ToList();
+        var below = new HashSet<int> { rootPid };
+        var grew = true;
+        while (grew)
+        {
+            grew = false;
+            foreach (var entry in all)
+            {
+                if (below.Contains(entry.ParentPid) && below.Add(entry.Pid))
+                {
+                    grew = true;
+                }
+            }
+        }
+
+        return [.. all.Where(e => e.Pid != rootPid && below.Contains(e.Pid) && string.Equals(e.Name, name, StringComparison.Ordinal)).Select(e => e.Pid)];
+    }
+
+    /// <summary>Parses one <c>/proc/&lt;pid&gt;/stat</c> line: <c>pid (name) state ppid ...</c>, where the name may hold spaces and brackets.</summary>
+    internal static bool TryParseStat(string line, out ProcessEntry entry)
+    {
+        entry = default;
+        var open = line.IndexOf('(');
+        var close = line.LastIndexOf(')');
+        if (open <= 0 || close < open || !int.TryParse(line.AsSpan(0, open).Trim(), out var pid))
+        {
+            return false;
+        }
+
+        var rest = line[(close + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (rest.Length < 2 || !int.TryParse(rest[1], out var parent))
+        {
+            return false;
+        }
+
+        entry = new ProcessEntry(pid, parent, line[(open + 1)..close]);
+        return true;
+    }
+
+    private static IEnumerable<ProcessEntry> ReadLinuxProcessTable()
+    {
+        foreach (var dir in Directory.EnumerateDirectories("/proc"))
+        {
+            if (!int.TryParse(Path.GetFileName(dir), out _))
+            {
+                continue;
+            }
+
+            string line;
+            try
+            {
+                line = File.ReadAllText(Path.Combine(dir, "stat"));
+            }
+            catch (Exception)
+            {
+                continue; // exited meanwhile
+            }
+
+            if (TryParseStat(line, out var entry))
+            {
+                yield return entry;
+            }
+        }
     }
 
     /// <summary>Node processes running from this host's own driver folder: the installer's child, not another Playwright app's.</summary>

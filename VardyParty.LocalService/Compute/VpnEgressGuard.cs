@@ -17,7 +17,27 @@ public sealed record VpnEgressCheck(
     string? Error,
     DateTimeOffset CheckedAtUtc,
     int? DirectAgeSeconds = null,
-    bool DirectStale = false);
+    bool DirectStale = false,
+    string? AsnSource = null)
+{
+    /// <summary>
+    /// The machine-readable refusal reason (<c>egress-...</c>) at the start of <see cref="Error"/>, or null when verified
+    /// or when the refusal carries no code (an IP or network match). The Client uses it to say what is wrong.
+    /// </summary>
+    public string? Reason
+    {
+        get
+        {
+            if (Verified || Error is null || !Error.StartsWith("egress-", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            var colon = Error.IndexOf(':');
+            return colon > 0 && !Error[..colon].Contains(' ') ? Error[..colon] : null;
+        }
+    }
+}
 
 /// <summary>
 /// Proof that VPN page tests egress through the VPN: before a play session uses the VPN proxy,
@@ -45,6 +65,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     public const string UnverifiedReason = "egress-unverified";
     public const string BaselineUnavailableReason = "egress-baseline-unavailable";
     public const string NetworkUnknownReason = "egress-network-unknown";
+
+    /// <summary>No source could say which network the VPN exit address belongs to (the echo had no ASN and the second lookup gave none).</summary>
+    public const string ExitNetworkUnknownReason = "egress-exit-network-unknown";
     public const string ProviderUnavailableReason = "egress-provider-unavailable";
 
     public static readonly TimeSpan VerifiedTtl = TimeSpan.FromMinutes(5);
@@ -107,13 +130,14 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             {
                 _verified[connectionId] = check;
                 logger.LogInformation(
-                    "VPN egress verified for connection {Connection} via exit device {ExitDevice}: {Ip} country={Country} asn={Asn} ({AsnOrg}) exit={ExitHostname}; host direct egress {DirectIp} country={DirectCountry} asn={DirectAsn} read {DirectAge} ago{DirectStale}",
+                    "VPN egress verified for connection {Connection} via exit device {ExitDevice}: {Ip} country={Country} asn={Asn} ({AsnOrg}) asnSource={AsnSource} exit={ExitHostname}; host direct egress {DirectIp} country={DirectCountry} asn={DirectAsn} read {DirectAge} ago{DirectStale}",
                     connectionId,
                     exitDevice ?? "(unknown)",
                     check.Ip,
                     check.Country ?? "?",
                     check.Asn ?? "?",
                     check.AsnOrg ?? "?",
+                    check.AsnSource ?? "?",
                     check.ExitHostname ?? "-",
                     check.DirectIp ?? "?",
                     check.DirectCountry ?? "?",
@@ -125,13 +149,15 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             {
                 _verified.TryRemove(connectionId, out _);
                 logger.LogError(
-                    "VPN EGRESS NOT VERIFIED for connection {Connection} via exit device {ExitDevice}: {Error}. Seen {Ip} country={Country} asn={Asn}; host direct egress {DirectIp} country={DirectCountry} asn={DirectAsn} read {DirectAge} ago{DirectStale}. Play is refused (fail closed).",
+                    "VPN EGRESS NOT VERIFIED for connection {Connection} via exit device {ExitDevice}: {Error}. Seen {Ip} country={Country} asn={Asn} asnSource={AsnSource} {AsnLookupError}; host direct egress {DirectIp} country={DirectCountry} asn={DirectAsn} read {DirectAge} ago{DirectStale}. Play is refused (fail closed).",
                     connectionId,
                     exitDevice ?? "(unknown)",
                     check.Error,
                     check.Ip ?? "?",
                     check.Country ?? "?",
                     check.Asn ?? "?",
+                    check.AsnSource ?? "?",
+                    generic.AsnLookupError ?? string.Empty,
                     check.DirectIp ?? "?",
                     check.DirectCountry ?? "?",
                     check.DirectAsn ?? "?",
@@ -189,7 +215,8 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             error,
             now,
             direct?.Ok == true && directReadAtUtc is { } readAt ? (int)Math.Max(0, (now - readAt).TotalSeconds) : null,
-            direct?.Ok == true && directStale);
+            direct?.Ok == true && directStale,
+            generic.AsnSource);
 
         if (provider is { Ok: false, ViaVpn: true, Ip: not null })
         {
@@ -227,12 +254,14 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         if (!string.IsNullOrWhiteSpace(direct.Asn) && string.IsNullOrWhiteSpace(generic.Asn))
         {
             // The VPN echo omitted its ASN (the field is optional), so the same-network check cannot run.
-            return Result(false, NetworkUnknownReason + ": the VPN echo did not report an ASN, so the host network comparison could not run");
+            return Result(false, ExitNetworkUnknownReason + ": no network (ASN) is known for the VPN exit address (the echo reported none"
+                + (string.IsNullOrWhiteSpace(generic.AsnLookupError) ? string.Empty : ", and " + generic.AsnLookupError)
+                + "), so the host network comparison could not run");
         }
 
         if (!string.IsNullOrWhiteSpace(direct.Asn)
             && string.Equals(direct.Asn, generic.Asn, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(direct.Country, generic.Country, StringComparison.OrdinalIgnoreCase))
+            && SameCountry(direct, generic))
         {
             return Result(false, "egress through the VPN is in this host's own country and network (" + direct.Country + ", " + direct.Asn + ")");
         }
@@ -254,6 +283,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
         return Result(true, null);
     }
+
+    /// <summary>Same country by ISO code when both sides have one, else by the echo's country text.</summary>
+    private static bool SameCountry(VpnSelfTestProbeResult a, VpnSelfTestProbeResult b) =>
+        !string.IsNullOrWhiteSpace(a.CountryIso) && !string.IsNullOrWhiteSpace(b.CountryIso)
+            ? string.Equals(a.CountryIso, b.CountryIso, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(a.Country, b.Country, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The host's direct egress used for a check, with when it was read and whether it is a reused value.</summary>
     private sealed record DirectBaseline(VpnSelfTestProbeResult? Result, DateTimeOffset? ReadAtUtc, bool Stale);

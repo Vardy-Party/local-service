@@ -69,7 +69,13 @@ public sealed record VpnSelfTestProbeResult(
     /// <summary>Autonomous system of the egress IP (e.g. "AS2856"), when the probe host reports it.</summary>
     string? Asn = null,
     /// <summary>Network operator of the egress IP, when the probe host reports it.</summary>
-    string? AsnOrg = null);
+    string? AsnOrg = null,
+    /// <summary>ISO 3166 country code of the egress IP, when known (compared in preference to the display name).</summary>
+    string? CountryIso = null,
+    /// <summary>Where the ASN came from: <c>echo</c>, <c>lookup</c> (second lookup by IP), or <c>none</c>.</summary>
+    string? AsnSource = null,
+    /// <summary>Why the second ASN lookup gave nothing, when it ran and failed.</summary>
+    string? AsnLookupError = null);
 
 /// <summary>
 /// Walks each hop LocalService needs before /play and /v2 can leave through
@@ -95,7 +101,7 @@ public static class VpnSelfTest
         VpnSession session,
         VpnTunnelHub hub,
         string? connectionId,
-        IVpnSelfTestProbe probe,
+        VpnEgressGuard guard,
         CancellationToken cancellationToken)
     {
         var hops = new List<VpnSelfTestHop>(8);
@@ -163,42 +169,26 @@ public static class VpnSelfTest
 
             hops.Add(Pass(HopProxyOpen, proxy.ProxyUrl));
 
-            var probeResult = await probe.ProbeAsync(new Uri(proxy.ProxyUrl), probeMode, cancellationToken)
+            // The very same verdict /play, /v2 and /mp use: one code path, so diagnostics cannot say OK while the guard refuses.
+            var exitDevice = session.Status(includeToken: false).ExitDevice;
+            var check = await guard.VerifyAsync(connectionId, proxy.ProxyUrl, exitDevice, probeMode, cancellationToken)
                 .ConfigureAwait(false);
-            if (!probeResult.Ok)
+            if (!check.Verified)
             {
-                // A real HTTP 429 through the VPN proxy proves egress. Do not
-                // fail diagnostics on third-party throttling; ignore substring
-                // matches in unrelated proxy/tunnel errors.
-                if (IsRateLimitedEgressSuccess(probeResult))
-                {
-                    hops.Add(Pass(HopEgressProbe, "egress reached the internet"));
-                    return new VpnSelfTestReport(
-                        true,
-                        true,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        hops);
-                }
-
-                hops.Add(Fail(HopEgressProbe, probeResult.Error ?? "egress probe failed"));
+                hops.Add(Fail(HopEgressProbe, check.Error ?? "egress not verified"));
                 return Report(hops, viaVpn: true);
             }
 
-            hops.Add(Pass(HopEgressProbe, FormatLocation(probeResult)));
+            hops.Add(Pass(HopEgressProbe, FormatLocation(check)));
             return new VpnSelfTestReport(
                 true,
                 true,
                 null,
                 null,
-                probeResult.Ip,
-                probeResult.City,
-                probeResult.Region,
-                probeResult.Country,
+                check.Ip,
+                null,
+                null,
+                check.Country,
                 hops);
         }
         finally
@@ -288,26 +278,18 @@ public static class VpnSelfTest
 
     private static VpnSelfTestHop Fail(string id, string detail) => new(id, false, detail);
 
-    internal static bool IsRateLimitedEgressSuccess(VpnSelfTestProbeResult result) =>
-        result.ViaVpn && result.StatusCode == 429;
-
-    private static string? FormatLocation(VpnSelfTestProbeResult result)
+    private static string? FormatLocation(VpnEgressCheck check)
     {
-        if (string.IsNullOrWhiteSpace(result.Ip))
+        if (string.IsNullOrWhiteSpace(check.Ip))
         {
             return null;
         }
 
-        var parts = new[] { result.City, result.Region, result.Country }
-            .Where(static p => !string.IsNullOrWhiteSpace(p));
-        var place = string.Join(", ", parts);
-        var baseText = string.IsNullOrEmpty(place) ? result.Ip : result.Ip + " (" + place + ")";
-        return string.IsNullOrWhiteSpace(result.ExitHostname)
-            ? baseText
-            : baseText + "; exit " + result.ExitHostname;
+        var place = string.Join(", ", new[] { check.Country, check.Asn }.Where(static p => !string.IsNullOrWhiteSpace(p)));
+        var text = string.IsNullOrEmpty(place) ? check.Ip : check.Ip + " (" + place + ")";
+        return string.IsNullOrWhiteSpace(check.ExitHostname) ? text : text + "; exit " + check.ExitHostname;
     }
 }
-
 public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSelfTestProbe
 {
     /// <summary>Generic IP/geo JSON — any WireGuard exit.</summary>
@@ -437,6 +419,32 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                     ? orgEl.GetString()
                     : null;
 
+            var isoCode = root.TryGetProperty("country_iso", out var isoEl) && isoEl.ValueKind == JsonValueKind.String
+                ? isoEl.GetString()
+                : null;
+            string? asnSource = string.IsNullOrWhiteSpace(asn) ? "none" : "echo";
+            string? lookupError = null;
+            if (string.IsNullOrWhiteSpace(asn) && AsnLookupUriFor(ip!) is { } lookupUri)
+            {
+                // The echo host's database has no network for this address (seen for Mullvad's IPv6 exits, where it
+                // also names the wrong country). Ask a second source about the same IP; the lookup goes direct, as it
+                // carries only the public exit address and no profile data.
+                var lookup = await LookupAsync(lookupUri, cancellationToken).ConfigureAwait(false);
+                lookupError = lookup.Error;
+                if (lookup.Asn is not null)
+                {
+                    asn = lookup.Asn;
+                    asnOrg = lookup.AsnOrg ?? asnOrg;
+                    asnSource = "lookup";
+                    if (!string.IsNullOrWhiteSpace(lookup.CountryIso))
+                    {
+                        // The echo's country comes from the same database that had no network: trust the lookup's.
+                        isoCode = lookup.CountryIso;
+                        country = lookup.CountryIso;
+                    }
+                }
+            }
+
             return new VpnSelfTestProbeResult(
                 true,
                 proxyUrl is not null,
@@ -447,7 +455,10 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 null,
                 exitHostname,
                 Asn: asn,
-                AsnOrg: asnOrg);
+                AsnOrg: asnOrg,
+                CountryIso: isoCode,
+                AsnSource: asnSource,
+                AsnLookupError: lookupError);
         }
         catch (JsonException)
         {
@@ -459,6 +470,78 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 null,
                 null,
                 "probe from " + probeUri.Host + " returned invalid json");
+        }
+    }
+
+    /// <summary>Second lookup of an IP's network: ipinfo's JSON by default, or <c>Vpn:AsnLookupUrl</c> ({ip} is replaced). Off when only a probe URL override is configured.</summary>
+    public const string DefaultAsnLookupTemplate = "https://ipinfo.io/{ip}/json";
+
+    private Uri? AsnLookupUriFor(string ip)
+    {
+        var template = configuration["Vpn:AsnLookupUrl"];
+        if (string.IsNullOrWhiteSpace(template))
+        {
+            // A configured probe URL (tests, private echo hosts) means no third-party call unless asked for.
+            if (!string.IsNullOrWhiteSpace(configuration["Vpn:SelfTestProbeUrl"]))
+            {
+                return null;
+            }
+
+            template = DefaultAsnLookupTemplate;
+        }
+
+        // Only a real address goes into the URL (never free text from the echo).
+        if (!IPAddress.TryParse(ip, out var address))
+        {
+            return null;
+        }
+
+        return Uri.TryCreate(template.Replace("{ip}", address.ToString(), StringComparison.Ordinal), UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            ? uri
+            : null;
+    }
+
+    private sealed record AsnLookup(string? Asn, string? AsnOrg, string? CountryIso, string? Error);
+
+    private static async Task<AsnLookup> LookupAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            using var response = await client.GetAsync(uri, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return new AsnLookup(null, null, null, "lookup returned " + (int)response.StatusCode + " from " + uri.Host);
+            }
+
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+            var root = doc.RootElement;
+            string? asn = null;
+            string? org = null;
+            if (root.TryGetProperty("asn", out var asnEl) && asnEl.ValueKind == JsonValueKind.String)
+            {
+                asn = asnEl.GetString();
+                org = root.TryGetProperty("asn_org", out var orgEl) && orgEl.ValueKind == JsonValueKind.String ? orgEl.GetString() : null;
+            }
+            else if (root.TryGetProperty("org", out var orgText) && orgText.ValueKind == JsonValueKind.String
+                && orgText.GetString() is { Length: > 2 } text
+                && text.StartsWith("AS", StringComparison.OrdinalIgnoreCase) && char.IsDigit(text[2]))
+            {
+                // "AS197854 Eisenia AB"
+                var space = text.IndexOf(' ');
+                asn = space < 0 ? text : text[..space];
+                org = space < 0 ? null : text[(space + 1)..].Trim();
+            }
+
+            var iso = root.TryGetProperty("country", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() : null;
+            return string.IsNullOrWhiteSpace(asn)
+                ? new AsnLookup(null, null, null, "lookup from " + uri.Host + " had no ASN")
+                : new AsnLookup(asn, org, iso is { Length: 2 } ? iso.ToUpperInvariant() : null, null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException or JsonException)
+        {
+            return new AsnLookup(null, null, null, "lookup request to " + uri.Host + " failed");
         }
     }
 

@@ -336,6 +336,9 @@ if (!skipLanHost)
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+// A stop must finish inside the 12 s systemd stop timeout of the snap (issue 38).
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = ShutdownAbortMiddleware.HostShutdownTimeout);
+
 var app = builder.Build();
 var logger = app.Services.GetRequiredService<ILogger<Program>>();
 if (vpnDevProfile.RefusedProductionPath is not null)
@@ -368,6 +371,9 @@ else
         auth0Settings.RequiredRole,
         string.IsNullOrWhiteSpace(auth0Settings.RequiredRoleClaimType) ? "(default)" : auth0Settings.RequiredRoleClaimType);
 }
+
+// First, so every handler's cancellation token also trips when the service stops.
+app.UseMiddleware<ShutdownAbortMiddleware>();
 
 // Plain HTTP is deprecated once HTTPS is served: say so on every response that arrives over it.
 app.Use(async (context, next) =>
@@ -533,7 +539,7 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
         && await VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy, connectionId!, ct) is { Verified: false } refusedEgress)
     {
         await vpnProxy.DisposeAsync();
-        return Results.Json(new { error = "vpn egress not verified", detail = refusedEgress.Error },
+        return Results.Json(new { error = "vpn egress not verified", reason = refusedEgress.Reason, detail = refusedEgress.Error },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
@@ -581,6 +587,12 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
             httpStatus: statusCode,
             durationMs: StrategyPlugins.TimingsTotal(result));
         return Results.Json(result, statusCode: statusCode);
+    }
+    catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+    {
+        // The service is stopping: one line, no stack trace, and a 503 the Client can retry.
+        requestLogger.LogWarning("[{CorrelationId}] /play for {RemoteIp} ended because the service is stopping", correlationId, remoteIp);
+        return Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
     catch (Exception ex)
     {
@@ -664,7 +676,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         && await VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy, connectionId!, ct) is { Verified: false } refusedEgress)
     {
         await vpnProxy.DisposeAsync();
-        return Results.Json(new { error = "vpn egress not verified", detail = refusedEgress.Error },
+        return Results.Json(new { error = "vpn egress not verified", reason = refusedEgress.Reason, detail = refusedEgress.Error },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
@@ -758,6 +770,13 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 durationMs: null);
         }
         return Results.Empty;
+    }
+    catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+    {
+        requestLogger.LogWarning("[{CorrelationId}] /v2 for {RemoteIp} ended because the service is stopping", correlationId, remoteIp);
+        return httpContext.Response.HasStarted
+            ? Results.Empty
+            : Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
     catch (Exception ex)
     {
@@ -885,6 +904,7 @@ app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub
             asn = egress.Asn,
             exitDevice = egress.ExitDevice,
             error = egress.Error,
+            reason = egress.Reason,
             checkedAtUtc = egress.CheckedAtUtc
         }
     });
@@ -983,11 +1003,11 @@ app.MapPost("/vpn/self-test", async (
     HttpContext httpContext,
     VpnSession session,
     VpnTunnelHub hub,
-    IVpnSelfTestProbe probe,
+    VpnEgressGuard egressGuard,
     CancellationToken ct) =>
 {
     var connectionId = ClientConnectionId(httpContext.Request);
-    var report = await VpnSelfTest.RunAsync(session, hub, connectionId, probe, ct).ConfigureAwait(false);
+    var report = await VpnSelfTest.RunAsync(session, hub, connectionId, egressGuard, ct).ConfigureAwait(false);
     return Results.Json(new
     {
         ok = report.Ok,

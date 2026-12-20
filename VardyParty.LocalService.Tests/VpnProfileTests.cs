@@ -156,23 +156,6 @@ public sealed class WireGuardProfileParserTests
     }
 }
 
-public sealed class VpnSelfTestRateLimitTests
-{
-    [Fact]
-    public void IsRateLimitedEgressSuccess_RequiresViaVpnAndExact429()
-    {
-        // Arrange
-        var ok429 = new VpnSelfTestProbeResult(false, true, null, null, null, null, "probe returned 429", StatusCode: 429);
-        var substringOnly = new VpnSelfTestProbeResult(false, true, null, null, null, null, "upstream 429 Too Many Requests", StatusCode: 502);
-        var notViaVpn = new VpnSelfTestProbeResult(false, false, null, null, null, null, "probe returned 429", StatusCode: 429);
-
-        // Act / Assert
-        Assert.True(VpnSelfTest.IsRateLimitedEgressSuccess(ok429));
-        Assert.False(VpnSelfTest.IsRateLimitedEgressSuccess(substringOnly));
-        Assert.False(VpnSelfTest.IsRateLimitedEgressSuccess(notViaVpn));
-    }
-}
-
 public sealed class LanAddressTests
 {
     [Theory]
@@ -1190,13 +1173,13 @@ public sealed class VpnEndpointTests : IClassFixture<LocalServiceWebApplicationF
     }
 
     [Fact]
-    public async Task SelfTest_WhenProbeReturns429ViaVpn_TreatsEgressAsOk()
+    public async Task SelfTest_WhenProbeReturns429ViaVpn_FollowsTheGuardAndRefuses()
     {
         await ClearProfile();
         WebSocket? socket = null;
         try
         {
-            // Arrange — structured 429 through the VPN proxy proves egress.
+            // Arrange — a 429 from the echo host gives the guard no echo, so /play would be refused; diagnostics say the same.
             var fake = new RecordingVpnSelfTestProbe(
                 new VpnSelfTestProbeResult(
                     false,
@@ -1248,11 +1231,11 @@ public sealed class VpnEndpointTests : IClassFixture<LocalServiceWebApplicationF
             using var response = await client.SendAsync(selfTest);
 
             // Assert
-            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
             Assert.True(doc.RootElement.GetProperty("viaVpn").GetBoolean());
-            AssertHop(doc, VpnSelfTest.HopEgressProbe, ok: true, "egress reached the internet");
+            AssertHop(doc, VpnSelfTest.HopEgressProbe, ok: false, VpnEgressGuard.UnverifiedReason);
         }
         finally
         {
@@ -1362,6 +1345,93 @@ public sealed class VpnEndpointTests : IClassFixture<LocalServiceWebApplicationF
         }
     }
 
+    [Fact]
+    [Trait("Protocol", "SRV-MSG-04")]
+    public async Task SelfTest_WhenTheExitNetworkIsUnknown_RefusesLikeTheGuardWithTheSameReason()
+    {
+        await ClearProfile();
+        WebSocket? socket = null;
+        try
+        {
+            // Arrange — the exit echo has an IP but no ASN and no lookup answer (issue 40): the guard refuses, so must diagnostics.
+            var fake = new RecordingVpnSelfTestProbe(
+                new VpnSelfTestProbeResult(true, true, "203.0.113.50", null, null, "Testland", null, AsnSource: "none", AsnLookupError: "lookup request to lookup.example.test failed"));
+            await using var factory = _factory.WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureTestServices(services =>
+                {
+                    services.RemoveAll<IVpnSelfTestProbe>();
+                    services.AddSingleton<IVpnSelfTestProbe>(fake);
+                });
+            });
+            var client = factory.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(15);
+
+            using var put = await client.PutAsJsonAsync("/vpn/profile", new { conf = SampleConf(Convert.ToBase64String(new byte[32])) });
+            Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+            using var enable = await client.PostAsJsonAsync("/vpn/enable", new { listenHost = ListenHost, listenPort = 48732 });
+            Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
+            var token = JsonDocument.Parse(await enable.Content.ReadAsStringAsync()).RootElement.GetProperty("tunnelToken").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(token));
+
+            using var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var ws = factory.Server.CreateWebSocketClient();
+            ws.ConfigureRequest = request =>
+            {
+                request.Headers["X-Vardy-Connection"] = "viewer-self-test-no-asn";
+                request.Headers[VpnSession.TunnelTokenHeader] = token!;
+            };
+            var uri = new UriBuilder(factory.Server.BaseAddress!) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri;
+            socket = await ws.ConnectAsync(uri, connectCts.Token);
+
+            using var readyRequest = new HttpRequestMessage(HttpMethod.Post, "/vpn/ready");
+            readyRequest.Headers.TryAddWithoutValidation("X-Vardy-Connection", "viewer-self-test-no-asn");
+            readyRequest.Headers.TryAddWithoutValidation(VpnSession.TunnelTokenHeader, token!);
+            readyRequest.Content = JsonContent.Create(new { ready = true });
+            using var ready = await client.SendAsync(readyRequest);
+            Assert.Equal(HttpStatusCode.OK, ready.StatusCode);
+
+            // Act
+            using var selfTest = new HttpRequestMessage(HttpMethod.Post, "/vpn/self-test");
+            selfTest.Headers.TryAddWithoutValidation("X-Vardy-Connection", "viewer-self-test-no-asn");
+            using var response = await client.SendAsync(selfTest);
+            var body = await response.Content.ReadAsStringAsync();
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+            using var doc = JsonDocument.Parse(body);
+            Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("viaVpn").GetBoolean());
+            Assert.Equal(VpnSelfTest.HopEgressProbe, doc.RootElement.GetProperty("failedHop").GetString());
+            Assert.StartsWith(VpnEgressGuard.ExitNetworkUnknownReason, doc.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+            Assert.Contains("lookup request to lookup.example.test failed", doc.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+            using var status = await client.GetAsync("/vpn");
+            using var statusDoc = JsonDocument.Parse(await status.Content.ReadAsStringAsync());
+            var egress = statusDoc.RootElement.GetProperty("egress");
+            Assert.False(egress.GetProperty("verified").GetBoolean());
+            Assert.Equal(VpnEgressGuard.ExitNetworkUnknownReason, egress.GetProperty("reason").GetString());
+            AssertHop(doc, VpnSelfTest.HopProxyOpen, ok: true);
+            AssertHop(doc, VpnSelfTest.HopEgressProbe, ok: false);
+        }
+        finally
+        {
+            if (socket is not null && socket.State == WebSocketState.Open)
+            {
+                using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try
+                {
+                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", closeCts.Token);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException)
+                {
+                }
+            }
+
+            socket?.Dispose();
+            await ClearProfile();
+        }
+    }
+
     private static void AssertHop(JsonDocument doc, string id, bool ok, string? detailContains = null)
     {
         var hops = doc.RootElement.GetProperty("hops");
@@ -1394,16 +1464,26 @@ public sealed class VpnEndpointTests : IClassFixture<LocalServiceWebApplicationF
             VpnEgressProbeMode mode,
             CancellationToken cancellationToken)
         {
+            if (proxyUrl is null)
+            {
+                // This host's own direct egress, which the guard compares the VPN exit with.
+                return Task.FromResult(new VpnSelfTestProbeResult(
+                    true, false, "198.51.100.7", "Hostville", "HX", "Hostland", null, Asn: "AS64500", AsnOrg: "Host Net", CountryIso: "HL"));
+            }
+
             LastProxyUrl = proxyUrl;
             LastMode = mode;
             return Task.FromResult(result ?? new VpnSelfTestProbeResult(
                 true,
-                proxyUrl is not null,
+                true,
                 "203.0.113.50",
                 "Testville",
                 "TX",
                 "Testland",
-                null));
+                null,
+                Asn: "AS64501",
+                AsnOrg: "Exit Net",
+                CountryIso: "TL"));
         }
     }
 
