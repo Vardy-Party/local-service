@@ -48,4 +48,36 @@ public sealed class V2ChromeWaitGateTests
         // Assert
         Assert.Null(options);
     }
+
+    [Fact]
+    public async Task CancelledQueuedResolveDoesNotReleaseGateHeldByAnotherRequest()
+    {
+        using var held = await V2ChromeWaitGate.EnterResolveAsync(CancellationToken.None);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => V2ChromeWaitGate.EnterResolveAsync(cts.Token));
+
+        Assert.Equal(0, V2ChromeWaitGate.OneResolve.CurrentCount);
+        held.Dispose();
+        Assert.Equal(1, V2ChromeWaitGate.OneResolve.CurrentCount);
+    }
+
+    [Fact]
+    public async Task ResolveLeasesSerializeAndReleaseExactlyOnce()
+    {
+        var first = await V2ChromeWaitGate.EnterResolveAsync(CancellationToken.None);
+        var secondTask = V2ChromeWaitGate.EnterResolveAsync(CancellationToken.None);
+        await Task.Delay(50);
+
+        Assert.False(secondTask.IsCompleted);
+        first.Dispose();
+        first.Dispose();
+        using var second = await secondTask;
+
+        Assert.Equal(0, V2ChromeWaitGate.OneResolve.CurrentCount);
+        second.Dispose();
+        Assert.Equal(1, V2ChromeWaitGate.OneResolve.CurrentCount);
+    }
 }

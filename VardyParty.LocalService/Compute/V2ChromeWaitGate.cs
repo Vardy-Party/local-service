@@ -8,6 +8,25 @@ internal static class V2ChromeWaitGate
 {
     internal static readonly SemaphoreSlim OneResolve = new(1, 1);
 
+    internal static async Task<IDisposable> EnterResolveAsync(CancellationToken cancellationToken)
+    {
+        await OneResolve.WaitAsync(cancellationToken);
+        return new ResolveLease();
+    }
+
+    private sealed class ResolveLease : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                OneResolve.Release();
+            }
+        }
+    }
+
     public static ChromeLaunchDefaults? ForRequest(string? popProxy, ChromeLaunchDefaults defaults)
     {
         if (popProxy is null)
