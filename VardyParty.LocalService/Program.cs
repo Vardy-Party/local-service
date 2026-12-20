@@ -108,6 +108,7 @@ else if (!skipLanHost)
 
 var mpScrapeGate = V2ScrapeGate.FromEnvironment();
 builder.Services.AddSingleton(mpScrapeGate);
+builder.Services.AddSingleton<BrowserReadiness>();
 // Developer-only: a source run as a normal user keeps its VPN profile in a separate user-owned
 // store. Never on test/conformance hosts (ephemeral seal already) and ignored by the real service.
 var vpnDevProfile = skipLanHost
@@ -327,8 +328,9 @@ if (!skipLanHost)
     }
     else
     {
-        // Installs when either the V1 headless shell or the V2 full chromium is missing.
-        PlaywrightBrowsers.EnsureInstalled(browsersPath, Microsoft.Playwright.Program.Main, Console.Out, Console.Error);
+        // Installs in the background when either the V1 headless shell or the V2 full chromium is missing,
+        // so the service listens first; /health says browserReady=false and /play and /v2 answer 503 until done.
+        builder.Services.AddBrowserInstall(browsersPath, Microsoft.Playwright.Program.Main);
     }
 }
 
@@ -412,6 +414,20 @@ app.Use(async (context, next) =>
 });
 app.UseAuthentication();
 app.UseAuthorization();
+// After authentication, so a caller who would get 401/403 still does; a configured Chrome keeps /v2 usable.
+var explicitChrome = BrowserReadinessGate.ExplicitChromeConfigured(app.Configuration);
+app.Use(async (context, next) =>
+{
+    if (BrowserReadinessGate.Refuses(context.Request.Path, context.RequestServices.GetRequiredService<BrowserReadiness>(), explicitChrome))
+    {
+        logger.LogInformation("{Method} {Path} from {RemoteIp} refused: browser still installing",
+            context.Request.Method, context.Request.Path.Value, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+        await BrowserReadinessGate.WriteRefusalAsync(context);
+        return;
+    }
+
+    await next();
+});
 var runtimeState = app.Services.GetRequiredService<DiscoveryRuntimeState>();
 var configuredUdpPorts = DiscoveryProtocol.DiscoveryPorts
     .Where(port => port > 0)
@@ -459,9 +475,11 @@ lifetime.ApplicationStarted.Register(() =>
     }
 });
 
-app.MapGet("/health", (DiscoveryRuntimeState discoveryState) => Results.Ok(new
+app.MapGet("/health", (DiscoveryRuntimeState discoveryState, BrowserReadiness browser) => Results.Ok(new
 {
     status = "ok",
+    browserReady = browser.IsReady,
+    browser = browser.State.ToString().ToLowerInvariant(),
     version = LocalServiceHostVersion.Current,
     capabilities = discoveryState.Capabilities,
     httpsPort = discoveryState.HttpsPort > 0 ? discoveryState.HttpsPort : (int?)null,
