@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -6,55 +8,75 @@ namespace VardyParty.LocalService.Compute;
 /// <summary>
 /// Runs the Playwright browser install off the startup path, so the service listens and answers
 /// <c>/health</c> while the ~620 MB download runs. <see cref="BrowserReadiness"/> says
-/// <see cref="BrowserState.Installing"/> until it ends. A host with both builds present, or with the install
-/// switched off, never leaves <see cref="BrowserState.Ready"/>.
+/// <see cref="BrowserState.Installing"/> during an attempt and <see cref="BrowserState.Failed"/> between attempts;
+/// a failed attempt is retried on a bounded backoff on the same thread, so two installs never overlap.
+/// A stop kills the Playwright node driver this install started (the installer runs it as a child process that
+/// would otherwise outlive the service) and clears the install lock it held.
 /// </summary>
-public sealed class BrowserInstallService(
-    string browsersPath,
-    Func<string[], int> install,
-    BrowserReadiness readiness,
-    ILogger<BrowserInstallService> logger) : IHostedService
+public sealed class BrowserInstallService : IHostedService
 {
+    /// <summary>Waits before retry 1, 2, 3; the last one repeats.</summary>
+    public static readonly TimeSpan[] DefaultRetryDelays =
+        [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(30)];
+
+    private readonly string _browsersPath;
+    private readonly Func<string[], int> _install;
+    private readonly BrowserReadiness _readiness;
+    private readonly ILogger<BrowserInstallService> _logger;
+    private readonly TimeSpan[] _retryDelays;
+    private readonly Func<IReadOnlyCollection<int>> _listDrivers;
+    private readonly Action<int> _kill;
+    private readonly CancellationTokenSource _stopping = new();
+    private HashSet<int> _baseline = [];
     private Task _running = Task.CompletedTask;
+
+    public BrowserInstallService(
+        string browsersPath,
+        Func<string[], int> install,
+        BrowserReadiness readiness,
+        ILogger<BrowserInstallService> logger,
+        TimeSpan[]? retryDelays = null,
+        Func<IReadOnlyCollection<int>>? listDrivers = null,
+        Action<int>? kill = null)
+    {
+        _browsersPath = browsersPath;
+        _install = install;
+        _readiness = readiness;
+        _logger = logger;
+        _retryDelays = retryDelays is { Length: > 0 } ? retryDelays : DefaultRetryDelays;
+        _listDrivers = listDrivers ?? ListPlaywrightDrivers;
+        _kill = kill ?? KillTree;
+    }
 
     internal Task Running => _running;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        if (!PlaywrightBrowsers.NeedsInstall(browsersPath))
+        if (!PlaywrightBrowsers.NeedsInstall(_browsersPath))
         {
-            readiness.Set(BrowserState.Ready);
+            _readiness.Set(BrowserState.Ready);
             return Task.CompletedTask;
         }
 
         // Set before returning so the very first request already sees it.
-        readiness.Set(BrowserState.Installing);
-        logger.LogInformation("Playwright browsers are missing: installing in the background. /health reports browserReady=false and /play and /v2 answer 503 until it finishes.");
+        _readiness.Set(BrowserState.Installing);
+        _baseline = [.. _listDrivers()];
+        _logger.LogInformation("Playwright browsers are missing: installing in the background. /health reports browserReady=false and /play and /v2 answer 503 until it finishes.");
 
         // The installer is synchronous and cannot be cancelled; a dedicated background thread never keeps
-        // the process alive, so stopping the host during the download exits cleanly.
+        // the process alive, and StopAsync deals with the driver child it started.
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _running = done.Task;
-        var thread = new Thread(() =>
+        new Thread(() =>
         {
             try
             {
-                PlaywrightBrowsers.EnsureInstalled(browsersPath, install, Console.Out, Console.Error);
-                var usable = !PlaywrightBrowsers.NeedsInstall(browsersPath);
-                readiness.Set(usable ? BrowserState.Ready : BrowserState.Failed);
-                if (usable)
-                {
-                    logger.LogInformation("Playwright browsers are ready.");
-                }
-                else
-                {
-                    logger.LogError("Playwright browser install ended without a usable browser; /play and /v2 will fail until one is installed.");
-                }
+                Loop();
             }
             catch (Exception ex)
             {
-                readiness.Set(BrowserState.Failed);
-                logger.LogError(ex, "Playwright browser install crashed.");
+                _readiness.Set(BrowserState.Failed);
+                _logger.LogError(ex, "Playwright browser install loop crashed.");
             }
             finally
             {
@@ -64,11 +86,130 @@ public sealed class BrowserInstallService(
         {
             IsBackground = true,
             Name = "playwright-browser-install",
-        };
-        thread.Start();
+        }.Start();
         return Task.CompletedTask;
     }
 
-    /// <summary>Returns at once: the install thread is a background thread and dies with the process.</summary>
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    private void Loop()
+    {
+        for (var attempt = 0; !_stopping.IsCancellationRequested; attempt++)
+        {
+            _readiness.Set(BrowserState.Installing);
+            try
+            {
+                PlaywrightBrowsers.EnsureInstalled(_browsersPath, _install, Console.Out, Console.Error);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Playwright browser install attempt {Attempt} crashed.", attempt + 1);
+            }
+
+            if (!PlaywrightBrowsers.NeedsInstall(_browsersPath))
+            {
+                _readiness.Set(BrowserState.Ready);
+                _logger.LogInformation("Playwright browsers are ready.");
+                return;
+            }
+
+            if (_stopping.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var delay = _retryDelays[Math.Min(attempt, _retryDelays.Length - 1)];
+            _readiness.Set(BrowserState.Failed);
+            _logger.LogError("Playwright browser install attempt {Attempt} ended without a usable browser; retrying in {Delay}. /play and /v2 will fail until one is installed.", attempt + 1, delay);
+            if (_stopping.Token.WaitHandle.WaitOne(delay))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Returns at once. When a download is running, kills the Playwright driver processes that appeared since
+    /// start and removes the <c>__dirlock</c> they held, so the next start does not wait out a stale lock.
+    /// </summary>
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        var wasInstalling = _readiness.IsInstalling;
+        _stopping.Cancel();
+        if (wasInstalling)
+        {
+            foreach (var pid in _listDrivers().Where(p => !_baseline.Contains(p)))
+            {
+                _logger.LogInformation("Stopping the Playwright install driver (pid {Pid}).", pid);
+                _kill(pid);
+            }
+
+            try
+            {
+                var dirLock = Path.Combine(_browsersPath, "__dirlock");
+                if (Directory.Exists(dirLock))
+                {
+                    Directory.Delete(dirLock, recursive: true);
+                }
+                else if (File.Exists(dirLock))
+                {
+                    File.Delete(dirLock);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not remove the Playwright install lock.");
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Node processes running from a <c>.playwright</c> driver folder: the installer's child.</summary>
+    private static IReadOnlyCollection<int> ListPlaywrightDrivers()
+    {
+        var ids = new List<int>();
+        foreach (var process in Process.GetProcessesByName("node"))
+        {
+            try
+            {
+                if (process.MainModule?.FileName.Contains(".playwright", StringComparison.OrdinalIgnoreCase) == true)
+                {
+                    ids.Add(process.Id);
+                }
+            }
+            catch (Exception)
+            {
+                // Not ours to inspect (another user, or already gone).
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+
+        return ids;
+    }
+
+    private static void KillTree(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            process.Kill(entireProcessTree: true);
+        }
+        catch (Exception)
+        {
+            // Already gone.
+        }
+    }
+}
+
+public static class BrowserInstallServiceCollectionExtensions
+{
+    /// <summary>Registers the background browser install, which flips <see cref="BrowserReadiness"/> when it ends.</summary>
+    public static IServiceCollection AddBrowserInstall(this IServiceCollection services, string browsersPath, Func<string[], int> install) =>
+        services.AddHostedService(sp => new BrowserInstallService(
+            browsersPath,
+            install,
+            sp.GetRequiredService<BrowserReadiness>(),
+            sp.GetRequiredService<ILogger<BrowserInstallService>>()));
 }

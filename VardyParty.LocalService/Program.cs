@@ -330,11 +330,7 @@ if (!skipLanHost)
     {
         // Installs in the background when either the V1 headless shell or the V2 full chromium is missing,
         // so the service listens first; /health says browserReady=false and /play and /v2 answer 503 until done.
-        builder.Services.AddHostedService(sp => new BrowserInstallService(
-            browsersPath,
-            Microsoft.Playwright.Program.Main,
-            sp.GetRequiredService<BrowserReadiness>(),
-            sp.GetRequiredService<ILogger<BrowserInstallService>>()));
+        builder.Services.AddBrowserInstall(browsersPath, Microsoft.Playwright.Program.Main);
     }
 }
 
@@ -403,14 +399,6 @@ app.UseWebSockets();
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path.Value ?? "";
-    if (BrowserReadinessGate.Refuses(context.Request.Path, context.RequestServices.GetRequiredService<BrowserReadiness>()))
-    {
-        logger.LogInformation("{Method} {Path} from {RemoteIp} refused: browser still installing",
-            context.Request.Method, path, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
-        await BrowserReadinessGate.WriteRefusalAsync(context);
-        return;
-    }
-
     if (path.StartsWith("/v2", StringComparison.OrdinalIgnoreCase)
         || path.StartsWith("/play", StringComparison.OrdinalIgnoreCase))
     {
@@ -426,6 +414,20 @@ app.Use(async (context, next) =>
 });
 app.UseAuthentication();
 app.UseAuthorization();
+// After authentication, so a caller who would get 401/403 still does; a configured Chrome keeps /v2 usable.
+var explicitChrome = BrowserReadinessGate.ExplicitChromeConfigured(app.Configuration);
+app.Use(async (context, next) =>
+{
+    if (BrowserReadinessGate.Refuses(context.Request.Path, context.RequestServices.GetRequiredService<BrowserReadiness>(), explicitChrome))
+    {
+        logger.LogInformation("{Method} {Path} from {RemoteIp} refused: browser still installing",
+            context.Request.Method, context.Request.Path.Value, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+        await BrowserReadinessGate.WriteRefusalAsync(context);
+        return;
+    }
+
+    await next();
+});
 var runtimeState = app.Services.GetRequiredService<DiscoveryRuntimeState>();
 var configuredUdpPorts = DiscoveryProtocol.DiscoveryPorts
     .Where(port => port > 0)
