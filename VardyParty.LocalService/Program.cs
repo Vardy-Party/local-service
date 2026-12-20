@@ -451,13 +451,8 @@ lifetime.ApplicationStarted.Register(() =>
             DiscoveryProtocol.ServiceType,
             string.Join(", ", DiscoveryProtocol.HttpPorts),
             runtimeState.HttpPort);
-        logger.LogInformation("ℹ Firewall rules will be created for both 'Private' and 'Public' network profiles to ensure LAN discovery.");
-        logger.LogInformation("ℹ If clients still cannot discover this service, check: (1) Firewall rules exist in Windows Defender, (2) Network is not in 'Public' profile, (3) UDP/TCP ports are not blocked by corporate policies.");
     }
-    else
-    {
-        logger.LogWarning("Discovery is off ({Key}=false): no UDP replies, no mDNS advertisement and no firewall rule changes. Clients must be given this address ({HttpPort}).", DiscoverySwitch.EnabledKey, runtimeState.HttpPort);
-    }
+    FirewallManagementSwitch.LogStartup(logger, app.Configuration, runtimeState.HttpPort, OperatingSystem.IsWindows());
     if (!skipLanHost)
     {
         _ = ResumeSavedHostShareAsync(app.Services, lifetime.ApplicationStopping);
