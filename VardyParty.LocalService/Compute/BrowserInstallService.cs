@@ -44,7 +44,7 @@ public sealed class BrowserInstallService : IHostedService
         _readiness = readiness;
         _logger = logger;
         _retryDelays = retryDelays is { Length: > 0 } ? retryDelays : DefaultRetryDelays;
-        _listDrivers = listDrivers ?? ListPlaywrightDrivers;
+        _listDrivers = listDrivers ?? (() => ListPlaywrightDrivers(DriverRoot()));
         _kill = kill ?? KillTree;
     }
 
@@ -60,7 +60,7 @@ public sealed class BrowserInstallService : IHostedService
 
         // Set before returning so the very first request already sees it.
         _readiness.Set(BrowserState.Installing);
-        _baseline = [.. _listDrivers()];
+        Volatile.Write(ref _baseline, [.. _listDrivers()]);
         _logger.LogInformation("Playwright browsers are missing: installing in the background. /health reports browserReady=false and /play and /v2 answer 503 until it finishes.");
 
         // The installer is synchronous and cannot be cancelled; a dedicated background thread never keeps
@@ -95,6 +95,8 @@ public sealed class BrowserInstallService : IHostedService
         for (var attempt = 0; !_stopping.IsCancellationRequested; attempt++)
         {
             _readiness.Set(BrowserState.Installing);
+            // Only drivers that appear during this attempt are ours: one that started while we waited in Failed is not.
+            Volatile.Write(ref _baseline, [.. _listDrivers()]);
             try
             {
                 PlaywrightBrowsers.EnsureInstalled(_browsersPath, _install, Console.Out, Console.Error);
@@ -136,7 +138,7 @@ public sealed class BrowserInstallService : IHostedService
         _stopping.Cancel();
         if (wasInstalling)
         {
-            foreach (var pid in _listDrivers().Where(p => !_baseline.Contains(p)))
+            foreach (var pid in _listDrivers().Where(p => !Volatile.Read(ref _baseline).Contains(p)))
             {
                 _logger.LogInformation("Stopping the Playwright install driver (pid {Pid}).", pid);
                 _kill(pid);
@@ -163,15 +165,29 @@ public sealed class BrowserInstallService : IHostedService
         return Task.CompletedTask;
     }
 
-    /// <summary>Node processes running from a <c>.playwright</c> driver folder: the installer's child.</summary>
-    private static IReadOnlyCollection<int> ListPlaywrightDrivers()
+    /// <summary>This host's Playwright driver folder: <c>PLAYWRIGHT_DRIVER_SEARCH_PATH</c>, else <c>.playwright</c> beside the app.</summary>
+    internal static string DriverRoot()
+    {
+        var configured = Environment.GetEnvironmentVariable("PLAYWRIGHT_DRIVER_SEARCH_PATH");
+        return Path.GetFullPath(string.IsNullOrWhiteSpace(configured) ? Path.Combine(AppContext.BaseDirectory, ".playwright") : configured);
+    }
+
+    /// <summary>True when <paramref name="executable"/> lies inside <paramref name="root"/> (full-path prefix at a directory boundary).</summary>
+    internal static bool IsUnderDriverRoot(string executable, string root)
+    {
+        var prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return Path.GetFullPath(executable).StartsWith(prefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
+
+    /// <summary>Node processes running from this host's own driver folder: the installer's child, not another Playwright app's.</summary>
+    private static IReadOnlyCollection<int> ListPlaywrightDrivers(string driverRoot)
     {
         var ids = new List<int>();
         foreach (var process in Process.GetProcessesByName("node"))
         {
             try
             {
-                if (process.MainModule?.FileName.Contains(".playwright", StringComparison.OrdinalIgnoreCase) == true)
+                if (process.MainModule?.FileName is { } path && IsUnderDriverRoot(path, driverRoot))
                 {
                     ids.Add(process.Id);
                 }
@@ -195,6 +211,7 @@ public sealed class BrowserInstallService : IHostedService
         {
             using var process = Process.GetProcessById(pid);
             process.Kill(entireProcessTree: true);
+            process.WaitForExit(5000);
         }
         catch (Exception)
         {

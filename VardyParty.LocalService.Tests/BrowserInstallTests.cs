@@ -231,6 +231,97 @@ public sealed class BrowserInstallTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(_root, "__dirlock")));
     }
 
+    [Fact]
+    public async Task StopAsync_DoesNotKillADriverThatStartedWhileTheInstallWasWaitingToRetry()
+    {
+        // Arrange
+        var readiness = new BrowserReadiness();
+        using var release = new ManualResetEventSlim();
+        using var secondStarted = new ManualResetEventSlim();
+        var drivers = new List<int>();
+        var killed = new List<int>();
+        var attempts = 0;
+        var service = Create(
+            _ =>
+            {
+                if (Interlocked.Increment(ref attempts) == 1)
+                {
+                    return 1;
+                }
+
+                lock (drivers)
+                {
+                    drivers.Add(400); // this attempt's own driver
+                }
+
+                secondStarted.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+                return 1;
+            },
+            readiness,
+            delays: [TimeSpan.FromMilliseconds(400)],
+            drivers: () => { lock (drivers) { return [.. drivers]; } },
+            kill: killed.Add);
+        await service.StartAsync(CancellationToken.None);
+        await WaitForAsync(() => readiness.State == BrowserState.Failed);
+        lock (drivers)
+        {
+            drivers.Add(300); // an unrelated driver that appears while the service waits in Failed
+        }
+
+        // Act
+        Assert.True(secondStarted.Wait(TimeSpan.FromSeconds(10)));
+        await service.StopAsync(CancellationToken.None);
+        release.Set();
+        await service.Running.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal([400], killed);
+    }
+
+    [Theory]
+    [InlineData("app/.playwright/node/linux-x64/node", "app/.playwright", true)]
+    [InlineData("app/.playwright", "app/.playwright", false)]
+    [InlineData("app/.playwright-other/node", "app/.playwright", false)] // sibling folder sharing the prefix
+    [InlineData("other/.playwright/node/node", "app/.playwright", false)] // another Playwright app's driver
+    [InlineData("app/.playwright/../x/node", "app/.playwright", false)]
+    public void IsUnderDriverRoot_MatchesOnlyThisHostsDriverFolder(string executable, string root, bool expected)
+    {
+        // Arrange
+        var fullExecutable = Path.GetFullPath(Path.Combine(_root, executable));
+        var fullRoot = Path.GetFullPath(Path.Combine(_root, root));
+
+        // Act
+        var under = BrowserInstallService.IsUnderDriverRoot(fullExecutable, fullRoot);
+
+        // Assert
+        Assert.Equal(expected, under);
+    }
+
+    [Fact]
+    public void DriverRoot_PrefersTheSearchPathVariableThenTheAppFolder()
+    {
+        // Arrange
+        var previous = Environment.GetEnvironmentVariable("PLAYWRIGHT_DRIVER_SEARCH_PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PLAYWRIGHT_DRIVER_SEARCH_PATH", _root);
+
+            // Act
+            var configured = BrowserInstallService.DriverRoot();
+            Environment.SetEnvironmentVariable("PLAYWRIGHT_DRIVER_SEARCH_PATH", null);
+            var fallback = BrowserInstallService.DriverRoot();
+
+            // Assert
+            Assert.Equal(Path.GetFullPath(_root), configured);
+            Assert.Equal(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".playwright")), fallback);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PLAYWRIGHT_DRIVER_SEARCH_PATH", previous);
+        }
+    }
+
     // E2E
     private class HostFactory(Action<IServiceCollection>? configure = null, bool bypassAuth = true) : WebApplicationFactory<Program>
     {
