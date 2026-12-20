@@ -86,11 +86,11 @@ dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj --no
 
 ##### Source run for a LAN test with a VPN-on client
 
-A source run is not the installed service account, so a Client with Use VPN on is refused (`/play refused ...: VPN is wanted (no vpn profile on this local-service)`, `VPN profile refused: local-service is not running as its service account`) and an Android TV then shows "VPN is on but has no exit". The fix is `Vpn__DevUserProfile=true`, which switches to a separate developer profile store (details below). It is for source runs only and never for the installed service. The full env set for a LAN test:
+A source run is not the installed service account, so a Client with Use VPN on is refused (`/play refused ...: VPN is wanted (no vpn profile on this local-service)`, `VPN profile refused: local-service is not running as its service account`, which is an HTTP 403 on the `/vpn` profile calls) and an Android TV then shows "VPN is on but has no exit". The fix is `Vpn__DevUserProfile=true`, which switches to a separate developer profile store (details below). It is for source runs only and never for the installed service. The full env set for a LAN test:
 
 ```powershell
 $env:Chrome__Headless = 'true'                      # no visible browser window
-$env:Discovery__ManageFirewallRules = 'false'       # do not touch machine-wide firewall rules; open the ports yourself
+$env:Discovery__ManageFirewallRules = 'false'       # creates no firewall rules; open HTTP 5019-5573 and UDP 40129-40189 yourself
 $env:Vpn__DevUserProfile = 'true'                   # developer VPN profile, so VPN-on clients are served
 pwsh ./scripts/run-from-source.ps1 -Configuration Release
 ```
@@ -100,7 +100,7 @@ export Chrome__Headless=true Discovery__ManageFirewallRules=false Vpn__DevUserPr
 ./scripts/run-from-source.sh --configuration Release
 ```
 
-With `Discovery__ManageFirewallRules=false` the startup log says firewall management is off and no rules are created. Then the Client uploads its VPN profile to the dev store on its first connection.
+With `Discovery__ManageFirewallRules=false` the startup log says firewall management is off and no rules are created, so HTTP 5019-5573 (the HTTPS port is in this range) and UDP 40129-40189 must already be reachable. Start the run with these set, then let the Client connect: it uploads its VPN profile to the dev store on its first connection, and the first few `/play` calls before that upload may still be refused.
 
 ##### VPN when running from source
 
