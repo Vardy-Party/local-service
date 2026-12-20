@@ -84,6 +84,24 @@ Or invoke `dotnet` directly:
 dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj --no-launch-profile
 ```
 
+##### Source run for a LAN test with a VPN-on client
+
+A source run is not the installed service account, so a Client with Use VPN on is refused (`/play refused ...: VPN is wanted (no vpn profile on this local-service)`, `VPN profile refused: local-service is not running as its service account`, which is an HTTP 403 on the `/vpn` profile calls) and an Android TV then shows "VPN is on but has no exit". The fix is `Vpn__DevUserProfile=true`, which switches to a separate developer profile store (details below). It is for source runs only and never for the installed service. The full env set for a LAN test:
+
+```powershell
+$env:Chrome__Headless = 'true'                      # no visible browser window
+$env:Discovery__ManageFirewallRules = 'false'       # creates no firewall rules; open HTTP 5019-5573 and UDP 40129-40189 yourself
+$env:Vpn__DevUserProfile = 'true'                   # developer VPN profile, so VPN-on clients are served
+pwsh ./scripts/run-from-source.ps1 -Configuration Release
+```
+
+```bash
+export Chrome__Headless=true Discovery__ManageFirewallRules=false Vpn__DevUserProfile=true
+./scripts/run-from-source.sh --configuration Release
+```
+
+With `Discovery__ManageFirewallRules=false` the startup log says firewall management is off and no rules are created, so HTTP 5019-5573 (the HTTPS port is in this range) and UDP 40129-40189 must already be reachable. Start the run with these set, then let the Client connect: it uploads its VPN profile to the dev store on its first connection, and the first few `/play` calls before that upload may still be refused.
+
 ##### VPN when running from source
 
 The VPN profile store is sealed to the service account (Network Service / LocalSystem on Windows, user `vardyparty` on Linux and macOS), so a source run as your own user refuses every `/vpn` profile call with a named 403 ("Run it as the installed service"). That seal is deliberate and is not weakened. To test VPN-gated `/play` and `/v2` resolving, the egress guard and VPN-routed fetches from source, opt in to the developer profile:
