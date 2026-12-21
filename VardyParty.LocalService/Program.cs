@@ -716,99 +716,87 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
-    IDisposable? resolveLease = null;
-    try
-    {
-        resolveLease = await V2ChromeWaitGate.EnterResolveAsync(ct);
-        if (popProxy is not null)
+    // The gate, the stop/client-abort decision (RequestCancellation) and the cleanup are one shared helper (V2ChromeWaitGate.RunGatedAsync), so a regression there fails its tests.
+    return await V2ChromeWaitGate.RunGatedAsync(
+        V2ChromeWaitGate.OneResolve, httpContext, lifetime, ct, requestLogger, correlationId, remoteIp,
+        async () =>
         {
-            requestLogger.LogInformation(
-                "[{CorrelationId}] /v2 using the paired phone network; waiting {ChipSeconds}s for chips, {PlaylistSeconds}s for a playlist, {SegmentSeconds}s for segments",
-                correlationId,
-                (int)PhonePathBudget.ChipWait.TotalSeconds,
-                (int)PhonePathBudget.PlaylistWait.TotalSeconds,
-                (int)PhonePathBudget.SegmentWait.TotalSeconds);
-        }
-
-        httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
-        httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()
-            ?.DisableBuffering();
-        await foreach (var ev in StrategyPlugins.StreamAsync(httpContext.RequestServices, "v2", pageUrl, request.Stream, request.ListOnly, request.StreamResults, ct))
-        {
-            if (!wrote)
+            if (popProxy is not null)
             {
-                httpContext.Response.StatusCode = StrategyPlugins.EventType(ev) == "error" && StrategyPlugins.EventStatus(ev) is int status
-                    ? status
-                    : StatusCodes.Status200OK;
-                wrote = true;
+                requestLogger.LogInformation(
+                    "[{CorrelationId}] /v2 using the paired phone network; waiting {ChipSeconds}s for chips, {PlaylistSeconds}s for a playlist, {SegmentSeconds}s for segments",
+                    correlationId,
+                    (int)PhonePathBudget.ChipWait.TotalSeconds,
+                    (int)PhonePathBudget.PlaylistWait.TotalSeconds,
+                    (int)PhonePathBudget.SegmentWait.TotalSeconds);
             }
 
-            await httpContext.Response.WriteAsync(JsonSerializer.Serialize(ev, jsonOptions) + "\n", ct);
-            await httpContext.Response.Body.FlushAsync(ct);
-        }
+            httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
+            httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()
+                ?.DisableBuffering();
+            await foreach (var ev in StrategyPlugins.StreamAsync(httpContext.RequestServices, "v2", pageUrl, request.Stream, request.ListOnly, request.StreamResults, ct))
+            {
+                if (!wrote)
+                {
+                    httpContext.Response.StatusCode = StrategyPlugins.EventType(ev) == "error" && StrategyPlugins.EventStatus(ev) is int status
+                        ? status
+                        : StatusCodes.Status200OK;
+                    wrote = true;
+                }
 
-        if (!wrote)
-        {
-            httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
-            await httpContext.Response.WriteAsync(
-                JsonSerializer.Serialize(new { type = "error", statusCode = 404, error = "M3U8 not captured from MP page." }, jsonOptions) + "\n",
-                ct);
-        }
+                await httpContext.Response.WriteAsync(JsonSerializer.Serialize(ev, jsonOptions) + "\n", ct);
+                await httpContext.Response.Body.FlushAsync(ct);
+            }
 
-        requestLogger.LogInformation("[{CorrelationId}] /v2 streamed to {RemoteIp}: status {StatusCode}",
-            correlationId, remoteIp, httpContext.Response.StatusCode);
-        if (!request.ListOnly)
-        {
-            var streamedOk = httpContext.Response.StatusCode is >= 200 and < 300;
-            scrapeHealth.TryReport(
-                scrapeContext,
-                pageUrl,
-                streamName,
-                StrategyPlugins.StrategyId("v2"),
-                ok: streamedOk,
-                error: streamedOk ? null : "v2 stream failed",
-                httpStatus: httpContext.Response.StatusCode,
-                durationMs: null);
-        }
-        return Results.Empty;
-    }
-    catch (Exception ex)
-    {
-        // A stop answers 503 (or resets a started stream) and a client that left ends quietly (RequestCancellation, shared by /play and /v2); anything else is a failure.
-        if (RequestCancellation.End(ex, httpContext, lifetime, ct, requestLogger, "/v2", correlationId, remoteIp) is { } ended)
-        {
-            return ended;
-        }
+            if (!wrote)
+            {
+                httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+                await httpContext.Response.WriteAsync(
+                    JsonSerializer.Serialize(new { type = "error", statusCode = 404, error = "M3U8 not captured from MP page." }, jsonOptions) + "\n",
+                    ct);
+            }
 
-        requestLogger.LogError(ex,
-            "[{CorrelationId}] /v2 failed for {RemoteIp} targeting {TargetUrl}",
-            correlationId,
-            remoteIp,
-            pageUrl);
-
-        if (!request.ListOnly)
+            requestLogger.LogInformation("[{CorrelationId}] /v2 streamed to {RemoteIp}: status {StatusCode}",
+                correlationId, remoteIp, httpContext.Response.StatusCode);
+            if (!request.ListOnly)
+            {
+                var streamedOk = httpContext.Response.StatusCode is >= 200 and < 300;
+                scrapeHealth.TryReport(
+                    scrapeContext,
+                    pageUrl,
+                    streamName,
+                    StrategyPlugins.StrategyId("v2"),
+                    ok: streamedOk,
+                    error: streamedOk ? null : "v2 stream failed",
+                    httpStatus: httpContext.Response.StatusCode,
+                    durationMs: null);
+            }
+            return Results.Empty;
+        },
+        async ex =>
         {
-            scrapeHealth.TryReport(
-                scrapeContext,
-                pageUrl,
-                streamName,
-                StrategyPlugins.StrategyId("v2"),
-                ok: false,
-                error: "v2 execution failed",
-                httpStatus: StatusCodes.Status500InternalServerError,
-                durationMs: null);
-        }
+            requestLogger.LogError(ex,
+                "[{CorrelationId}] /v2 failed for {RemoteIp} targeting {TargetUrl}",
+                correlationId,
+                remoteIp,
+                pageUrl);
 
-        return await V2StreamResponse.CompleteFailureAsync(httpContext, wrote, jsonOptions, ct, correlationId);
-    }
-    finally
-    {
-        resolveLease?.Dispose();
-        if (vpnProxy is not null)
-        {
-            await vpnProxy.DisposeAsync();
-        }
-    }
+            if (!request.ListOnly)
+            {
+                scrapeHealth.TryReport(
+                    scrapeContext,
+                    pageUrl,
+                    streamName,
+                    StrategyPlugins.StrategyId("v2"),
+                    ok: false,
+                    error: "v2 execution failed",
+                    httpStatus: StatusCodes.Status500InternalServerError,
+                    durationMs: null);
+            }
+
+            return await V2StreamResponse.CompleteFailureAsync(httpContext, wrote, jsonOptions, ct, correlationId);
+        },
+        () => vpnProxy is null ? ValueTask.CompletedTask : vpnProxy.DisposeAsync());
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
 app.MapPut("/vpn/profile", async (VpnProfileBody body, VpnSession session, ILogger<Program> requestLogger) =>

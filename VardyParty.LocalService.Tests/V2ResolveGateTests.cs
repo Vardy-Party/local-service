@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -12,79 +13,80 @@ namespace VardyParty.LocalService.Tests;
 
 /// <summary>
 /// Issue 33: a /v2 request cancelled while it waits for the one-resolve gate must not release a permit it never took.
-/// Before the lease, the route's finally released unconditionally: a free gate plus a cancelled token threw an unhandled
-/// SemaphoreFullException, and a queued cancel handed the holder's permit to a second request, so two resolves ran at once.
-/// The route below has the same shape as Program.cs (lease taken inside the try, disposed in the finally, the shared
-/// <see cref="RequestCancellation"/> decision in the catch) on a gate of its own, so tests do not share the process-wide one.
+/// Program.cs runs the whole gated resolve through <see cref="V2ChromeWaitGate.RunGatedAsync"/> (the lease, the shared
+/// <see cref="RequestCancellation"/> decision, the failure branch and the cleanup), and so does the route below, on a gate of its own
+/// so tests do not share the process-wide one. The only thing not pinned here is that Program.cs passes <c>OneResolve</c>, its real
+/// body, its real failure branch and the proxy disposal.
 /// </summary>
 public sealed class V2ResolveGateTests
 {
     private sealed class RouteState
     {
         public readonly TaskCompletionSource Entering = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource BodyStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int? EndedStatus;
+        public int BodyRuns;
         public int Reports;
-        public int Unhandled;
+        public int Cleanups;
     }
 
-    private static async Task<(WebApplication App, ListLoggerProvider Log, RouteState State)> StartAsync(SemaphoreSlim gate)
+    private static async Task<(WebApplication App, ListLoggerProvider Log, RouteState State)> StartAsync(
+        SemaphoreSlim gate, Func<CancellationToken, Task<IResult>> body)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var log = new ListLoggerProvider();
         var state = new RouteState();
         builder.Logging.ClearProviders();
+        builder.Configuration["Logging:LogLevel:Default"] = "Debug";
         builder.Logging.SetMinimumLevel(LogLevel.Debug);
         builder.Logging.AddProvider(log);
-        builder.Configuration["Logging:LogLevel:Default"] = "Debug";
         var app = builder.Build();
         app.UseMiddleware<ShutdownAbortMiddleware>();
         app.MapGet("/v2", async (HttpContext http, ILogger<V2ResolveGateTests> logger, IHostApplicationLifetime lifetime, CancellationToken ct) =>
         {
-            IDisposable? lease = null;
             try
             {
                 state.Entering.TrySetResult();
-                lease = await V2ChromeWaitGate.EnterResolveAsync(gate, ct);
-                return Results.Ok();
-            }
-            catch (Exception ex)
-            {
-                if (RequestCancellation.End(ex, http, lifetime, ct, logger, "/v2", "c1", "203.0.113.9") is { } ended)
-                {
-                    state.EndedStatus = (ended as IStatusCodeHttpResult)?.StatusCode;
-                    return ended;
-                }
-
-                if (ex is SemaphoreFullException)
-                {
-                    Interlocked.Increment(ref state.Unhandled);
-                }
-
-                logger.LogError(ex, "/v2 failed");
-                Interlocked.Increment(ref state.Reports);
-                return Results.StatusCode(StatusCodes.Status500InternalServerError);
+                var result = await V2ChromeWaitGate.RunGatedAsync(
+                    gate, http, lifetime, ct, logger, "c1", "203.0.113.9",
+                    async () =>
+                    {
+                        Interlocked.Increment(ref state.BodyRuns);
+                        state.BodyStarted.TrySetResult();
+                        return await body(ct);
+                    },
+                    ex =>
+                    {
+                        logger.LogError(ex, "/v2 failed");
+                        Interlocked.Increment(ref state.Reports);
+                        return Task.FromResult(Results.Json(new { error = "execution failed" }, statusCode: StatusCodes.Status500InternalServerError));
+                    },
+                    () =>
+                    {
+                        Interlocked.Increment(ref state.Cleanups);
+                        return ValueTask.CompletedTask;
+                    });
+                state.EndedStatus = (result as IStatusCodeHttpResult)?.StatusCode;
+                return result;
             }
             finally
             {
-                lease?.Dispose();
+                state.Finished.TrySetResult();
             }
         });
         await app.StartAsync();
         return (app, log, state);
     }
 
-    private static async Task WaitForLineAsync(ListLoggerProvider log, string text)
+    private static async Task<IResult> Waiting(CancellationToken ct)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        while (!log.Snapshot().Any(l => l.Message.Contains(text, StringComparison.Ordinal)))
-        {
-            await Task.Yield();
-            Assert.False(timeout.IsCancellationRequested, $"timed out waiting for the log line containing '{text}'");
-        }
+        await Task.Delay(TimeSpan.FromSeconds(60), ct);
+        return Results.Ok();
     }
 
-    // Business rule: a queued cancel changes nothing for the holder, and resolves still run one at a time
+    // Unit-level gate rules that the route depends on, with the lease directly
     [Fact]
     public async Task CancelledWhileQueued_LeavesTheGateCountAndTheHoldersPermitUnchanged()
     {
@@ -143,24 +145,24 @@ public sealed class V2ResolveGateTests
         var third = ResolveAsync(null);
 
         // Act
-        var secondWaitingWhileFirstRuns = !second.IsCompleted && !third.IsCompleted;
+        var othersWaitingWhileFirstRuns = !second.IsCompleted && !third.IsCompleted;
         finishFirst.SetResult();
         await Task.WhenAll(first, second, third).WaitAsync(TimeSpan.FromSeconds(10));
 
         // Assert
-        Assert.True(secondWaitingWhileFirstRuns);
+        Assert.True(othersWaitingWhileFirstRuns);
         Assert.Equal(1, mostAtOnce);
         Assert.Equal(1, gate.CurrentCount);
     }
 
-    // E2E through the real middleware pipeline: a client that leaves while queued ends quietly (issue 46's catch), not 500
+    // The shared helper through the real shutdown middleware, as Program.cs runs it
     [Fact]
-    public async Task ClientAbortWhileQueued_EndsQuietlyWith499_NoUnhandledException_AndTheHoldersPermitIntact()
+    public async Task ClientAbortWhileTheGateIsHeld_EndsQuietlyWith499_BodyNeverRuns_AndTheHoldersPermitIsIntact()
     {
-        // Arrange
+        // Arrange — the gate is held, so the request cannot win it (it may or may not be parked in the wait when the client leaves; both end the same way)
         using var gate = new SemaphoreSlim(1, 1);
         var holder = await V2ChromeWaitGate.EnterResolveAsync(gate, CancellationToken.None);
-        var (app, log, state) = await StartAsync(gate);
+        var (app, log, state) = await StartAsync(gate, Waiting);
         await using var _ = app;
         using var client = app.GetTestClient();
         using var cancel = new CancellationTokenSource();
@@ -170,7 +172,7 @@ public sealed class V2ResolveGateTests
         // Act
         await cancel.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
-        await WaitForLineAsync(log, "client went away");
+        await state.Finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var countWhileHolderHolds = gate.CurrentCount;
         holder.Dispose();
 
@@ -178,19 +180,120 @@ public sealed class V2ResolveGateTests
         Assert.Equal(0, countWhileHolderHolds);
         Assert.Equal(1, gate.CurrentCount);
         Assert.Equal(RequestCancellation.ClientClosedStatus, state.EndedStatus);
+        Assert.Equal(0, state.BodyRuns);
         Assert.Equal(0, state.Reports);
-        Assert.Equal(0, state.Unhandled);
+        Assert.Equal(1, state.Cleanups);
         var lines = log.Snapshot();
+        Assert.Contains(lines, l => l.Level == LogLevel.Debug && l.Message.Contains("client went away", StringComparison.Ordinal));
         Assert.DoesNotContain(lines, l => l.Level >= LogLevel.Error);
         Assert.DoesNotContain(lines, l => l.Error is SemaphoreFullException);
     }
 
     [Fact]
-    public async Task AFreeGate_AnswersOkAndGivesThePermitBack()
+    public async Task ClientAbortAfterTheGateWasWon_EndsQuietlyWith499_AndReturnsThePermit()
     {
         // Arrange
         using var gate = new SemaphoreSlim(1, 1);
-        var (app, _, _) = await StartAsync(gate);
+        var (app, log, state) = await StartAsync(gate, Waiting);
+        await using var _ = app;
+        using var client = app.GetTestClient();
+        using var cancel = new CancellationTokenSource();
+        var request = client.GetAsync("/v2", cancel.Token);
+        await state.BodyStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var countWhileRunning = gate.CurrentCount;
+
+        // Act
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        await state.Finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal(0, countWhileRunning);
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.Equal(RequestCancellation.ClientClosedStatus, state.EndedStatus);
+        Assert.Equal(0, state.Reports);
+        Assert.Equal(1, state.Cleanups);
+        Assert.DoesNotContain(log.Snapshot(), l => l.Level >= LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task StopAfterTheGateWasWon_Answers503_AndReturnsThePermit()
+    {
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
+        var (app, _, state) = await StartAsync(gate, Waiting);
+        await using var _ = app;
+        using var client = app.GetTestClient();
+        var request = client.GetAsync("/v2");
+        await state.BodyStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Act
+        app.Lifetime.StopApplication();
+        using var response = await request.WaitAsync(TimeSpan.FromSeconds(10));
+        await state.Finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.Equal(0, state.Reports);
+        Assert.Equal(1, state.Cleanups);
+    }
+
+    [Fact]
+    public async Task StopWhileTheGateIsHeld_Answers503_BodyNeverRuns_AndTheHoldersPermitIsIntact()
+    {
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
+        var holder = await V2ChromeWaitGate.EnterResolveAsync(gate, CancellationToken.None);
+        var (app, _, state) = await StartAsync(gate, Waiting);
+        await using var _ = app;
+        using var client = app.GetTestClient();
+        var request = client.GetAsync("/v2");
+        await state.Entering.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Act
+        app.Lifetime.StopApplication();
+        using var response = await request.WaitAsync(TimeSpan.FromSeconds(10));
+        await state.Finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var countWhileHolderHolds = gate.CurrentCount;
+        holder.Dispose();
+
+        // Assert
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("service stopping", body.RootElement.GetProperty("error").GetString());
+        Assert.Equal(0, countWhileHolderHolds);
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.Equal(0, state.BodyRuns);
+        Assert.Equal(1, state.Cleanups);
+    }
+
+    [Fact]
+    public async Task BodyThrowsAfterTheGateWasWon_Answers500_ReportsOnce_AndReturnsThePermit()
+    {
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
+        var (app, log, state) = await StartAsync(gate, _ => throw new InvalidOperationException("plugin blew up"));
+        await using var _ = app;
+        using var client = app.GetTestClient();
+
+        // Act
+        using var response = await client.GetAsync("/v2");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal(1, state.Reports);
+        Assert.Equal(1, state.Cleanups);
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.Contains(log.Snapshot(), l => l.Level == LogLevel.Error && l.Message.Contains("/v2 failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ASuccessfulResolve_Answers200_ReturnsThePermit_AndCleansUpOnce()
+    {
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
+        var (app, _, state) = await StartAsync(gate, _ => Task.FromResult(Results.Ok()));
         await using var _ = app;
         using var client = app.GetTestClient();
 
@@ -200,5 +303,8 @@ public sealed class V2ResolveGateTests
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(1, gate.CurrentCount);
+        Assert.Equal(1, state.BodyRuns);
+        Assert.Equal(1, state.Cleanups);
+        Assert.Equal(0, state.Reports);
     }
 }
