@@ -716,9 +716,10 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
+    IDisposable? resolveLease = null;
     try
     {
-        await V2ChromeWaitGate.OneResolve.WaitAsync(ct);
+        resolveLease = await V2ChromeWaitGate.EnterResolveAsync(ct);
         if (popProxy is not null)
         {
             requestLogger.LogInformation(
@@ -802,7 +803,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     }
     finally
     {
-        V2ChromeWaitGate.OneResolve.Release();
+        resolveLease?.Dispose();
         if (vpnProxy is not null)
         {
             await vpnProxy.DisposeAsync();

@@ -8,6 +8,34 @@ internal static class V2ChromeWaitGate
 {
     internal static readonly SemaphoreSlim OneResolve = new(1, 1);
 
+    /// <summary>
+    /// Waits for the one-resolve gate and returns a lease that gives the permit back exactly once.
+    /// A wait that is cancelled never takes a permit and returns no lease, so a caller that releases
+    /// only through the lease cannot release a permit it does not hold.
+    /// </summary>
+    internal static Task<IDisposable> EnterResolveAsync(CancellationToken cancellationToken) =>
+        EnterResolveAsync(OneResolve, cancellationToken);
+
+    internal static async Task<IDisposable> EnterResolveAsync(SemaphoreSlim gate, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(gate);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return new ResolveLease(gate);
+    }
+
+    private sealed class ResolveLease(SemaphoreSlim gate) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                gate.Release();
+            }
+        }
+    }
+
     public static ChromeLaunchDefaults? ForRequest(string? popProxy, ChromeLaunchDefaults defaults)
     {
         if (popProxy is null)
