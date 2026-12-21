@@ -588,19 +588,14 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
             durationMs: StrategyPlugins.TimingsTotal(result));
         return Results.Json(result, statusCode: statusCode);
     }
-    catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
-    {
-        // The service is stopping: one line, no stack trace, and a 503 the Client can retry.
-        requestLogger.LogWarning("[{CorrelationId}] /play for {RemoteIp} ended because the service is stopping", correlationId, remoteIp);
-        return Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
-    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-    {
-        // The client went away (the stop case is handled above): not a failure, so no error line, no health report, no 500.
-        return ClientAbort.End(requestLogger, "/play", correlationId, remoteIp);
-    }
     catch (Exception ex)
     {
+        // A stop answers 503 and a client that left ends quietly (RequestCancellation, shared by /play and /v2); anything else is a failure.
+        if (RequestCancellation.End(ex, httpContext, lifetime, ct, requestLogger, "/play", correlationId, remoteIp) is { } ended)
+        {
+            return ended;
+        }
+
         requestLogger.LogError(ex,
             "[{CorrelationId}] /play failed for {RemoteIp} targeting {TargetUrl}",
             correlationId,
@@ -776,30 +771,14 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         }
         return Results.Empty;
     }
-    catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
-    {
-        requestLogger.LogWarning("[{CorrelationId}] /v2 for {RemoteIp} ended because the service is stopping", correlationId, remoteIp);
-        if (httpContext.Response.HasStarted)
-        {
-            // A streamed answer was cut short: reset the connection so the Client sees a failure, not a finished body.
-            httpContext.Abort();
-            return Results.Empty;
-        }
-
-        return Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
-    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-    {
-        // The client went away (the stop case is handled above): not a failure, so no error line, no health report, no 500.
-        if (httpContext.Response.HasStarted)
-        {
-            return Results.Empty;
-        }
-
-        return ClientAbort.End(requestLogger, "/v2", correlationId, remoteIp);
-    }
     catch (Exception ex)
     {
+        // A stop answers 503 (or resets a started stream) and a client that left ends quietly (RequestCancellation, shared by /play and /v2); anything else is a failure.
+        if (RequestCancellation.End(ex, httpContext, lifetime, ct, requestLogger, "/v2", correlationId, remoteIp) is { } ended)
+        {
+            return ended;
+        }
+
         requestLogger.LogError(ex,
             "[{CorrelationId}] /v2 failed for {RemoteIp} targeting {TargetUrl}",
             correlationId,

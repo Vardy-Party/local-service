@@ -4,7 +4,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using VardyParty.LocalService.Compute;
@@ -15,8 +14,8 @@ namespace VardyParty.LocalService.Tests;
 /// <summary>
 /// Issue 45: once the V1 plugin lets a cancellation reach the host, a client that leaves during /play or /v2 must end quietly
 /// (no error line, no scrape-health report, no 500), a stop must still answer 503, and a real failure must still answer 500.
-/// The routes below use the host's catch order and its <see cref="ClientAbort"/> helper; the plugin loading of the real
-/// routes is reflection over DLLs, which a test cannot stand in for.
+/// <see cref="RequestCancellation"/> holds that decision for both routes and is what the routes below call, exactly as
+/// Program.cs does at the top of its generic catch; the only line not pinned here is each route's call to it.
 /// </summary>
 public sealed class ClientAbortTests
 {
@@ -25,7 +24,7 @@ public sealed class ClientAbortTests
         public int Reports;
     }
 
-    private static async Task<(WebApplication App, ListLoggerProvider Log, HealthLog Health)> StartAsync(Func<CancellationToken, Task> work)
+    private static async Task<(WebApplication App, ListLoggerProvider Log, HealthLog Health)> StartAsync(Func<HttpContext, CancellationToken, Task> work)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -43,20 +42,16 @@ public sealed class ClientAbortTests
             {
                 try
                 {
-                    await work(ct);
+                    await work(http, ct);
                     return Results.Ok();
-                }
-                catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
-                {
-                    logger.LogWarning("{Route} ended because the service is stopping", route);
-                    return Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    return ClientAbort.End(logger, route, "c1", "203.0.113.9");
                 }
                 catch (Exception ex)
                 {
+                    if (RequestCancellation.End(ex, http, lifetime, ct, logger, route, "c1", "203.0.113.9") is { } ended)
+                    {
+                        return ended;
+                    }
+
                     logger.LogError(ex, "{Route} failed", route);
                     Interlocked.Increment(ref health.Reports);
                     return Results.Json(new { error = "execution failed" }, statusCode: StatusCodes.Status500InternalServerError);
@@ -68,28 +63,49 @@ public sealed class ClientAbortTests
         return (app, log, health);
     }
 
-    // Unit
-    [Fact]
-    public async Task End_LogsOneDebugLineAndAnswers499()
+    private static async Task WaitForLineAsync(ListLoggerProvider log, LogLevel level, string text)
     {
-        // Arrange
-        var log = new ListLoggerProvider();
-        using var factory = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(log));
-        var logger = factory.CreateLogger("test");
-
-        // Act
-        var result = ClientAbort.End(logger, "/play", "c1", "203.0.113.9");
-
-        // Assert
-        var status = Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
-        Assert.Equal(499, status.StatusCode);
-        var line = Assert.Single(log.Snapshot());
-        Assert.Equal(LogLevel.Debug, line.Level);
-        Assert.Contains("client went away", line.Message, StringComparison.Ordinal);
-        await Task.CompletedTask;
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!log.Snapshot().Any(l => l.Level == level && l.Message.Contains(text, StringComparison.Ordinal)))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"timed out waiting for the {level} line containing '{text}'");
+            await Task.Delay(20);
+        }
     }
 
-    // Business rule + E2E: the three outcomes on both routes, through the real shutdown middleware
+    // Unit: the classification matrix (the stop wins over the client, neither is a real failure)
+    [Theory]
+    [InlineData(true, true, false, "Stopping")]
+    [InlineData(true, true, true, "Stopping")]
+    [InlineData(true, false, true, "ClientAborted")]
+    [InlineData(true, false, false, "Failure")]
+    [InlineData(false, true, true, "Failure")]
+    public void Classify_StopWinsOverClient_AndOnlyACancellationIsEverEitherOfThem(bool isCancellation, bool serviceStopping, bool clientAborted, string expected)
+    {
+        // Arrange — rows: stop only, stop and client together, client only, neither, and a non-cancellation during a stop
+        Exception exception = isCancellation ? new OperationCanceledException() : new InvalidOperationException("plugin blew up");
+
+        // Act
+        var kind = RequestCancellation.Classify(exception, serviceStopping, clientAborted);
+
+        // Assert
+        Assert.Equal(expected, kind.ToString());
+    }
+
+    [Fact]
+    public void Classify_ACancellationOfNeitherTheStopNorTheClient_IsARealFailure()
+    {
+        // Arrange — a plugin-internal timeout
+        var exception = new OperationCanceledException("plugin timeout");
+
+        // Act
+        var kind = RequestCancellation.Classify(exception, serviceStopping: false, clientAborted: false);
+
+        // Assert
+        Assert.Equal(RequestCancellation.Kind.Failure, kind);
+    }
+
+    // Business rule + E2E: the outcomes on both routes, through the real shutdown middleware
     [Theory]
     [InlineData("/play")]
     [InlineData("/v2")]
@@ -97,18 +113,10 @@ public sealed class ClientAbortTests
     {
         // Arrange
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var handlerDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var (app, log, health) = await StartAsync(async ct =>
+        var (app, log, health) = await StartAsync(async (_, ct) =>
         {
-            try
-            {
-                started.TrySetResult();
-                await Task.Delay(TimeSpan.FromSeconds(60), ct);
-            }
-            finally
-            {
-                handlerDone.TrySetResult();
-            }
+            started.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(60), ct);
         });
         await using var _ = app;
         using var client = app.GetTestClient();
@@ -119,25 +127,53 @@ public sealed class ClientAbortTests
         // Act
         await cancel.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
-        await handlerDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        await app.StopAsync();
+        await WaitForLineAsync(log, LogLevel.Debug, "client went away");
 
         // Assert
         var lines = log.Snapshot();
         Assert.DoesNotContain(lines, l => l.Level >= LogLevel.Warning && l.Message.Contains(route, StringComparison.Ordinal));
         Assert.DoesNotContain(lines, l => l.Level >= LogLevel.Error);
-        Assert.Contains(lines, l => l.Level == LogLevel.Debug && l.Message.Contains("client went away", StringComparison.Ordinal));
+        Assert.Equal(0, health.Reports);
+    }
+
+    [Fact]
+    public async Task ClientAbort_AfterAStreamedAnswerStarted_EndsQuietlyToo()
+    {
+        // Arrange — the /v2 shape: the first chunk is out, so there is no status left to write
+        var firstChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (app, log, health) = await StartAsync(async (http, ct) =>
+        {
+            await http.Response.WriteAsync("first\n", ct);
+            await http.Response.Body.FlushAsync(ct);
+            firstChunk.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(60), ct);
+        });
+        await using var _ = app;
+        using var client = app.GetTestClient();
+        var response = await client.GetAsync("/v2", HttpCompletionOption.ResponseHeadersRead);
+        await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var stream = await response.Content.ReadAsStreamAsync();
+        var buffer = new byte[64];
+        Assert.True(await stream.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(10)) > 0);
+
+        // Act — the client drops the connection mid-stream
+        await stream.DisposeAsync();
+        response.Dispose();
+        await WaitForLineAsync(log, LogLevel.Debug, "client went away");
+
+        // Assert
+        Assert.DoesNotContain(log.Snapshot(), l => l.Level >= LogLevel.Error);
         Assert.Equal(0, health.Reports);
     }
 
     [Theory]
     [InlineData("/play")]
     [InlineData("/v2")]
-    public async Task Stop_StillAnswers503ServiceStopping_WithOneWarningAndNoHealthReport(string route)
+    public async Task Stop_StillAnswers503ServiceStopping_WithExactlyOneWarningAndNoHealthReport(string route)
     {
         // Arrange
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var (app, log, health) = await StartAsync(async ct =>
+        var (app, log, health) = await StartAsync(async (_, ct) =>
         {
             started.TrySetResult();
             await Task.Delay(TimeSpan.FromSeconds(60), ct);
@@ -155,8 +191,43 @@ public sealed class ClientAbortTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal("service stopping", body.RootElement.GetProperty("error").GetString());
-        Assert.Contains(log.Snapshot(), l => l.Level == LogLevel.Warning && l.Message.Contains("service is stopping", StringComparison.Ordinal));
+        var warning = Assert.Single(log.Snapshot(), l => l.Level == LogLevel.Warning && l.Message.Contains("service is stopping", StringComparison.Ordinal));
+        Assert.Null(warning.Error);
         Assert.DoesNotContain(log.Snapshot(), l => l.Level >= LogLevel.Error);
+        Assert.Equal(0, health.Reports);
+    }
+
+    [Fact]
+    public async Task Stop_AfterAStreamedAnswerStarted_ResetsTheConnectionInsteadOfEndingTheBodyAsComplete()
+    {
+        // Arrange
+        var firstChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (app, _, health) = await StartAsync(async (http, ct) =>
+        {
+            await http.Response.WriteAsync("first\n", ct);
+            await http.Response.Body.FlushAsync(ct);
+            firstChunk.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(60), ct);
+        });
+        await using var _ = app;
+        using var client = app.GetTestClient();
+        using var response = await client.GetAsync("/v2", HttpCompletionOption.ResponseHeadersRead);
+        await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await using var stream = await response.Content.ReadAsStreamAsync();
+        var buffer = new byte[64];
+        Assert.True(await stream.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(10)) > 0);
+
+        // Act
+        app.Lifetime.StopApplication();
+        var read = async () =>
+        {
+            while (await stream.ReadAsync(buffer) > 0)
+            {
+            }
+        };
+
+        // Assert
+        await Assert.ThrowsAnyAsync<Exception>(() => read().WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(0, health.Reports);
     }
 
@@ -166,7 +237,7 @@ public sealed class ClientAbortTests
     public async Task RealFailure_StillAnswers500_WithTheErrorLineAndOneHealthReport(string route)
     {
         // Arrange
-        var (app, log, health) = await StartAsync(_ => throw new InvalidOperationException("plugin blew up"));
+        var (app, log, health) = await StartAsync((_, _) => throw new InvalidOperationException("plugin blew up"));
         await using var _ = app;
         using var client = app.GetTestClient();
 
@@ -183,7 +254,7 @@ public sealed class ClientAbortTests
     public async Task ACancellationNotCausedByTheClientOrTheStop_IsARealFailure()
     {
         // Arrange — a plugin-internal timeout: the request token is untouched
-        var (app, log, health) = await StartAsync(_ => throw new OperationCanceledException("plugin timeout"));
+        var (app, log, health) = await StartAsync((_, _) => throw new OperationCanceledException("plugin timeout"));
         await using var _ = app;
         using var client = app.GetTestClient();
 
