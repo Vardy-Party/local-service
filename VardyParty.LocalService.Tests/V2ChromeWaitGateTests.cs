@@ -50,34 +50,66 @@ public sealed class V2ChromeWaitGateTests
     }
 
     [Fact]
-    public async Task CancelledQueuedResolveDoesNotReleaseGateHeldByAnotherRequest()
+    public async Task EnterResolveAsync_WhenGateIsFreeAndTokenCancelled_ThrowsAndKeepsPermit()
     {
-        using var held = await V2ChromeWaitGate.EnterResolveAsync(CancellationToken.None);
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
+        // Act
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => V2ChromeWaitGate.EnterResolveAsync(cts.Token));
+            () => V2ChromeWaitGate.EnterResolveAsync(gate, cts.Token));
 
-        Assert.Equal(0, V2ChromeWaitGate.OneResolve.CurrentCount);
-        held.Dispose();
-        Assert.Equal(1, V2ChromeWaitGate.OneResolve.CurrentCount);
+        // Assert
+        Assert.Equal(1, gate.CurrentCount);
     }
 
     [Fact]
-    public async Task ResolveLeasesSerializeAndReleaseExactlyOnce()
+    public async Task EnterResolveAsync_WhenCancelledWhileQueued_DoesNotReleaseTheHoldersPermit()
     {
-        var first = await V2ChromeWaitGate.EnterResolveAsync(CancellationToken.None);
-        var secondTask = V2ChromeWaitGate.EnterResolveAsync(CancellationToken.None);
-        await Task.Delay(50);
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
+        using var held = await V2ChromeWaitGate.EnterResolveAsync(gate, CancellationToken.None);
+        using var cts = new CancellationTokenSource();
+        var queued = V2ChromeWaitGate.EnterResolveAsync(gate, cts.Token);
 
-        Assert.False(secondTask.IsCompleted);
+        // Act
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+        var countAfterCancel = gate.CurrentCount;
+        held.Dispose();
+        var countAfterHolderRelease = gate.CurrentCount;
+        using var third = await V2ChromeWaitGate.EnterResolveAsync(gate, CancellationToken.None);
+        var countWhileThirdHolds = gate.CurrentCount;
+        third.Dispose();
+
+        // Assert
+        Assert.Equal(0, countAfterCancel);
+        Assert.Equal(1, countAfterHolderRelease);
+        Assert.Equal(0, countWhileThirdHolds);
+        Assert.Equal(1, gate.CurrentCount);
+    }
+
+    [Fact]
+    public async Task EnterResolveAsync_WhenLeaseDisposedTwice_ReleasesExactlyOnce()
+    {
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
+        var first = await V2ChromeWaitGate.EnterResolveAsync(gate, CancellationToken.None);
+        var secondTask = V2ChromeWaitGate.EnterResolveAsync(gate, CancellationToken.None);
+
+        // Act
+        var secondWasQueued = !secondTask.IsCompleted;
         first.Dispose();
         first.Dispose();
         using var second = await secondTask;
-
-        Assert.Equal(0, V2ChromeWaitGate.OneResolve.CurrentCount);
+        var countWhileSecondHolds = gate.CurrentCount;
         second.Dispose();
-        Assert.Equal(1, V2ChromeWaitGate.OneResolve.CurrentCount);
+
+        // Assert
+        Assert.True(secondWasQueued);
+        Assert.Equal(0, countWhileSecondHolds);
+        Assert.Equal(1, gate.CurrentCount);
     }
 }

@@ -8,21 +8,31 @@ internal static class V2ChromeWaitGate
 {
     internal static readonly SemaphoreSlim OneResolve = new(1, 1);
 
-    internal static async Task<IDisposable> EnterResolveAsync(CancellationToken cancellationToken)
+    internal static Task<IDisposable> EnterResolveAsync(CancellationToken cancellationToken) =>
+        EnterResolveAsync(OneResolve, cancellationToken);
+
+    internal static async Task<IDisposable> EnterResolveAsync(SemaphoreSlim gate, CancellationToken cancellationToken)
     {
-        await OneResolve.WaitAsync(cancellationToken);
-        return new ResolveLease();
+        ArgumentNullException.ThrowIfNull(gate);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return new ResolveLease(gate);
     }
 
     private sealed class ResolveLease : IDisposable
     {
+        private readonly SemaphoreSlim _gate;
         private int _disposed;
+
+        public ResolveLease(SemaphoreSlim gate)
+        {
+            _gate = gate;
+        }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                OneResolve.Release();
+                _gate.Release();
             }
         }
     }
