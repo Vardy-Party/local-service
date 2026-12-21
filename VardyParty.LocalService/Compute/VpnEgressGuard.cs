@@ -34,10 +34,16 @@ public sealed record VpnEgressCheck(
 /// through the proxy; <c>egress-baseline-unavailable</c> when this host's direct egress is unknown
 /// (never read, or the last good value is older than <see cref="DirectMaxAge"/>). A same IP or same
 /// country and network as the host also refuses play. <c>egress-network-unknown</c> refuses play when
-/// the same-network comparison cannot run: the VPN echo did not report an ASN while the host's is known,
-/// or the generic echo failed and only the provider echo came back (provider-only path). <c>egress-provider-unavailable</c>
-/// refuses play when the provider exit assertion was required and did not succeed, even if the generic echo passed. Whether IP-only
-/// verification is acceptable on the provider-only path is an open policy decision; until decided, it is refused.
+/// the host's own ASN is unknown, or the generic echo failed and only the provider echo came back (provider-only path).
+/// <c>egress-provider-unavailable</c> refuses play when the provider exit assertion was required and did not succeed,
+/// even if the generic echo passed.
+/// </para>
+/// <para>
+/// Hybrid rule (local-service #41): when both networks are known the exit must not be on the host's own network and country.
+/// When the exit's ASN is unknown (the echo omitted it) but the host's is known, the exit is accepted because its public
+/// IP differs from the host's real IP, which is required before anything else; this is looser than comparing networks and is a
+/// deliberate decision. If the host's real IP cannot be determined, play is refused. When no ASN is known on either side the
+/// verdict is <c>egress-exit-network-unknown</c>.
 /// </para>
 /// <para>
 /// Only verified results are cached (per connection, for <see cref="VerifiedTtl"/>). A refusal is
@@ -91,22 +97,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
                 return cached;
             }
 
-            var direct = await DirectAsync(now, cancellationToken).ConfigureAwait(false);
-            var proxy = new Uri(proxyUrl);
-            var generic = await probe.ProbeAsync(proxy, VpnEgressProbeMode.Generic, cancellationToken).ConfigureAwait(false);
-            VpnSelfTestProbeResult? provider = mode == VpnEgressProbeMode.ProviderExitAssert
-                ? await probe.ProbeAsync(proxy, VpnEgressProbeMode.ProviderExitAssert, cancellationToken).ConfigureAwait(false)
-                : null;
-
-            var check = Judge(
-                generic,
-                provider,
-                direct.Result,
-                exitDevice,
-                _time.GetUtcNow(),
-                direct.ReadAtUtc,
-                direct.Stale,
-                providerRequired: mode == VpnEgressProbeMode.ProviderExitAssert);
+            var check = await CheckCoreAsync(proxyUrl, exitDevice, mode, now, cancellationToken).ConfigureAwait(false);
             Last = check;
             var directAge = check.DirectAgeSeconds is { } age ? age + "s" : "?";
             var directStale = check.DirectStale ? " STALE (reused after a failed re-read)" : string.Empty;
@@ -133,7 +124,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             {
                 _verified.TryRemove(connectionId, out _);
                 logger.LogError(
-                    "VPN EGRESS NOT VERIFIED for connection {Connection} via exit device {ExitDevice}: {Error}. Seen {Ip} country={Country} asn={Asn} asnSource={AsnSource} {AsnLookupError}; host direct egress {DirectIp} country={DirectCountry} asn={DirectAsn} read {DirectAge} ago{DirectStale}. Play is refused (fail closed).",
+                    "VPN EGRESS NOT VERIFIED for connection {Connection} via exit device {ExitDevice}: {Error}. Seen {Ip} country={Country} asn={Asn} asnSource={AsnSource}; host direct egress {DirectIp} country={DirectCountry} asn={DirectAsn} read {DirectAge} ago{DirectStale}. Play is refused (fail closed).",
                     connectionId,
                     exitDevice ?? "(unknown)",
                     check.Error,
@@ -141,7 +132,6 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
                     check.Country ?? "?",
                     check.Asn ?? "?",
                     check.AsnSource ?? "?",
-                    generic.AsnLookupError ?? string.Empty,
                     check.DirectIp ?? "?",
                     check.DirectCountry ?? "?",
                     check.DirectAsn ?? "?",
@@ -155,6 +145,43 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// The verdict alone: probes through the proxy, compares with the host and judges, exactly as <see cref="VerifyAsync"/>
+    /// does, but reads and writes no proof cache, sets no <see cref="Last"/> and logs no refusal. The VPN self-test uses
+    /// it, so diagnostics give the guard's verdict without changing what /play does next.
+    /// </summary>
+    public async Task<VpnEgressCheck> EvaluateAsync(string proxyUrl, string? exitDevice, VpnEgressProbeMode mode, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await CheckCoreAsync(proxyUrl, exitDevice, mode, _time.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<VpnEgressCheck> CheckCoreAsync(string proxyUrl, string? exitDevice, VpnEgressProbeMode mode, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var direct = await DirectAsync(now, cancellationToken).ConfigureAwait(false);
+        var proxy = new Uri(proxyUrl);
+        var generic = await probe.ProbeAsync(proxy, VpnEgressProbeMode.Generic, cancellationToken).ConfigureAwait(false);
+        VpnSelfTestProbeResult? provider = mode == VpnEgressProbeMode.ProviderExitAssert
+            ? await probe.ProbeAsync(proxy, VpnEgressProbeMode.ProviderExitAssert, cancellationToken).ConfigureAwait(false)
+            : null;
+        return Judge(
+            generic,
+            provider,
+            direct.Result,
+            exitDevice,
+            _time.GetUtcNow(),
+            direct.ReadAtUtc,
+            direct.Stale,
+            providerRequired: mode == VpnEgressProbeMode.ProviderExitAssert);
     }
 
     /// <summary>Forget a connection's proof (its tunnel went away or changed exit).</summary>
@@ -225,8 +252,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return Result(false, BaselineUnavailableReason + ": this host's direct egress is unknown, so the VPN egress cannot be compared with it", BaselineUnavailableReason);
         }
 
-        if (string.Equals(direct.Ip, ip, StringComparison.OrdinalIgnoreCase)
-            || (provider?.Ok == true && string.Equals(direct.Ip, provider.Ip, StringComparison.OrdinalIgnoreCase)))
+        if (SameIp(direct.Ip, ip) || (provider?.Ok == true && SameIp(direct.Ip, provider.Ip)))
         {
             return Result(false, "egress IP through the VPN equals this host's direct IP " + direct.Ip);
         }
@@ -238,19 +264,17 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return Result(false, NetworkUnknownReason + ": the generic IP echo through the VPN did not run (provider-only path), so the host network comparison could not run", NetworkUnknownReason);
         }
 
-        if (!string.IsNullOrWhiteSpace(direct.Asn) && string.IsNullOrWhiteSpace(generic.Asn))
-        {
-            // The VPN echo omitted its ASN (the field is optional), so the same-network check cannot run.
-            return Result(false, ExitNetworkUnknownReason + ": no network (ASN) is known for the VPN exit address (the echo reported none"
-                + (string.IsNullOrWhiteSpace(generic.AsnLookupError) ? string.Empty : ", and " + generic.AsnLookupError)
-                + "), so the host network comparison could not run", ExitNetworkUnknownReason);
-        }
-
         if (!string.IsNullOrWhiteSpace(direct.Asn)
             && string.Equals(direct.Asn, generic.Asn, StringComparison.OrdinalIgnoreCase)
             && SameCountry(direct, generic))
         {
             return Result(false, "egress through the VPN is in this host's own country and network (" + direct.Country + ", " + direct.Asn + ")");
+        }
+
+        if (string.IsNullOrWhiteSpace(generic.Asn) && string.IsNullOrWhiteSpace(direct.Asn))
+        {
+            // Neither network is known, so neither the network comparison nor the hybrid rule below has anything to rest on.
+            return Result(false, ExitNetworkUnknownReason + ": no network (ASN) is known for the VPN exit address or for this host, so the host network comparison could not run", ExitNetworkUnknownReason);
         }
 
         if (string.IsNullOrWhiteSpace(direct.Asn))
@@ -270,6 +294,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
         return Result(true, null);
     }
+
+    /// <summary>The same address, however it is written (an IPv6 address has many spellings); unparsable text compares as text.</summary>
+    internal static bool SameIp(string? a, string? b) =>
+        System.Net.IPAddress.TryParse(a, out var x) && System.Net.IPAddress.TryParse(b, out var y)
+            ? x.Equals(y)
+            : string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// True unless the two sides are provably in different countries. ISO codes are compared when both sides have
