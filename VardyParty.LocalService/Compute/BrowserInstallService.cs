@@ -295,7 +295,7 @@ public sealed class BrowserInstallService : IHostedService
 
             if (TryParseStat(line, out var entry))
             {
-                table.Add(entry);
+                table.Add(entry with { Name = ReadImageName(dir) ?? entry.Name });
             }
             else
             {
@@ -304,6 +304,51 @@ public sealed class BrowserInstallService : IHostedService
         }
 
         return (table, unparsed);
+    }
+
+    /// <summary>
+    /// The program a Linux process runs, by file name: the <c>exe</c> link, else the first word of <c>cmdline</c>; null when neither reads.
+    /// The <c>comm</c> of <c>/proc/&lt;pid&gt;/stat</c> is not the program: the Node 24 that Playwright bundles reports its main thread
+    /// as <c>MainThread</c>, which is why a stop found no <c>node</c> driver on a real Linux host (issue 39).
+    /// </summary>
+    private static string? ReadImageName(string procDir)
+    {
+        try
+        {
+            var target = new FileInfo(Path.Combine(procDir, "exe")).LinkTarget;
+            if (ImageFileName(target) is { } fromExe)
+            {
+                return fromExe;
+            }
+        }
+        catch (Exception)
+        {
+            // Not readable: fall back to the command line.
+        }
+
+        try
+        {
+            var argv0 = File.ReadAllText(Path.Combine(procDir, "cmdline")).Split('\0')[0];
+            return ImageFileName(argv0);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The file name of a program path; the <c> (deleted)</c> that Linux appends to a replaced executable is dropped. Null for an empty path.</summary>
+    internal static string? ImageFileName(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        const string deleted = " (deleted)";
+        var trimmed = path.EndsWith(deleted, StringComparison.Ordinal) ? path[..^deleted.Length] : path;
+        var name = trimmed[(trimmed.LastIndexOf('/') + 1)..];
+        return name.Length == 0 ? null : name;
     }
     /// <summary>Node processes running from this host's own driver folder: the installer's child, not another Playwright app's.</summary>
     private static IReadOnlyCollection<ProcessId> ListPlaywrightDrivers(string driverRoot)

@@ -9,8 +9,9 @@ namespace VardyParty.LocalService.Tests;
 /// <summary>
 /// Issue 39: a stop during the download did not end the install driver on Linux, because the driver was looked up by
 /// its executable path. It is now also found as a node process below this one, which does not depend on the path.
-/// The real-process test stands in a <c>sleep</c> child for node, so it proves the descendant lookup and the kill, not that the
-/// Playwright driver on the snap is a descendant named <c>node</c>; the manual WSL/snap run is what closes #39.
+/// The real Linux cause of the first fix not working: the Node 24 that Playwright bundles reports its comm as <c>MainThread</c>, so a
+/// lookup by comm never matched. A process is now named by its exe file. One real-process test stands in a <c>sleep</c> child; the other
+/// is a two-level tree of copies of the shell named <c>node</c> whose comm is <c>MainThread</c>, like the installer's driver and download child.
 /// </summary>
 public sealed class BrowserInstallDriverDiscoveryTests : IDisposable
 {
@@ -332,6 +333,103 @@ public sealed class BrowserInstallDriverDiscoveryTests : IDisposable
             }
 
             child?.Dispose();
+        }
+    }
+
+    // Unit
+    [Theory]
+    [InlineData("/home/u/app/.playwright/node/linux-x64/node", "node")]
+    [InlineData("/home/u/app/.playwright/node/linux-x64/node (deleted)", "node")]
+    [InlineData("node", "node")]
+    [InlineData("/usr/bin/", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void ImageFileName_IsTheProgramFileNameNotItsDirectory(string? path, string? expected)
+    {
+        // Arrange
+        var programPath = path;
+
+        // Act
+        var name = BrowserInstallService.ImageFileName(programPath);
+
+        // Assert
+        Assert.Equal(expected, name);
+    }
+
+    // Business rule: Node 24 reports "MainThread" as comm, so the program name (not comm) decides what a driver is
+    [Fact]
+    public void DescendantsNamed_FindsADriverByItsProgramNameEvenThoughItsCommIsMainThread()
+    {
+        // Arrange — the table the Linux reader builds: Name is the exe file name, which replaced comm "MainThread"
+        var table = new[] { P(10, 1, "VardyParty.Loca"), P(500, 10, "node", 50), P(501, 500, "node", 51), P(900, 1, "node", 90) };
+
+        // Act
+        var found = BrowserInstallService.DescendantsNamed(10, "node", table);
+
+        // Assert
+        Assert.Equal([new ProcessId(500, 50), new ProcessId(501, 51)], found.OrderBy(p => p.Pid));
+    }
+
+    // E2E: a real two-level tree like the Playwright installer's (driver, then its download child), both reporting comm "MainThread"
+    [LinuxFact]
+    public async Task StopAsync_OnLinux_EndsTheDriverAndItsDownloadChildWhoseCommIsMainThreadAndSparesOthers()
+    {
+        // Arrange — a copy of the shell named "node" stands in for the bundled node
+        Directory.CreateDirectory(_root);
+        var fakeNode = Path.Combine(_root, "node");
+        File.Copy("/bin/sh", fakeNode);
+        File.SetUnixFileMode(fakeNode, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        const string renameComm = "echo MainThread > /proc/self/comm; ";
+        var bystander = Process.Start(new ProcessStartInfo(fakeNode, ["-c", renameComm + "sleep 120; :"]) { UseShellExecute = false })!;
+        Process? driver = null;
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var service = new BrowserInstallService(
+            _root,
+            _ =>
+            {
+                // driver (node) -> download child (node) -> sleep, the shape of "cli.js install" -> "oopDownloadBrowserMain.js"
+                var inner = renameComm + "sleep 120; :";
+                driver = Process.Start(new ProcessStartInfo(fakeNode, ["-c", renameComm + "'" + fakeNode + "' -c '" + inner + "'; :"]) { UseShellExecute = false })!;
+                started.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+                return 1;
+            },
+            new BrowserReadiness(),
+            NullLogger<BrowserInstallService>.Instance,
+            [TimeSpan.FromMinutes(30)],
+            () => BrowserInstallService.ListInstallProcesses(_root));
+        try
+        {
+            // The bystander was started before the attempt: the baseline excludes it, and it is not below the driver either.
+            await service.StartAsync(CancellationToken.None);
+            Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+            await Task.Delay(500);
+            var before = BrowserInstallService.ListInstallProcesses(_root);
+            Assert.True(before.Count >= 3, "the lookup must see the bystander, the driver and the download child although comm is MainThread");
+
+            // Act
+            await service.StopAsync(CancellationToken.None);
+            var driverEnded = driver!.WaitForExit(5000);
+
+            // Assert
+            Assert.True(driverEnded, "the install driver must be ended by the stop");
+            Assert.False(bystander.HasExited, "a node process that was running before the attempt must be spared");
+            await Task.Delay(300);
+            Assert.DoesNotContain(BrowserInstallService.ListInstallProcesses(_root), p => p.Pid != bystander.Id);
+        }
+        finally
+        {
+            release.Set();
+            foreach (var p in new[] { driver, bystander })
+            {
+                if (p is { HasExited: false })
+                {
+                    p.Kill(entireProcessTree: true);
+                }
+
+                p?.Dispose();
+            }
         }
     }
 }
