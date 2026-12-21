@@ -594,6 +594,11 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
         requestLogger.LogWarning("[{CorrelationId}] /play for {RemoteIp} ended because the service is stopping", correlationId, remoteIp);
         return Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    {
+        // The client went away (the stop case is handled above): not a failure, so no error line, no health report, no 500.
+        return ClientAbort.End(requestLogger, "/play", correlationId, remoteIp);
+    }
     catch (Exception ex)
     {
         requestLogger.LogError(ex,
@@ -782,6 +787,16 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         }
 
         return Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    {
+        // The client went away (the stop case is handled above): not a failure, so no error line, no health report, no 500.
+        if (httpContext.Response.HasStarted)
+        {
+            return Results.Empty;
+        }
+
+        return ClientAbort.End(requestLogger, "/v2", correlationId, remoteIp);
     }
     catch (Exception ex)
     {
