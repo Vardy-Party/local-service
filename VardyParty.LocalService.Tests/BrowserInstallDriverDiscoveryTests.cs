@@ -99,6 +99,54 @@ public sealed class BrowserInstallDriverDiscoveryTests : IDisposable
         Assert.Equal(500, after.Single().Pid);
     }
 
+    [Fact]
+    public void SelectDrivers_OnLinux_StampsPathFoundProcessesWithTheProcStartAndSkipsOtherFolders()
+    {
+        // Arrange
+        var root = Path.Combine(_root, ".playwright");
+        var candidates = new (int Pid, string? Path, long DotNetStart)[]
+        {
+            (4242, Path.Combine(root, "node", "linux-x64", "node"), 638000000000000000), // ours, .NET ticks must not be used
+            (4300, Path.Combine(_root, "other", "node"), 1),                            // another Playwright app
+            (4400, null, 2),                                                             // path unreadable
+        };
+
+        // Act
+        var found = BrowserInstallService.SelectDrivers(candidates, root, linux: true, pid => pid == 4242 ? 987654 : null);
+
+        // Assert
+        Assert.Equal([new ProcessId(4242, 987654)], found);
+    }
+
+    [Fact]
+    public void SelectDrivers_OffLinux_UsesTheDotNetStartTime()
+    {
+        // Arrange
+        var root = Path.Combine(_root, ".playwright");
+        var candidates = new (int Pid, string? Path, long DotNetStart)[] { (7, Path.Combine(root, "node.exe"), 555) };
+
+        // Act
+        var found = BrowserInstallService.SelectDrivers(candidates, root, linux: false, _ => 1);
+
+        // Assert
+        Assert.Equal([new ProcessId(7, 555)], found);
+    }
+
+    [Fact]
+    public void AProcessFoundByPathAndByTree_IsOneIdentityWhenBothUseTheProcStamp()
+    {
+        // Arrange
+        var root = Path.Combine(_root, ".playwright");
+        var byPath = BrowserInstallService.SelectDrivers([(600, Path.Combine(root, "node"), 1)], root, linux: true, _ => 60);
+        var byTree = BrowserInstallService.DescendantsNamed(10, "node", [P(10, 1, "svc"), P(600, 10, "node", 60)]);
+
+        // Act
+        var merged = new HashSet<ProcessId>(byPath.Concat(byTree));
+
+        // Assert
+        Assert.Single(merged);
+    }
+
     // Business rule
     private BrowserInstallService Service(
         Func<string[], int> install,

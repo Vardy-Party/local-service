@@ -245,11 +245,23 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return Result(false, UnverifiedReason + ": no IP echo came back through the VPN proxy: " + (generic.Error ?? provider?.Error ?? "unknown"), UnverifiedReason);
         }
 
+        if (!TryGlobalAddress(ip, out _))
+        {
+            // The echo answered something that is not a public address ("rate limited", a private or loopback address):
+            // that is no evidence of where traffic leaves, and a non-address is not "a different IP" for the hybrid rule.
+            return Result(false, UnverifiedReason + ": the IP echo through the VPN did not answer a public IP address", UnverifiedReason);
+        }
+
         if (direct is not { Ok: true })
         {
             // Without this host's direct egress there is nothing to compare against, so a pass
             // would be a claim without evidence.
             return Result(false, BaselineUnavailableReason + ": this host's direct egress is unknown, so the VPN egress cannot be compared with it", BaselineUnavailableReason);
+        }
+
+        if (!TryNormalize(direct.Ip, out _))
+        {
+            return Result(false, BaselineUnavailableReason + ": this host's direct egress did not answer an IP address, so the VPN egress cannot be compared with it", BaselineUnavailableReason);
         }
 
         if (SameIp(direct.Ip, ip) || (provider?.Ok == true && SameIp(direct.Ip, provider.Ip)))
@@ -295,12 +307,58 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         return Result(true, null);
     }
 
-    /// <summary>The same address, however it is written (an IPv6 address has many spellings); unparsable text compares as text.</summary>
+    /// <summary>The same address, however it is written (IPv6 spellings, IPv4-mapped IPv6, scope ids). Text that is not an address is never "the same" as anything.</summary>
     internal static bool SameIp(string? a, string? b) =>
-        System.Net.IPAddress.TryParse(a, out var x) && System.Net.IPAddress.TryParse(b, out var y)
-            ? x.Equals(y)
-            : string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        TryNormalize(a, out var x) && TryNormalize(b, out var y) && x.Equals(y);
 
+    /// <summary>Parses an address, maps IPv4-mapped IPv6 to IPv4 and drops an IPv6 scope id, so equal addresses compare equal.</summary>
+    internal static bool TryNormalize(string? text, out System.Net.IPAddress address)
+    {
+        address = System.Net.IPAddress.None;
+        if (!System.Net.IPAddress.TryParse(text, out var parsed))
+        {
+            return false;
+        }
+
+        if (parsed.IsIPv4MappedToIPv6)
+        {
+            parsed = parsed.MapToIPv4();
+        }
+        else if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && parsed.ScopeId != 0)
+        {
+            parsed = new System.Net.IPAddress(parsed.GetAddressBytes());
+        }
+
+        address = parsed;
+        return true;
+    }
+
+    /// <summary>A routable unicast address: not loopback, private, CGNAT, link-local, unique-local, multicast or unspecified (after normalising).</summary>
+    internal static bool TryGlobalAddress(string? text, out System.Net.IPAddress address)
+    {
+        if (!TryNormalize(text, out address))
+        {
+            return false;
+        }
+
+        if (System.Net.IPAddress.IsLoopback(address) || address.Equals(System.Net.IPAddress.Any) || address.Equals(System.Net.IPAddress.IPv6Any)
+            || address.IsIPv6Multicast || address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6UniqueLocal)
+        {
+            return false;
+        }
+
+        if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            var b = address.GetAddressBytes();
+            return !(b[0] == 0 || b[0] == 10 || b[0] >= 224
+                || (b[0] == 100 && b[1] is >= 64 and <= 127)
+                || (b[0] == 169 && b[1] == 254)
+                || (b[0] == 172 && b[1] is >= 16 and <= 31)
+                || (b[0] == 192 && b[1] == 168));
+        }
+
+        return true;
+    }
     /// <summary>
     /// True unless the two sides are provably in different countries. ISO codes are compared when both sides have
     /// one; otherwise the display names are compared, and only when both are real names (not empty, not a bare code).

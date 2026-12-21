@@ -308,15 +308,12 @@ public sealed class BrowserInstallService : IHostedService
     /// <summary>Node processes running from this host's own driver folder: the installer's child, not another Playwright app's.</summary>
     private static IReadOnlyCollection<ProcessId> ListPlaywrightDrivers(string driverRoot)
     {
-        var ids = new List<ProcessId>();
+        var candidates = new List<(int Pid, string? Path, long DotNetStart)>();
         foreach (var process in Process.GetProcessesByName("node"))
         {
             try
             {
-                if (process.MainModule?.FileName is { } path && IsUnderDriverRoot(path, driverRoot))
-                {
-                    ids.Add(new ProcessId(process.Id, process.StartTime.ToUniversalTime().Ticks));
-                }
+                candidates.Add((process.Id, process.MainModule?.FileName, process.StartTime.ToUniversalTime().Ticks));
             }
             catch (Exception)
             {
@@ -328,8 +325,22 @@ public sealed class BrowserInstallService : IHostedService
             }
         }
 
-        return ids;
+        return SelectDrivers(candidates, driverRoot, OperatingSystem.IsLinux(), ReadStart);
     }
+
+    /// <summary>
+    /// The candidates whose executable lies under <paramref name="driverRoot"/>, each with the start stamp of its platform: on Linux
+    /// the <c>/proc</c> <c>starttime</c> (the same source as the descendant lookup and <see cref="ReadStart"/>, so one process is one
+    /// identity however it was found), elsewhere the .NET start time.
+    /// </summary>
+    internal static IReadOnlyCollection<ProcessId> SelectDrivers(
+        IEnumerable<(int Pid, string? Path, long DotNetStart)> candidates,
+        string driverRoot,
+        bool linux,
+        Func<int, long?> readStart) =>
+        [.. candidates
+            .Where(c => c.Path is not null && IsUnderDriverRoot(c.Path, driverRoot))
+            .Select(c => new ProcessId(c.Pid, linux ? readStart(c.Pid) ?? 0 : c.DotNetStart))];
 
     /// <summary>Kills the process tree, but only if the pid still belongs to the process that was listed (a reused pid is left alone).</summary>
     private static void KillTree(ProcessId id)

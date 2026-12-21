@@ -207,6 +207,80 @@ public sealed class VpnEgressExitNetworkTests
         Assert.True(check.Verified);
     }
 
+    [Theory]
+    [InlineData("rate limited")]
+    [InlineData("unknown")]
+    [InlineData("10.0.0.2")]
+    [InlineData("127.0.0.1")]
+    [InlineData("::1")]
+    [InlineData("fe80::1")]
+    [InlineData("::ffff:10.0.0.2")]
+    public void Judge_WhenTheExitIpIsNotAPublicAddress_IsRefusedWithOrWithoutAnAsn(string exitIp)
+    {
+        // Arrange
+        var withoutAsn = Exit(exitIp, asn: null);
+        var withAsn = Exit(exitIp, "AS64501");
+
+        // Act
+        var a = VpnEgressGuard.Judge(withoutAsn, null, HostDirect, "TV", Now);
+        var b = VpnEgressGuard.Judge(withAsn, null, HostDirect, "TV", Now);
+
+        // Assert
+        Assert.False(a.Verified);
+        Assert.False(b.Verified);
+        Assert.Equal(VpnEgressGuard.UnverifiedReason, a.Reason);
+        Assert.Equal(VpnEgressGuard.UnverifiedReason, b.Reason);
+    }
+
+    [Theory]
+    [InlineData("::ffff:198.51.100.7")]
+    [InlineData("::FFFF:198.51.100.7")]
+    public void Judge_WhenTheExitIpIsTheHostsIpWrittenAsAnIPv4MappedAddress_IsRefused(string exitIp)
+    {
+        // Arrange
+        var generic = Exit(exitIp, asn: null);
+
+        // Act
+        var check = VpnEgressGuard.Judge(generic, null, HostDirect, "TV", Now);
+
+        // Assert
+        Assert.False(check.Verified);
+        Assert.Contains("equals this host's direct IP", check.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Judge_WhenTheHostsDirectIpIsNotAnAddress_IsRefusedAsBaselineUnavailable()
+    {
+        // Arrange
+        var host = new VpnSelfTestProbeResult(true, false, "rate limited", null, null, "Hostland", null, Asn: "AS64500", CountryIso: "HL");
+        var generic = Exit("203.0.113.9", asn: null);
+
+        // Act
+        var check = VpnEgressGuard.Judge(generic, null, host, "TV", Now);
+
+        // Assert
+        Assert.False(check.Verified);
+        Assert.Equal(VpnEgressGuard.BaselineUnavailableReason, check.Reason);
+    }
+
+    [Theory]
+    [InlineData("::ffff:198.51.100.7", "198.51.100.7", true)]
+    [InlineData("fe80::1%eth0", "fe80::1", true)]
+    [InlineData("2001:0DB8::1", "2001:db8:0:0:0:0:0:1", true)]
+    [InlineData("rate limited", "rate limited", false)]
+    [InlineData("203.0.113.9", "203.0.113.10", false)]
+    public void SameIp_ComparesNormalisedAddressesAndNeverTreatsTextAsAnAddress(string a, string b, bool expected)
+    {
+        // Arrange
+        var left = a;
+        var right = b;
+
+        // Act
+        var same = VpnEgressGuard.SameIp(left, right);
+
+        // Assert
+        Assert.Equal(expected, same);
+    }
     // Business rule
     private static VpnEgressGuard NewGuard(Func<Uri?, VpnSelfTestProbeResult> respond, out ScriptedProbe probe)
     {
@@ -359,6 +433,25 @@ public sealed class VpnEgressExitNetworkTests
         Assert.Contains("equals this host's direct IP", refused.Error, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task HttpProbe_WhenTheEchoAnswersTextInsteadOfAnAddress_IsNotOkAndTheGuardRefuses()
+    {
+        // Arrange
+        var (app, baseUrl) = await StartServerAsync(a => a.MapGet("/echo", () => Results.Content("""{"ip":"rate limited","country":"Exitland"}""", "application/json")));
+        await using var _ = app;
+        var real = ProbeFor(baseUrl + "/echo");
+        var probe = new ScriptedProbe(proxy => proxy is null ? Task.FromResult(HostDirect) : real.ProbeAsync(null, VpnEgressProbeMode.Generic, CancellationToken.None));
+        var guard = new VpnEgressGuard(probe, NullLogger<VpnEgressGuard>.Instance, new FixedClock(Now));
+
+        // Act
+        var result = await real.ProbeAsync(null, VpnEgressProbeMode.Generic, CancellationToken.None);
+        var check = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.False(result.Ok);
+        Assert.False(check.Verified);
+        Assert.Equal(VpnEgressGuard.UnverifiedReason, check.Reason);
+    }
     private sealed class RequestCounter
     {
         private int _count;

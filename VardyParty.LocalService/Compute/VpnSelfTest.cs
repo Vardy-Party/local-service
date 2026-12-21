@@ -384,6 +384,18 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                     "probe JSON from " + probeUri.Host + " had no ip");
             }
 
+            if (!System.Net.IPAddress.TryParse(ip, out _))
+            {
+                return new VpnSelfTestProbeResult(
+                    false,
+                    proxyUrl is not null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    "probe from " + probeUri.Host + " did not answer an IP address");
+            }
+
             string? exitHostname = null;
             if (mode == VpnEgressProbeMode.ProviderExitAssert)
             {
