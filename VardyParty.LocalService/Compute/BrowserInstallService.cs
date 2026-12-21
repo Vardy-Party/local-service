@@ -193,7 +193,10 @@ public sealed class BrowserInstallService : IHostedService
     /// reads back (a symlinked install folder, the snap's mount), which is how a Linux stop found no driver to kill (issue 39).
     /// The rule is deliberately "every node process below this one that was not there when the attempt started", not only
     /// the installer's: narrowing by command line would depend on the same Linux reads that failed in issue 39, and a stop
-    /// takes the whole service down anyway. A process outside this one's tree is never touched.
+    /// takes the whole service down anyway. A process outside this one's tree is never touched. Accepted consequence: a node
+    /// process the service itself starts during the download (for example a Playwright driver for a /play) also ends on a stop;
+    /// the service is exiting and would drop it. Pinned by <c>StopAsync_AlsoEndsAnyNewNodeChildOfTheService_ButNeverOneOutsideItsOwnTree</c>.
+    /// Requiring the exe path under the driver folder was rejected: that path read-back is what failed in issue 39.
     /// <paramref name="warn"/> gets one line when <c>/proc</c> cannot be read or holds lines that do not parse.
     /// </summary>
     internal static IReadOnlyCollection<ProcessId> ListInstallProcesses(string driverRoot, string processName = "node", Action<string>? warn = null)
@@ -209,7 +212,8 @@ public sealed class BrowserInstallService : IHostedService
                     warn?.Invoke($"Reading /proc for the Playwright install driver: {table.Count} process(es) read, {unparsed} line(s) could not be parsed.");
                 }
 
-                ids.UnionWith(DescendantsNamed(Environment.ProcessId, processName, table));
+                var named = NameDescendants(Environment.ProcessId, table, pid => ReadImageName("/proc/" + pid));
+                ids.UnionWith(DescendantsNamed(Environment.ProcessId, processName, named));
             }
             catch (Exception ex)
             {
@@ -304,6 +308,76 @@ public sealed class BrowserInstallService : IHostedService
         }
 
         return (table, unparsed);
+    }
+
+    /// <summary>
+    /// The processes below <paramref name="rootPid"/> with their program name in place of the <c>comm</c> (<paramref name="readImage"/>
+    /// returns null when it cannot tell, and the comm stays). Only descendants are looked up, so the exe and cmdline of other
+    /// users' processes are never read.
+    /// </summary>
+    internal static IReadOnlyList<ProcessEntry> NameDescendants(int rootPid, IEnumerable<ProcessEntry> table, Func<int, string?> readImage)
+    {
+        var all = table.ToList();
+        var below = new HashSet<int> { rootPid };
+        var grew = true;
+        while (grew)
+        {
+            grew = false;
+            foreach (var entry in all)
+            {
+                if (below.Contains(entry.ParentPid) && below.Add(entry.Pid))
+                {
+                    grew = true;
+                }
+            }
+        }
+
+        return [.. all.Where(e => e.Pid != rootPid && below.Contains(e.Pid)).Select(e => e with { Name = readImage(e.Pid) ?? e.Name })];
+    }
+
+    /// <summary>
+    /// The program a Linux process runs, by file name: the <c>exe</c> link, else the first word of <c>cmdline</c>; null when neither reads.
+    /// The <c>comm</c> of <c>/proc/&lt;pid&gt;/stat</c> is not the program: the Node 24 that Playwright bundles reports its main thread
+    /// as <c>MainThread</c>, which is why a stop found no <c>node</c> driver on a real Linux host (issue 39).
+    /// </summary>
+    internal static string? ReadImageName(string procDir)
+    {
+        try
+        {
+            var target = new FileInfo(Path.Combine(procDir, "exe")).LinkTarget;
+            if (ImageFileName(target) is { } fromExe)
+            {
+                return fromExe;
+            }
+        }
+        catch (Exception)
+        {
+            // Not readable: fall back to the command line.
+        }
+
+        try
+        {
+            var argv0 = File.ReadAllText(Path.Combine(procDir, "cmdline")).Split('\0')[0];
+            return ImageFileName(argv0);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The file name of a program path; the <c> (deleted)</c> that Linux appends to a replaced executable is dropped. Null for an empty path.</summary>
+    internal static string? ImageFileName(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        const string deleted = " (deleted)";
+        var trimmed = path.EndsWith(deleted, StringComparison.Ordinal) ? path[..^deleted.Length] : path;
+        var name = trimmed[(trimmed.LastIndexOf('/') + 1)..];
+        return name.Length == 0 ? null : name;
     }
     /// <summary>Node processes running from this host's own driver folder: the installer's child, not another Playwright app's.</summary>
     private static IReadOnlyCollection<ProcessId> ListPlaywrightDrivers(string driverRoot)
