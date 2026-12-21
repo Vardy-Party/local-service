@@ -145,6 +145,44 @@ public sealed class BrowserInstallDriverDiscoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task StopAsync_AlsoEndsAnyNewNodeChildOfTheService_ButNeverOneOutsideItsOwnTree()
+    {
+        // Arrange — documented rule (issue 39, review T15): every node process below this service that was not there when
+        // the attempt started is ended by a stop, whoever started it (the service is going down and would drop it anyway).
+        // A node process outside the service's tree is never touched.
+        var table = new List<BrowserInstallService.ProcessEntry> { P(10, 1, "VardyParty.Loca"), P(900, 1, "node", 90) };
+        var killed = new List<ProcessId>();
+        using var release = new ManualResetEventSlim();
+        using var started = new ManualResetEventSlim();
+        var service = Service(
+            _ =>
+            {
+                lock (table)
+                {
+                    table.Add(P(700, 10, "node", 70)); // the installer's driver
+                    table.Add(P(710, 10, "node", 71)); // a node child started by something else in the service
+                }
+
+                started.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+                return 1;
+            },
+            () => { lock (table) { return BrowserInstallService.DescendantsNamed(10, "node", table); } },
+            killed.Add);
+        await service.StartAsync(CancellationToken.None);
+        Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+
+        // Act
+        await service.StopAsync(CancellationToken.None);
+        release.Set();
+        await service.Running.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal([700, 710], killed.Select(p => p.Pid).OrderBy(p => p));
+        Assert.DoesNotContain(killed, p => p.Pid == 900);
+    }
+
+    [Fact]
     public async Task StopAsync_WhenAnOldDriverExitedAndItsPidWasReusedByTheNewDriver_StillKillsTheNewOne()
     {
         // Arrange — pid 500 was running at the start; it exits and the new driver gets pid 500 with another start stamp.

@@ -191,7 +191,9 @@ public sealed class BrowserInstallService : IHostedService
     /// The processes a download may be running in: node processes started from this host's driver folder, plus, on
     /// Linux, every node process below this one. The second set does not depend on how the executable path
     /// reads back (a symlinked install folder, the snap's mount), which is how a Linux stop found no driver to kill (issue 39).
-    /// The rule is deliberately "every node process below this one that was not there when the attempt started".
+    /// The rule is deliberately "every node process below this one that was not there when the attempt started", not only
+    /// the installer's: narrowing by command line would depend on the same Linux reads that failed in issue 39, and a stop
+    /// takes the whole service down anyway. A process outside this one's tree is never touched.
     /// <paramref name="warn"/> gets one line when <c>/proc</c> cannot be read or holds lines that do not parse.
     /// </summary>
     internal static IReadOnlyCollection<ProcessId> ListInstallProcesses(string driverRoot, string processName = "node", Action<string>? warn = null)
