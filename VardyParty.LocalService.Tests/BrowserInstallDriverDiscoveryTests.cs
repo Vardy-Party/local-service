@@ -370,27 +370,109 @@ public sealed class BrowserInstallDriverDiscoveryTests : IDisposable
         Assert.Equal([new ProcessId(500, 50), new ProcessId(501, 51)], found.OrderBy(p => p.Pid));
     }
 
-    // E2E: a real two-level tree like the Playwright installer's (driver, then its download child), both reporting comm "MainThread"
-    [LinuxFact]
-    public async Task StopAsync_OnLinux_EndsTheDriverAndItsDownloadChildWhoseCommIsMainThreadAndSparesOthers()
+    // Unit: the name reader's fallbacks, driven from a temp dir shaped like /proc/<pid>
+    [Fact]
+    public void ReadImageName_UsesArgv0WhenThereIsNoExeLink()
     {
-        // Arrange — a copy of the shell named "node" stands in for the bundled node
+        // Arrange
+        var proc = Directory.CreateDirectory(Path.Combine(_root, "proc-argv0")).FullName;
+        File.WriteAllText(Path.Combine(proc, "cmdline"), "/opt/app/.playwright/node/linux-x64/node\0/opt/app/cli.js\0install\0");
+
+        // Act
+        var name = BrowserInstallService.ReadImageName(proc);
+
+        // Assert
+        Assert.Equal("node", name);
+    }
+
+    [Fact]
+    public void ReadImageName_IsNullWhenNeitherExeNorCmdlineReads_SoTheCommStays()
+    {
+        // Arrange — a kernel thread or another user's process: empty cmdline, no exe
+        var proc = Directory.CreateDirectory(Path.Combine(_root, "proc-none")).FullName;
+        File.WriteAllText(Path.Combine(proc, "cmdline"), string.Empty);
+
+        // Act
+        var name = BrowserInstallService.ReadImageName(proc);
+
+        // Assert
+        Assert.Null(name);
+    }
+
+    [Fact]
+    public void ReadImageName_IsNullWhenTheProcessEntryVanished()
+    {
+        // Arrange
+        var gone = Path.Combine(_root, "proc-vanished");
+
+        // Act
+        var name = BrowserInstallService.ReadImageName(gone);
+
+        // Assert
+        Assert.Null(name);
+    }
+
+    [LinuxFact]
+    public void ReadImageName_PrefersTheExeLinkOverArgv0()
+    {
+        // Arrange — argv0 may be rewritten by the process; the exe link is the program
+        var proc = Directory.CreateDirectory(Path.Combine(_root, "proc-exe")).FullName;
+        File.WriteAllText(Path.Combine(proc, "cmdline"), "renamed-by-process\0");
+        File.CreateSymbolicLink(Path.Combine(proc, "exe"), "/opt/app/.playwright/node/linux-x64/node");
+
+        // Act
+        var name = BrowserInstallService.ReadImageName(proc);
+
+        // Assert
+        Assert.Equal("node", name);
+    }
+
+    [Fact]
+    public void NameDescendants_ReadsTheProgramOfDescendantsOnly_AndKeepsCommWhenItCannotTell()
+    {
+        // Arrange — 20 is another user's process: its exe must never be read
+        var table = new[] { P(10, 1, "svc"), P(500, 10, "MainThread", 5), P(501, 500, "MainThread", 6), P(502, 10, "worker", 7), P(20, 1, "other") };
+        var read = new List<int>();
+
+        // Act
+        var named = BrowserInstallService.NameDescendants(10, table, pid => { read.Add(pid); return pid == 502 ? null : "node"; });
+
+        // Assert
+        Assert.Equal([500, 501, 502], read.OrderBy(p => p));
+        Assert.Equal(["node", "node", "worker"], named.OrderBy(e => e.Pid).Select(e => e.Name));
+    }
+
+    // E2E: a real two-level tree like the Playwright installer's (driver, then its download child), both reporting comm "MainThread"
+    // and both frozen, as in Jon's check
+    [LinuxFact]
+    public async Task StopAsync_OnLinux_EndsTheFrozenDriverAndItsDownloadChildWhoseCommIsMainThreadAndSparesOthers()
+    {
+        // Arrange — a copy of the shell named "node" stands in for the bundled node; the scripts rename their own comm first
         Directory.CreateDirectory(_root);
         var fakeNode = Path.Combine(_root, "node");
         File.Copy("/bin/sh", fakeNode);
         File.SetUnixFileMode(fakeNode, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        const string renameComm = "echo MainThread > /proc/self/comm; ";
-        var bystander = Process.Start(new ProcessStartInfo(fakeNode, ["-c", renameComm + "sleep 120; :"]) { UseShellExecute = false })!;
+        string Script(string name, string body)
+        {
+            var path = Path.Combine(_root, name + ".sh");
+            File.WriteAllText(path, "echo MainThread > /proc/self/comm\necho $$ > '" + Path.Combine(_root, name + ".pid") + "'\n" + body + "\n");
+            return path;
+        }
+
+        var bystanderScript = Script("bystander", "sleep 120 &\nwait");
+        var childScript = Script("child", "sleep 120 &\nkill -STOP $$");
+        var driverScript = Script("driver", "'" + fakeNode + "' '" + childScript + "' &\nkill -STOP $$");
+        var bystander = StartNode(fakeNode, bystanderScript);
+        var bystanderPid = await ReadPidAsync("bystander");
         Process? driver = null;
+        int driverPid = 0, childPid = 0;
         using var started = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         var service = new BrowserInstallService(
             _root,
             _ =>
             {
-                // driver (node) -> download child (node) -> sleep, the shape of "cli.js install" -> "oopDownloadBrowserMain.js"
-                var inner = renameComm + "sleep 120; :";
-                driver = Process.Start(new ProcessStartInfo(fakeNode, ["-c", renameComm + "'" + fakeNode + "' -c '" + inner + "'; :"]) { UseShellExecute = false })!;
+                driver = StartNode(fakeNode, driverScript);
                 started.Set();
                 release.Wait(TimeSpan.FromSeconds(30));
                 return 1;
@@ -401,26 +483,35 @@ public sealed class BrowserInstallDriverDiscoveryTests : IDisposable
             () => BrowserInstallService.ListInstallProcesses(_root));
         try
         {
-            // The bystander was started before the attempt: the baseline excludes it, and it is not below the driver either.
             await service.StartAsync(CancellationToken.None);
             Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
-            await Task.Delay(500);
-            var before = BrowserInstallService.ListInstallProcesses(_root);
-            Assert.True(before.Count >= 3, "the lookup must see the bystander, the driver and the download child although comm is MainThread");
+            driverPid = await ReadPidAsync("driver");
+            childPid = await ReadPidAsync("child");
+            // The pid files are written after the comm rename: check it really took, or the test would not discriminate the bug.
+            Assert.Equal("MainThread", File.ReadAllText($"/proc/{driverPid}/comm").Trim());
+            Assert.Equal("MainThread", File.ReadAllText($"/proc/{childPid}/comm").Trim());
+            await WaitUntilAsync(() => StateOf(driverPid) == 'T' && StateOf(childPid) == 'T', "driver and child frozen");
 
             // Act
             await service.StopAsync(CancellationToken.None);
-            var driverEnded = driver!.WaitForExit(5000);
+            await WaitUntilAsync(() => !IsAlive(driverPid) && !IsAlive(childPid), "driver and download child ended by the stop");
 
             // Assert
-            Assert.True(driverEnded, "the install driver must be ended by the stop");
-            Assert.False(bystander.HasExited, "a node process that was running before the attempt must be spared");
-            await Task.Delay(300);
-            Assert.DoesNotContain(BrowserInstallService.ListInstallProcesses(_root), p => p.Pid != bystander.Id);
+            Assert.False(IsAlive(driverPid));
+            Assert.False(IsAlive(childPid));
+            Assert.True(IsAlive(bystanderPid), "a node process that was running before the attempt must be spared");
         }
         finally
         {
             release.Set();
+            foreach (var pid in new[] { driverPid, childPid })
+            {
+                if (pid != 0 && IsAlive(pid))
+                {
+                    Process.Start("kill", $"-KILL {pid}")?.WaitForExit();
+                }
+            }
+
             foreach (var p in new[] { driver, bystander })
             {
                 if (p is { HasExited: false })
@@ -432,4 +523,54 @@ public sealed class BrowserInstallDriverDiscoveryTests : IDisposable
             }
         }
     }
+
+    private Process StartNode(string fakeNode, string script)
+    {
+        // A copy that was just written can still be open for write in a forked child (ETXTBSY): retry briefly.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return Process.Start(new ProcessStartInfo(fakeNode, [script]) { UseShellExecute = false })!;
+            }
+            catch (System.ComponentModel.Win32Exception) when (attempt < 20)
+            {
+                Thread.Sleep(100);
+            }
+        }
+    }
+
+    private async Task<int> ReadPidAsync(string name)
+    {
+        var path = Path.Combine(_root, name + ".pid");
+        var pid = 0;
+        await WaitUntilAsync(() => File.Exists(path) && int.TryParse(File.ReadAllText(path).Trim(), out pid), name + " pid file");
+        return pid;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string what)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "timed out waiting for: " + what);
+            await Task.Delay(50);
+        }
+    }
+
+    private static char StateOf(int pid)
+    {
+        try
+        {
+            var line = File.ReadAllText($"/proc/{pid}/stat");
+            return line[(line.LastIndexOf(')') + 2)];
+        }
+        catch (IOException)
+        {
+            return '\0';
+        }
+    }
+
+    /// <summary>Alive and not a zombie (a killed orphan may wait for a reaper that is slow or absent in a container).</summary>
+    private static bool IsAlive(int pid) => StateOf(pid) is not ('\0' or 'Z' or 'X');
 }
