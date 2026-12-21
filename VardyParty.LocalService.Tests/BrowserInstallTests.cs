@@ -43,7 +43,7 @@ public sealed class BrowserInstallTests : IDisposable
         TimeSpan[]? delays = null,
         Func<IReadOnlyCollection<int>>? drivers = null,
         Action<int>? kill = null) =>
-        new(_root, install, readiness, NullLogger<BrowserInstallService>.Instance, delays ?? [TimeSpan.Zero], drivers ?? (() => []), kill ?? (_ => { }));
+        new(_root, install, readiness, NullLogger<BrowserInstallService>.Instance, delays ?? [TimeSpan.Zero], () => [.. (drivers?.Invoke() ?? []).Select(pid => new ProcessId(pid))], id => kill?.Invoke(id.Pid));
 
     // Unit
     [Fact]

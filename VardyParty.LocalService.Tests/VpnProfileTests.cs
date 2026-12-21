@@ -1136,6 +1136,10 @@ public sealed class VpnEndpointTests : IClassFixture<LocalServiceWebApplicationF
             Assert.True(doc.RootElement.GetProperty("viaVpn").GetBoolean());
             Assert.False(doc.RootElement.TryGetProperty("failedHop", out var failed) && failed.ValueKind == JsonValueKind.String && failed.GetString() is { Length: > 0 });
             Assert.Equal("203.0.113.50", doc.RootElement.GetProperty("ip").GetString());
+            Assert.Equal("Testville", doc.RootElement.GetProperty("city").GetString());
+            Assert.Equal("TX", doc.RootElement.GetProperty("region").GetString());
+            Assert.Equal("Testland", doc.RootElement.GetProperty("country").GetString());
+            AssertHop(doc, VpnSelfTest.HopEgressProbe, ok: true, "Testville, TX, Testland");
             Assert.Equal(8, doc.RootElement.GetProperty("hops").GetArrayLength());
             AssertHop(doc, VpnSelfTest.HopVpnEnabled, ok: true);
             AssertHop(doc, VpnSelfTest.HopProfileReadable, ok: true);

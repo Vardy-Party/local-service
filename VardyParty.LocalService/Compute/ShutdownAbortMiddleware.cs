@@ -27,9 +27,17 @@ public sealed class ShutdownAbortMiddleware(RequestDelegate next, IHostApplicati
         {
             // One line, no stack trace: a stop ending a request is expected, not a failure.
             logger.LogWarning("{Method} {Path} ended because the service is stopping.", context.Request.Method, context.Request.Path);
-            if (!context.Response.HasStarted)
+            if (context.Response.HasStarted)
+            {
+                // Part of the body is already out: end it as a failure (reset), never as a complete response.
+                context.Abort();
+            }
+            else
             {
                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                // Written by hand: no service lookup, because the container may already be going away.
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync("{\"error\":\"service stopping\"}", CancellationToken.None).ConfigureAwait(false);
             }
         }
     }

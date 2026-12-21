@@ -774,9 +774,14 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
     {
         requestLogger.LogWarning("[{CorrelationId}] /v2 for {RemoteIp} ended because the service is stopping", correlationId, remoteIp);
-        return httpContext.Response.HasStarted
-            ? Results.Empty
-            : Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        if (httpContext.Response.HasStarted)
+        {
+            // A streamed answer was cut short: reset the connection so the Client sees a failure, not a finished body.
+            httpContext.Abort();
+            return Results.Empty;
+        }
+
+        return Results.Json(new { error = "service stopping" }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
     catch (Exception ex)
     {

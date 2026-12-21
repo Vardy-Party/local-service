@@ -24,10 +24,10 @@ public sealed class BrowserInstallService : IHostedService
     private readonly BrowserReadiness _readiness;
     private readonly ILogger<BrowserInstallService> _logger;
     private readonly TimeSpan[] _retryDelays;
-    private readonly Func<IReadOnlyCollection<int>> _listDrivers;
-    private readonly Action<int> _kill;
+    private readonly Func<IReadOnlyCollection<ProcessId>> _listDrivers;
+    private readonly Action<ProcessId> _kill;
     private readonly CancellationTokenSource _stopping = new();
-    private HashSet<int> _baseline = [];
+    private HashSet<ProcessId> _baseline = [];
     private Task _running = Task.CompletedTask;
 
     public BrowserInstallService(
@@ -36,15 +36,15 @@ public sealed class BrowserInstallService : IHostedService
         BrowserReadiness readiness,
         ILogger<BrowserInstallService> logger,
         TimeSpan[]? retryDelays = null,
-        Func<IReadOnlyCollection<int>>? listDrivers = null,
-        Action<int>? kill = null)
+        Func<IReadOnlyCollection<ProcessId>>? listDrivers = null,
+        Action<ProcessId>? kill = null)
     {
         _browsersPath = browsersPath;
         _install = install;
         _readiness = readiness;
         _logger = logger;
         _retryDelays = retryDelays is { Length: > 0 } ? retryDelays : DefaultRetryDelays;
-        _listDrivers = listDrivers ?? (() => ListInstallProcesses(DriverRoot()));
+        _listDrivers = listDrivers ?? (() => ListInstallProcesses(DriverRoot(), "node", message => _logger.LogWarning("{Message}", message)));
         _kill = kill ?? KillTree;
     }
 
@@ -138,10 +138,18 @@ public sealed class BrowserInstallService : IHostedService
         _stopping.Cancel();
         if (wasInstalling)
         {
-            foreach (var pid in _listDrivers().Where(p => !Volatile.Read(ref _baseline).Contains(p)))
+            var baseline = Volatile.Read(ref _baseline);
+            var ours = _listDrivers().Where(p => !baseline.Contains(p)).ToList();
+            if (ours.Count == 0)
             {
-                _logger.LogInformation("Stopping the Playwright install driver (pid {Pid}).", pid);
-                _kill(pid);
+                // The silent case of issue 39: a download was running, yet no process was found to end.
+                _logger.LogWarning("Stopping during the Playwright browser download, but no install driver process was found to end ({Known} process(es) were already running at the start of this attempt).", baseline.Count);
+            }
+
+            foreach (var id in ours)
+            {
+                _logger.LogInformation("Stopping the Playwright install driver (pid {Pid}).", id.Pid);
+                _kill(id);
             }
 
             try
@@ -183,30 +191,38 @@ public sealed class BrowserInstallService : IHostedService
     /// The processes a download may be running in: node processes started from this host's driver folder, plus, on
     /// Linux, every node process below this one. The second set does not depend on how the executable path
     /// reads back (a symlinked install folder, the snap's mount), which is how a Linux stop found no driver to kill (issue 39).
+    /// The rule is deliberately "every node process below this one that was not there when the attempt started".
+    /// <paramref name="warn"/> gets one line when <c>/proc</c> cannot be read or holds lines that do not parse.
     /// </summary>
-    internal static IReadOnlyCollection<int> ListInstallProcesses(string driverRoot, string processName = "node")
+    internal static IReadOnlyCollection<ProcessId> ListInstallProcesses(string driverRoot, string processName = "node", Action<string>? warn = null)
     {
-        var ids = new HashSet<int>(ListPlaywrightDrivers(driverRoot));
+        var ids = new HashSet<ProcessId>(ListPlaywrightDrivers(driverRoot));
         if (OperatingSystem.IsLinux())
         {
             try
             {
-                ids.UnionWith(DescendantsNamed(Environment.ProcessId, processName, ReadLinuxProcessTable()));
+                var (table, unparsed) = ReadLinuxProcessTable();
+                if (unparsed > 0 || table.Count == 0)
+                {
+                    warn?.Invoke($"Reading /proc for the Playwright install driver: {table.Count} process(es) read, {unparsed} line(s) could not be parsed.");
+                }
+
+                ids.UnionWith(DescendantsNamed(Environment.ProcessId, processName, table));
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // /proc unreadable: the path-based list stands.
+                warn?.Invoke("Could not read /proc to find the Playwright install driver: " + ex.GetType().Name + ": " + ex.Message);
             }
         }
 
         return ids;
     }
 
-    /// <summary>One process as <c>/proc</c> reports it.</summary>
-    internal readonly record struct ProcessEntry(int Pid, int ParentPid, string Name);
+    /// <summary>One process as <c>/proc</c> reports it; <paramref name="Start"/> is its <c>starttime</c> (0 when not read).</summary>
+    internal readonly record struct ProcessEntry(int Pid, int ParentPid, string Name, long Start = 0);
 
-    /// <summary>Pids below <paramref name="rootPid"/> (children, grandchildren, ...) whose process name is <paramref name="name"/>.</summary>
-    internal static IReadOnlyCollection<int> DescendantsNamed(int rootPid, string name, IEnumerable<ProcessEntry> table)
+    /// <summary>Processes below <paramref name="rootPid"/> (children, grandchildren, ...) whose process name is <paramref name="name"/>.</summary>
+    internal static IReadOnlyCollection<ProcessId> DescendantsNamed(int rootPid, string name, IEnumerable<ProcessEntry> table)
     {
         var all = table.ToList();
         var below = new HashSet<int> { rootPid };
@@ -223,10 +239,10 @@ public sealed class BrowserInstallService : IHostedService
             }
         }
 
-        return [.. all.Where(e => e.Pid != rootPid && below.Contains(e.Pid) && string.Equals(e.Name, name, StringComparison.Ordinal)).Select(e => e.Pid)];
+        return [.. all.Where(e => e.Pid != rootPid && below.Contains(e.Pid) && string.Equals(e.Name, name, StringComparison.Ordinal)).Select(e => new ProcessId(e.Pid, e.Start))];
     }
 
-    /// <summary>Parses one <c>/proc/&lt;pid&gt;/stat</c> line: <c>pid (name) state ppid ...</c>, where the name may hold spaces and brackets.</summary>
+    /// <summary>Parses one <c>/proc/&lt;pid&gt;/stat</c> line: <c>pid (name) state ppid ... starttime</c>, where the name may hold spaces and brackets.</summary>
     internal static bool TryParseStat(string line, out ProcessEntry entry)
     {
         entry = default;
@@ -243,12 +259,21 @@ public sealed class BrowserInstallService : IHostedService
             return false;
         }
 
-        entry = new ProcessEntry(pid, parent, line[(open + 1)..close]);
+        // starttime is field 22 of the line, which is rest[19] (rest starts at field 3).
+        long start = 0;
+        if (rest.Length > 19 && !long.TryParse(rest[19], out start))
+        {
+            return false;
+        }
+
+        entry = new ProcessEntry(pid, parent, line[(open + 1)..close], start);
         return true;
     }
 
-    private static IEnumerable<ProcessEntry> ReadLinuxProcessTable()
+    private static (List<ProcessEntry> Table, int Unparsed) ReadLinuxProcessTable()
     {
+        var table = new List<ProcessEntry>();
+        var unparsed = 0;
         foreach (var dir in Directory.EnumerateDirectories("/proc"))
         {
             if (!int.TryParse(Path.GetFileName(dir), out _))
@@ -268,22 +293,27 @@ public sealed class BrowserInstallService : IHostedService
 
             if (TryParseStat(line, out var entry))
             {
-                yield return entry;
+                table.Add(entry);
+            }
+            else
+            {
+                unparsed++;
             }
         }
-    }
 
+        return (table, unparsed);
+    }
     /// <summary>Node processes running from this host's own driver folder: the installer's child, not another Playwright app's.</summary>
-    private static IReadOnlyCollection<int> ListPlaywrightDrivers(string driverRoot)
+    private static IReadOnlyCollection<ProcessId> ListPlaywrightDrivers(string driverRoot)
     {
-        var ids = new List<int>();
+        var ids = new List<ProcessId>();
         foreach (var process in Process.GetProcessesByName("node"))
         {
             try
             {
                 if (process.MainModule?.FileName is { } path && IsUnderDriverRoot(path, driverRoot))
                 {
-                    ids.Add(process.Id);
+                    ids.Add(new ProcessId(process.Id, process.StartTime.ToUniversalTime().Ticks));
                 }
             }
             catch (Exception)
@@ -299,11 +329,17 @@ public sealed class BrowserInstallService : IHostedService
         return ids;
     }
 
-    private static void KillTree(int pid)
+    /// <summary>Kills the process tree, but only if the pid still belongs to the process that was listed (a reused pid is left alone).</summary>
+    private static void KillTree(ProcessId id)
     {
         try
         {
-            using var process = Process.GetProcessById(pid);
+            if (id.Start != 0 && ReadStart(id.Pid) is { } now && now != id.Start)
+            {
+                return;
+            }
+
+            using var process = Process.GetProcessById(id.Pid);
             process.Kill(entireProcessTree: true);
             process.WaitForExit(5000);
         }
@@ -312,8 +348,32 @@ public sealed class BrowserInstallService : IHostedService
             // Already gone.
         }
     }
+
+    /// <summary>A process start stamp that is stable for the life of the process: <c>starttime</c> from <c>/proc</c> on Linux, else the start time in ticks. Null when unreadable.</summary>
+    internal static long? ReadStart(int pid)
+    {
+        try
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                return TryParseStat(File.ReadAllText("/proc/" + pid + "/stat"), out var entry) ? entry.Start : null;
+            }
+
+            using var process = Process.GetProcessById(pid);
+            return process.StartTime.ToUniversalTime().Ticks;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
 }
 
+/// <summary>A process by pid and start stamp, so a reused pid is a different process.</summary>
+public readonly record struct ProcessId(int Pid, long Start = 0)
+{
+    public static implicit operator ProcessId(int pid) => new(pid);
+}
 public static class BrowserInstallServiceCollectionExtensions
 {
     /// <summary>Registers the background browser install, which flips <see cref="BrowserReadiness"/> when it ends.</summary>

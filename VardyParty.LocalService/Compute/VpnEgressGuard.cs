@@ -18,26 +18,10 @@ public sealed record VpnEgressCheck(
     DateTimeOffset CheckedAtUtc,
     int? DirectAgeSeconds = null,
     bool DirectStale = false,
-    string? AsnSource = null)
-{
-    /// <summary>
-    /// The machine-readable refusal reason (<c>egress-...</c>) at the start of <see cref="Error"/>, or null when verified
-    /// or when the refusal carries no code (an IP or network match). The Client uses it to say what is wrong.
-    /// </summary>
-    public string? Reason
-    {
-        get
-        {
-            if (Verified || Error is null || !Error.StartsWith("egress-", StringComparison.Ordinal))
-            {
-                return null;
-            }
-
-            var colon = Error.IndexOf(':');
-            return colon > 0 && !Error[..colon].Contains(' ') ? Error[..colon] : null;
-        }
-    }
-}
+    string? AsnSource = null,
+    string? Reason = null,
+    string? City = null,
+    string? Region = null);
 
 /// <summary>
 /// Proof that VPN page tests egress through the VPN: before a play session uses the VPN proxy,
@@ -201,7 +185,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         bool providerRequired = false)
     {
         var ip = generic.Ok ? generic.Ip : provider?.Ok == true ? provider.Ip : null;
-        VpnEgressCheck Result(bool ok, string? error) => new(
+        VpnEgressCheck Result(bool ok, string? error, string? reason = null) => new(
             ok,
             ip,
             generic.Ok ? generic.Country : provider?.Country,
@@ -216,7 +200,10 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             now,
             direct?.Ok == true && directReadAtUtc is { } readAt ? (int)Math.Max(0, (now - readAt).TotalSeconds) : null,
             direct?.Ok == true && directStale,
-            generic.AsnSource);
+            generic.AsnSource,
+            ok ? null : reason,
+            generic.Ok ? generic.City : provider?.City,
+            generic.Ok ? generic.Region : provider?.Region);
 
         if (provider is { Ok: false, ViaVpn: true, Ip: not null })
         {
@@ -228,14 +215,14 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         {
             // No echo came back, so the exit cannot be proven. The echo host may be down, but the
             // guard cannot tell that apart from a leak, so play is refused until a recheck succeeds.
-            return Result(false, UnverifiedReason + ": no IP echo came back through the VPN proxy: " + (generic.Error ?? provider?.Error ?? "unknown"));
+            return Result(false, UnverifiedReason + ": no IP echo came back through the VPN proxy: " + (generic.Error ?? provider?.Error ?? "unknown"), UnverifiedReason);
         }
 
         if (direct is not { Ok: true })
         {
             // Without this host's direct egress there is nothing to compare against, so a pass
             // would be a claim without evidence.
-            return Result(false, BaselineUnavailableReason + ": this host's direct egress is unknown, so the VPN egress cannot be compared with it");
+            return Result(false, BaselineUnavailableReason + ": this host's direct egress is unknown, so the VPN egress cannot be compared with it", BaselineUnavailableReason);
         }
 
         if (string.Equals(direct.Ip, ip, StringComparison.OrdinalIgnoreCase)
@@ -248,7 +235,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         {
             // Provider-only path: the generic echo did not run, so the country and network of the
             // VPN side were never compared with this host. Refused until the policy is decided.
-            return Result(false, NetworkUnknownReason + ": the generic IP echo through the VPN did not run (provider-only path), so the host network comparison could not run");
+            return Result(false, NetworkUnknownReason + ": the generic IP echo through the VPN did not run (provider-only path), so the host network comparison could not run", NetworkUnknownReason);
         }
 
         if (!string.IsNullOrWhiteSpace(direct.Asn) && string.IsNullOrWhiteSpace(generic.Asn))
@@ -256,7 +243,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             // The VPN echo omitted its ASN (the field is optional), so the same-network check cannot run.
             return Result(false, ExitNetworkUnknownReason + ": no network (ASN) is known for the VPN exit address (the echo reported none"
                 + (string.IsNullOrWhiteSpace(generic.AsnLookupError) ? string.Empty : ", and " + generic.AsnLookupError)
-                + "), so the host network comparison could not run");
+                + "), so the host network comparison could not run", ExitNetworkUnknownReason);
         }
 
         if (!string.IsNullOrWhiteSpace(direct.Asn)
@@ -270,7 +257,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         {
             // The host's own ASN is unknown, so the same-network comparison never ran. A pass here
             // would rest on the IP check alone, which the class doc does not allow.
-            return Result(false, NetworkUnknownReason + ": this host's own ASN is unknown, so the host network comparison could not run");
+            return Result(false, NetworkUnknownReason + ": this host's own ASN is unknown, so the host network comparison could not run", NetworkUnknownReason);
         }
 
         if (providerRequired && provider is not { Ok: true })
@@ -278,17 +265,27 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             // The provider exit assertion was required for this mode but did not succeed (the request
             // failed, or it reported an error without an IP). The generic echo alone does not prove the
             // exit, so the verdict is refused rather than passed on the IP check.
-            return Result(false, ProviderUnavailableReason + ": the provider exit assertion did not succeed (" + (provider?.Error ?? "not run") + "), so the VPN exit is not confirmed");
+            return Result(false, ProviderUnavailableReason + ": the provider exit assertion did not succeed (" + (provider?.Error ?? "not run") + "), so the VPN exit is not confirmed", ProviderUnavailableReason);
         }
 
         return Result(true, null);
     }
 
-    /// <summary>Same country by ISO code when both sides have one, else by the echo's country text.</summary>
-    private static bool SameCountry(VpnSelfTestProbeResult a, VpnSelfTestProbeResult b) =>
-        !string.IsNullOrWhiteSpace(a.CountryIso) && !string.IsNullOrWhiteSpace(b.CountryIso)
-            ? string.Equals(a.CountryIso, b.CountryIso, StringComparison.OrdinalIgnoreCase)
-            : string.Equals(a.Country, b.Country, StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// True unless the two sides are provably in different countries. ISO codes are compared when both sides have
+    /// one; otherwise the display names are compared, and only when both are real names (not empty, not a bare code).
+    /// What cannot be compared counts as the same country, so a same-network exit is refused rather than passed.
+    /// </summary>
+    private static bool SameCountry(VpnSelfTestProbeResult a, VpnSelfTestProbeResult b)
+    {
+        if (!string.IsNullOrWhiteSpace(a.CountryIso) && !string.IsNullOrWhiteSpace(b.CountryIso))
+        {
+            return string.Equals(a.CountryIso, b.CountryIso, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool IsName(string? text) => !string.IsNullOrWhiteSpace(text) && text.Trim().Length > 2;
+        return !IsName(a.Country) || !IsName(b.Country) || string.Equals(a.Country, b.Country, StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>The host's direct egress used for a check, with when it was read and whether it is a reused value.</summary>
     private sealed record DirectBaseline(VpnSelfTestProbeResult? Result, DateTimeOffset? ReadAtUtc, bool Stale);
