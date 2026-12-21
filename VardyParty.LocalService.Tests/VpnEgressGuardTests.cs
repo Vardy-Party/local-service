@@ -136,17 +136,16 @@ public sealed class VpnEgressGuardTests
 
     [Fact]
     [Trait("Protocol", "SRV-EG-01")]
-    public void Judge_WhenEchoOmitsAsn_FailsClosed()
+    public void Judge_WhenEchoOmitsAsnAndTheHostAsnIsKnown_IsVerifiedOnADifferentIp()
     {
-        // Arrange
+        // Arrange — hybrid rule (local-service #41): an unknown exit ASN passes only because the IP differs from the host's.
         var generic = new VpnSelfTestProbeResult(true, true, "138.199.15.162", null, null, "France", null, Asn: null, AsnOrg: null);
 
         // Act
         var check = VpnEgressGuard.Judge(generic, null, HostDirect, "TV", Now);
 
         // Assert
-        Assert.False(check.Verified);
-        Assert.StartsWith(VpnEgressGuard.NetworkUnknownReason, check.Error, StringComparison.Ordinal);
+        Assert.True(check.Verified);
     }
 
     [Fact]

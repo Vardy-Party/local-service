@@ -69,7 +69,11 @@ public sealed record VpnSelfTestProbeResult(
     /// <summary>Autonomous system of the egress IP (e.g. "AS2856"), when the probe host reports it.</summary>
     string? Asn = null,
     /// <summary>Network operator of the egress IP, when the probe host reports it.</summary>
-    string? AsnOrg = null);
+    string? AsnOrg = null,
+    /// <summary>ISO 3166 country code of the egress IP, when known (compared in preference to the display name).</summary>
+    string? CountryIso = null,
+    /// <summary>Where the ASN came from: <c>echo</c>, or <c>none</c> when the echo host reported none.</summary>
+    string? AsnSource = null);
 
 /// <summary>
 /// Walks each hop LocalService needs before /play and /v2 can leave through
@@ -95,7 +99,7 @@ public static class VpnSelfTest
         VpnSession session,
         VpnTunnelHub hub,
         string? connectionId,
-        IVpnSelfTestProbe probe,
+        VpnEgressGuard guard,
         CancellationToken cancellationToken)
     {
         var hops = new List<VpnSelfTestHop>(8);
@@ -163,42 +167,26 @@ public static class VpnSelfTest
 
             hops.Add(Pass(HopProxyOpen, proxy.ProxyUrl));
 
-            var probeResult = await probe.ProbeAsync(new Uri(proxy.ProxyUrl), probeMode, cancellationToken)
+            // The same verdict /play and /v2 use (Judge, via EvaluateAsync), without touching the guard's proof cache or its Last result.
+            var exitDevice = session.Status(includeToken: false).ExitDevice;
+            var check = await guard.EvaluateAsync(proxy.ProxyUrl, exitDevice, probeMode, cancellationToken)
                 .ConfigureAwait(false);
-            if (!probeResult.Ok)
+            if (!check.Verified)
             {
-                // A real HTTP 429 through the VPN proxy proves egress. Do not
-                // fail diagnostics on third-party throttling; ignore substring
-                // matches in unrelated proxy/tunnel errors.
-                if (IsRateLimitedEgressSuccess(probeResult))
-                {
-                    hops.Add(Pass(HopEgressProbe, "egress reached the internet"));
-                    return new VpnSelfTestReport(
-                        true,
-                        true,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        hops);
-                }
-
-                hops.Add(Fail(HopEgressProbe, probeResult.Error ?? "egress probe failed"));
+                hops.Add(Fail(HopEgressProbe, check.Error ?? "egress not verified"));
                 return Report(hops, viaVpn: true);
             }
 
-            hops.Add(Pass(HopEgressProbe, FormatLocation(probeResult)));
+            hops.Add(Pass(HopEgressProbe, FormatLocation(check)));
             return new VpnSelfTestReport(
                 true,
                 true,
                 null,
                 null,
-                probeResult.Ip,
-                probeResult.City,
-                probeResult.Region,
-                probeResult.Country,
+                check.Ip,
+                check.City,
+                check.Region,
+                check.Country,
                 hops);
         }
         finally
@@ -288,26 +276,18 @@ public static class VpnSelfTest
 
     private static VpnSelfTestHop Fail(string id, string detail) => new(id, false, detail);
 
-    internal static bool IsRateLimitedEgressSuccess(VpnSelfTestProbeResult result) =>
-        result.ViaVpn && result.StatusCode == 429;
-
-    private static string? FormatLocation(VpnSelfTestProbeResult result)
+    private static string? FormatLocation(VpnEgressCheck check)
     {
-        if (string.IsNullOrWhiteSpace(result.Ip))
+        if (string.IsNullOrWhiteSpace(check.Ip))
         {
             return null;
         }
 
-        var parts = new[] { result.City, result.Region, result.Country }
-            .Where(static p => !string.IsNullOrWhiteSpace(p));
-        var place = string.Join(", ", parts);
-        var baseText = string.IsNullOrEmpty(place) ? result.Ip : result.Ip + " (" + place + ")";
-        return string.IsNullOrWhiteSpace(result.ExitHostname)
-            ? baseText
-            : baseText + "; exit " + result.ExitHostname;
+        var place = string.Join(", ", new[] { check.City, check.Region, check.Country }.Where(static p => !string.IsNullOrWhiteSpace(p)));
+        var text = string.IsNullOrEmpty(place) ? check.Ip : check.Ip + " (" + place + ")";
+        return string.IsNullOrWhiteSpace(check.ExitHostname) ? text : text + "; exit " + check.ExitHostname;
     }
 }
-
 public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSelfTestProbe
 {
     /// <summary>Generic IP/geo JSON — any WireGuard exit.</summary>
@@ -358,7 +338,7 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                     StatusCode: statusCode);
             }
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             var detail = ex is TaskCanceledException && !cancellationToken.IsCancellationRequested
                 ? "probe timed out reaching " + probeUri.Host + " through the VPN proxy"
@@ -404,6 +384,18 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                     "probe JSON from " + probeUri.Host + " had no ip");
             }
 
+            if (!System.Net.IPAddress.TryParse(ip, out _))
+            {
+                return new VpnSelfTestProbeResult(
+                    false,
+                    proxyUrl is not null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    "probe from " + probeUri.Host + " did not answer an IP address");
+            }
+
             string? exitHostname = null;
             if (mode == VpnEgressProbeMode.ProviderExitAssert)
             {
@@ -437,6 +429,11 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                     ? orgEl.GetString()
                     : null;
 
+            var isoCode = root.TryGetProperty("country_iso", out var isoEl) && isoEl.ValueKind == JsonValueKind.String
+                ? isoEl.GetString()
+                : null;
+            string asnSource = string.IsNullOrWhiteSpace(asn) ? "none" : "echo";
+
             return new VpnSelfTestProbeResult(
                 true,
                 proxyUrl is not null,
@@ -447,7 +444,9 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 null,
                 exitHostname,
                 Asn: asn,
-                AsnOrg: asnOrg);
+                AsnOrg: asnOrg,
+                CountryIso: isoCode,
+                AsnSource: asnSource);
         }
         catch (JsonException)
         {
