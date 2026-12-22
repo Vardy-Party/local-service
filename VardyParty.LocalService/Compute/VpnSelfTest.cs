@@ -7,7 +7,8 @@ namespace VardyParty.LocalService.Compute;
 /// One checked step on the path LocalService uses to fetch through the
 /// client's VPN tunnel. Later hops are omitted once an earlier one fails.
 /// </summary>
-public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail);
+/// <param name="Reason">The guard's stable refusal code when the hop failed with one (the egress probe), otherwise null.</param>
+public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail, string? Reason = null);
 
 /// <summary>
 /// Result of asking the local-service to fetch a public-IP probe through the
@@ -51,6 +52,14 @@ public interface IVpnSelfTestProbe
         Uri? proxyUrl,
         VpnEgressProbeMode mode,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// This host's own public address as seen on ONE IP family (no proxy), so the guard can compare a VPN exit with the host on both
+    /// families of a dual-stack host (local-service #43). A host with no route in that family answers a not-Ok result. The default
+    /// answers not-Ok, so a probe that cannot force a family adds nothing to the comparison.
+    /// </summary>
+    Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken) =>
+        Task.FromResult(new VpnSelfTestProbeResult(false, false, null, null, null, null, "a family-specific direct probe is not supported by this probe"));
 }
 
 /// <summary>Outcome of the final egress hop only (HTTP through the proxy).</summary>
@@ -173,7 +182,7 @@ public static class VpnSelfTest
                 .ConfigureAwait(false);
             if (!check.Verified)
             {
-                hops.Add(Fail(HopEgressProbe, check.Error ?? "egress not verified"));
+                hops.Add(new VpnSelfTestHop(HopEgressProbe, false, EgressHopDetail(check), check.Reason));
                 return Report(hops, viaVpn: true);
             }
 
@@ -272,6 +281,18 @@ public static class VpnSelfTest
             hops);
     }
 
+    /// <summary>
+    /// The egress hop's detail as <c>reason: text</c>. The guard's older coded refusals already start with their code, so their text
+    /// is unchanged; the refusals that had no code get it as a prefix, which keeps the old text as a substring.
+    /// </summary>
+    internal static string EgressHopDetail(VpnEgressCheck check)
+    {
+        var text = check.Error ?? "egress not verified";
+        return string.IsNullOrEmpty(check.Reason) || text.StartsWith(check.Reason + ":", StringComparison.Ordinal)
+            ? text
+            : check.Reason + ": " + text;
+    }
+
     private static VpnSelfTestHop Pass(string id, string? detail = null) => new(id, true, detail);
 
     private static VpnSelfTestHop Fail(string id, string detail) => new(id, false, detail);
@@ -299,20 +320,58 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     /// </summary>
     public static readonly Uri ProviderExitAssertUri = new("https://am.i.mullvad.net/json");
 
-    public async Task<VpnSelfTestProbeResult> ProbeAsync(
+    public Task<VpnSelfTestProbeResult> ProbeAsync(
         Uri? proxyUrl,
         VpnEgressProbeMode mode,
+        CancellationToken cancellationToken) =>
+        ProbeCoreAsync(proxyUrl, mode, family: null, cancellationToken);
+
+    public Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken) =>
+        ProbeCoreAsync(null, VpnEgressProbeMode.Generic, family, cancellationToken);
+
+    internal static readonly TimeSpan FamilyProbeConnectTimeout = TimeSpan.FromSeconds(4);
+    internal static readonly TimeSpan FamilyProbeTimeout = TimeSpan.FromSeconds(8);
+
+    /// <summary>One direct connection that dials only addresses of <paramref name="family"/> (TLS and the Host header stay those of the echo host).</summary>
+    private static SocketsHttpHandler FamilyHandler(System.Net.Sockets.AddressFamily family) => new()
+    {
+        UseProxy = false,
+        // A black-holed route in one family must not hold the guard's gate for the 20 s a proxied probe may take.
+        ConnectTimeout = FamilyProbeConnectTimeout,
+        ConnectCallback = async (context, token) =>
+        {
+            var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, family, token).ConfigureAwait(false);
+            var socket = new System.Net.Sockets.Socket(family, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(addresses, context.DnsEndPoint.Port, token).ConfigureAwait(false);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+    };
+
+    private async Task<VpnSelfTestProbeResult> ProbeCoreAsync(
+        Uri? proxyUrl,
+        VpnEgressProbeMode mode,
+        System.Net.Sockets.AddressFamily? family,
         CancellationToken cancellationToken)
     {
         var probeUri = ResolveProbeUri(mode);
-        using var handler = new HttpClientHandler
-        {
-            UseProxy = proxyUrl is not null,
-            Proxy = proxyUrl is null ? null : new WebProxy(proxyUrl)
-        };
+        using HttpMessageHandler handler = family is { } forced
+            ? FamilyHandler(forced)
+            : new HttpClientHandler
+            {
+                UseProxy = proxyUrl is not null,
+                Proxy = proxyUrl is null ? null : new WebProxy(proxyUrl)
+            };
         using var client = new HttpClient(handler)
         {
-            Timeout = TimeSpan.FromSeconds(20)
+            Timeout = family is null ? TimeSpan.FromSeconds(20) : FamilyProbeTimeout
         };
 
         string body;
@@ -341,8 +400,8 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
         catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             var detail = ex is TaskCanceledException && !cancellationToken.IsCancellationRequested
-                ? "probe timed out reaching " + probeUri.Host + " through the VPN proxy"
-                : "probe request to " + probeUri.Host + " failed through the VPN proxy";
+                ? "probe timed out reaching " + probeUri.Host + Via(family)
+                : "probe request to " + probeUri.Host + " failed" + Via(family);
             return new VpnSelfTestProbeResult(
                 false,
                 proxyUrl is not null,
@@ -460,6 +519,14 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 "probe from " + probeUri.Host + " returned invalid json");
         }
     }
+
+    /// <summary>Where the probe went: through the VPN proxy, or (a forced-family probe) direct on that family.</summary>
+    private static string Via(System.Net.Sockets.AddressFamily? family) => family switch
+    {
+        null => " through the VPN proxy",
+        System.Net.Sockets.AddressFamily.InterNetworkV6 => " directly over IPv6",
+        _ => " directly over IPv4",
+    };
 
     private Uri ResolveProbeUri(VpnEgressProbeMode mode)
     {

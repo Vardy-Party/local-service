@@ -99,6 +99,7 @@ public sealed class ShutdownAbortTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal("service stopping", body.RootElement.GetProperty("error").GetString());
+        Assert.Equal("application/json; charset=utf-8", response.Content.Headers.ContentType?.ToString());
         var lines = log.Snapshot();
         var warning = Assert.Single(lines, l => l.Message.Contains("service is stopping", StringComparison.Ordinal));
         Assert.Equal(LogLevel.Warning, warning.Level);
@@ -177,11 +178,14 @@ public sealed class ShutdownAbortTests
     }
 
     // E2E: the real host, with a request held in the real egress check
-    private sealed class HangingProbe : IVpnSelfTestProbe
+    internal sealed class HangingProbe : IVpnSelfTestProbe
     {
         private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task Entered => _entered.Task;
+
+        /// <summary>The loopback VPN proxy the request handed to the egress check, so a test can see whether it was closed.</summary>
+        public Uri? ProxyUrl { get; private set; }
 
         public async Task<VpnSelfTestProbeResult> ProbeAsync(Uri? proxyUrl, VpnEgressProbeMode mode, CancellationToken cancellationToken)
         {
@@ -190,6 +194,7 @@ public sealed class ShutdownAbortTests
                 return new VpnSelfTestProbeResult(true, false, "198.51.100.7", null, null, "Hostland", null, Asn: "AS64500", CountryIso: "HL");
             }
 
+            ProxyUrl = proxyUrl;
             _entered.TrySetResult();
             await Task.Delay(Timeout.Infinite, cancellationToken);
             throw new InvalidOperationException("unreachable");
@@ -209,14 +214,31 @@ public sealed class ShutdownAbortTests
         Endpoint = 192.0.2.10:51820
         """;
 
-    private static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, HangingProbe Probe, ListLoggerProvider Log)> StartRealHostAsync(string connection)
+    internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, HangingProbe Probe, ListLoggerProvider Log)> StartRealHostAsync(string connection)
     {
         var probe = new HangingProbe();
+        var (factory, client, socket, log) = await StartRealHostAsync(connection, probe);
+        return (factory, client, socket, probe, log);
+    }
+
+    /// <summary>The real host with a real VPN tunnel for <paramref name="connection"/>, answering the egress probes with <paramref name="probe"/>.</summary>
+    internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, ListLoggerProvider Log)> StartRealHostAsync(string connection, IVpnSelfTestProbe probe, IPluginHost? plugins = null)
+    {
         var log = new ListLoggerProvider();
-        var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
+        {
+            // Debug lines too: the client-abort answer is a Debug line, which tests wait on instead of polling.
+            builder.ConfigureLogging(logging => logging.SetMinimumLevel(LogLevel.Debug).AddFilter(null, LogLevel.Debug));
+            builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IVpnSelfTestProbe>();
             services.AddSingleton<IVpnSelfTestProbe>(probe);
+            if (plugins is not null)
+            {
+                services.RemoveAll<IPluginHost>();
+                services.AddSingleton(plugins);
+            }
+
             var readiness = new BrowserReadiness();
             readiness.Set(BrowserState.Ready);
             services.RemoveAll<BrowserReadiness>();
@@ -224,7 +246,8 @@ public sealed class ShutdownAbortTests
             // Only the capturing provider: the Windows event log provider is disposed with the host and throws on a late line.
             services.RemoveAll<ILoggerProvider>();
             services.AddSingleton<ILoggerProvider>(log);
-        }));
+        });
+        });
         var client = factory.CreateClient();
         using var put = await client.PutAsJsonAsync("/vpn/profile", new { conf = SampleConf() });
         Assert.Equal(HttpStatusCode.OK, put.StatusCode);
@@ -247,10 +270,10 @@ public sealed class ShutdownAbortTests
         ready.Content = JsonContent.Create(new { ready = true });
         using var readyResponse = await client.SendAsync(ready);
         Assert.Equal(HttpStatusCode.OK, readyResponse.StatusCode);
-        return (factory, client, socket, probe, log);
+        return (factory, client, socket, log);
     }
 
-    private static HttpRequestMessage VpnRequest(HttpMethod method, string path, string connection, HttpContent? content = null)
+    internal static HttpRequestMessage VpnRequest(HttpMethod method, string path, string connection, HttpContent? content = null)
     {
         var request = new HttpRequestMessage(method, path) { Content = content };
         request.Headers.TryAddWithoutValidation("X-Vardy-Connection", connection);
@@ -282,6 +305,7 @@ public sealed class ShutdownAbortTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal("service stopping", body.RootElement.GetProperty("error").GetString());
+        Assert.Equal("application/json; charset=utf-8", response.Content.Headers.ContentType?.ToString());
         var lines = log.Snapshot();
         Assert.Contains(lines, l => l.Level == LogLevel.Warning && l.Message.Contains("service is stopping", StringComparison.Ordinal));
         Assert.DoesNotContain(lines, l => l.Level >= LogLevel.Error && l.Message.Contains("failed", StringComparison.OrdinalIgnoreCase));
