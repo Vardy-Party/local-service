@@ -577,7 +577,7 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
                 PlayDns.PopFlag(popProxy),
                 connectionId ?? "(none)");
 
-            var result = await StrategyPlugins.ResolveAsync(httpContext.RequestServices, "play", targetUrl, streamName, dohTemplate, popProxy, connectionId, ct);
+            var result = await plugins.ResolveAsync(httpContext.RequestServices, "play", targetUrl, streamName, dohTemplate, popProxy, connectionId, ct);
             var statusCode = StrategyPlugins.StatusCodeOf(result);
             requestLogger.LogInformation("[{CorrelationId}] /play response to {RemoteIp}: status {StatusCode}", correlationId, remoteIp, statusCode);
             scrapeHealth.TryReport(
@@ -725,7 +725,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
             httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
             httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()
                 ?.DisableBuffering();
-            await foreach (var ev in StrategyPlugins.StreamAsync(httpContext.RequestServices, "v2", pageUrl, request.Stream, request.ListOnly, request.StreamResults, ct))
+            await foreach (var ev in plugins.StreamAsync(httpContext.RequestServices, "v2", pageUrl, request.Stream, request.ListOnly, request.StreamResults, ct))
             {
                 if (!wrote)
                 {
