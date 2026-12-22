@@ -296,6 +296,54 @@ jobs:
           }
           Import-Module Pester -MinimumVersion 5.0
           Invoke-Pester ./.github/scripts -CI
+  # The real Linux snap on a throwaway runner: the root-running snap from before local-service #62 upgraded to this build.
+  # core22 snaps are packed in destructive mode, so the runner is ubuntu-22.04.
+  snap-e2e:
+    name: Snap end to end (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Checkout the last root-running snap
+        uses: actions/checkout@v7
+        with:
+          ref: e302e86
+          path: old
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Pack both snaps
+        shell: bash
+        env:
+          NUGET_USER: ${{ secrets.NUGET_GITHUB_USERNAME }}
+          NUGET_TOKEN: ${{ secrets.NUGET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo snap install snapcraft --classic
+          mkdir -p snaps
+          root="$PWD"
+          for source in old .; do
+            cd "$root/$source"
+            if [ -z "${NUGET_TOKEN}" ]; then
+              dotnet nuget disable source github-vardy-party --configfile NuGet.config
+            else
+              dotnet nuget update source github-vardy-party --username "${NUGET_USER:-x-access-token}" --password "${NUGET_TOKEN}" --store-password-in-clear-text --configfile NuGet.config
+            fi
+            dotnet publish VardyParty.LocalService/VardyParty.LocalService.csproj -c Release -r linux-x64 --self-contained true -o snap/local-service
+            # Placeholder identity provider: the host refuses to start without one; no token is ever issued here.
+            jq '.Auth0.Domain = "idp.example.invalid" | .Auth0.Audience = "https://api.example.invalid"' snap/local-service/appsettings.json > appsettings.ci.json
+            mv appsettings.ci.json snap/local-service/appsettings.json
+            (cd snap && sudo snapcraft pack --destructive-mode -o "$root/snaps/$([ "$source" = old ] && echo old || echo new).snap")
+          done
+
+      - name: Install, upgrade and store a profile
+        run: bash .github/scripts/snap-e2e.sh snaps/old.snap snaps/new.snap
+
   pack-shared-nugets:
     name: Pack shared NuGets (Client)
     runs-on: ubuntu-latest

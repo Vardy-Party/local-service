@@ -24,3 +24,11 @@ To ship to users, commit the version bumps (LocalService `Version`), let CI publ
 1. Site Client APK/MSIX URL → should match `gh release view --repo Vardy-Party/Client` latest asset digest.
 2. Site helper → R2 object behind `/downloads/helper-windows` (Auth0 session required); size/hash should match the M3U8-resolver release asset for that LocalService version.
 3. Installed LocalService `/health` `version` should match the LocalService version in the M3U8-resolver release. The plugin versions that release shipped are in `packaging/plugins.json` on the tagged commit.
+
+## Which account the Linux snap service runs as
+
+**The dedicated `vardyparty` system account**, the same one `local-scripts/install-service-linux.sh` and the macOS installer use (local-service #62).
+
+snapd starts a classic daemon as root and has no setting for an account of our own, so the service itself does the change before it opens any file or socket (`SnapServiceAccount`): it creates `vardyparty` if missing, hands it `/var/lib/vardyparty-local-service`, `/var/lib/vardyparty-local-service-key` (both `0700`) and its data under `$SNAP_COMMON`, then re-executes itself as that account through `setpriv`. Every start does this, so an upgrade from a root-running snap needs no manual step: the host share, Data Protection keys and TLS certificate that Clients pin are copied across once. If any step fails the service exits; it never carries on as root.
+
+**Trade-off.** Running the daemon as root and letting the profile be sealed to root was smaller, but it would leave a LAN-facing service, and the unsandboxed Chromium that loads third-party pages, running as root. The cost of the dedicated account is that the start runs a few provisioning commands as root, and that `snap remove` leaves the `vardyparty` account and the `/var/lib/vardyparty-local-service*` directories behind.
