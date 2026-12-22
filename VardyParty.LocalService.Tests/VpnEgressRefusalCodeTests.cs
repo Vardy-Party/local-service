@@ -282,6 +282,28 @@ public sealed class VpnEgressRefusalCodeTests
         Assert.Contains(scenario.UnchangedText, detail, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task RealSelfTest_APassingHopStillSerializesReasonAsNull_OnEveryHop()
+    {
+        // Arrange — an exit on another network and country than the host
+        var passing = new Scenario("verified", "", "", new(true, true, "203.0.113.50", null, null, "Exitland", null, Asn: "AS64501", CountryIso: "XL", AsnSource: "echo"), null, VpnEgressProbeMode.Generic);
+        var connection = "viewer-pass-" + Guid.NewGuid().ToString("N");
+        var (factory, client, socket) = await StartRealHostAsync(connection, passing);
+        await using var _ = factory;
+        using var __ = socket;
+        using var request = VpnRequest(HttpMethod.Post, "/vpn/self-test", connection);
+
+        // Act
+        using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var hops = body.RootElement.GetProperty("hops").EnumerateArray().ToList();
+        Assert.NotEmpty(hops);
+        Assert.All(hops, h => Assert.Equal(JsonValueKind.Null, h.GetProperty("reason").ValueKind));
+    }
+
     [Theory]
     [MemberData(nameof(Names))]
     public async Task RealPlay_Answers503WithTheCodeAndTheUnchangedDetailText(string name)
