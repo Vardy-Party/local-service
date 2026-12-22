@@ -293,7 +293,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         if (directOtherFamily is { Ok: true } other && (SameIp(other.Ip, ip) || (provider?.Ok == true && SameIp(other.Ip, provider.Ip))))
         {
             // A dual-stack host: the exit sits on the host's real address in the family the first echo did not answer in (#43).
-            return Result(false, "egress IP through the VPN equals this host's direct IP " + other.Ip);
+            return Result(false, "egress IP through the VPN equals this host's direct IP " + other.Ip, SameAddressReason);
         }
 
         if (!generic.Ok)
