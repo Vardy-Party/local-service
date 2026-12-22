@@ -75,8 +75,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     public static readonly TimeSpan DirectTtl = TimeSpan.FromMinutes(30);
 
     /// <summary>
-    /// How long "no address found in the other family" is trusted before it is read again. Short on purpose: a one-off timeout or 5xx
-    /// of the family probe must not switch the other-family comparison off for the whole <see cref="DirectTtl"/>.
+    /// How long a TRANSIENT "no address found in the other family" (a timeout or 5xx) is trusted before it is read again. Short on purpose:
+    /// a one-off failure must not switch the other-family comparison off for the whole <see cref="DirectTtl"/>. A definitive no-address
+    /// answer (no DNS answer, no route, refused) is kept for the whole baseline instead (local-service #56).
     /// </summary>
     public static readonly TimeSpan OtherFamilyRetryTtl = TimeSpan.FromMinutes(2);
 
@@ -90,6 +91,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     private DateTimeOffset _directAtUtc;
     private VpnSelfTestProbeResult? _directOtherFamily;
     private DateTimeOffset _directOtherAtUtc;
+    private bool _directOtherDefinitive;
 
     /// <summary>The latest check (any connection), for status and diagnose views.</summary>
     public VpnEgressCheck? Last { get; private set; }
@@ -409,30 +411,36 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     /// The host's real address in the IP family the first echo did NOT answer in, or null when the host has none there (or it could not
     /// be read): a host with no route in that family has nothing to compare, which must not refuse an exit in that family.
     /// </summary>
-    private async Task<VpnSelfTestProbeResult?> OtherFamilyAsync(VpnSelfTestProbeResult direct, CancellationToken cancellationToken)
+    private async Task<(VpnSelfTestProbeResult? Address, bool Definitive)> OtherFamilyAsync(VpnSelfTestProbeResult direct, CancellationToken cancellationToken)
     {
         if (!TryNormalize(direct.Ip, out var address))
         {
-            return null;
+            return (null, false);
         }
 
         var other = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
             ? System.Net.Sockets.AddressFamily.InterNetworkV6
             : System.Net.Sockets.AddressFamily.InterNetwork;
         var result = await probe.ProbeDirectAsync(other, cancellationToken).ConfigureAwait(false);
-        return result.Ok && TryNormalize(result.Ip, out var otherAddress) && otherAddress.AddressFamily == other ? result : null;
+        if (result.Ok && TryNormalize(result.Ip, out var otherAddress) && otherAddress.AddressFamily == other)
+        {
+            return (result, false);
+        }
+
+        return (null, !result.Ok && result.NoAddressInFamily);
     }
 
     private async Task<DirectBaseline> DirectAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
         if (_direct is { Ok: true } && now - _directAtUtc < DirectTtl)
         {
-            if (_directOtherFamily is null && now - _directOtherAtUtc >= OtherFamilyRetryTtl)
+            if (_directOtherFamily is null && !_directOtherDefinitive && now - _directOtherAtUtc >= OtherFamilyRetryTtl)
             {
                 // Nothing was found in the other family last time: look again sooner than the baseline expires, so a one-off failure
                 // is not trusted for the whole baseline TTL. Assigned only after the read completes (a cancelled read changes nothing).
                 var retried = await OtherFamilyAsync(_direct, cancellationToken).ConfigureAwait(false);
-                _directOtherFamily = retried;
+                _directOtherFamily = retried.Address;
+                _directOtherDefinitive = retried.Definitive;
                 _directOtherAtUtc = now;
             }
 
@@ -447,7 +455,8 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             var otherFamily = await OtherFamilyAsync(direct, cancellationToken).ConfigureAwait(false);
             _direct = direct;
             _directAtUtc = now;
-            _directOtherFamily = otherFamily;
+            _directOtherFamily = otherFamily.Address;
+            _directOtherDefinitive = otherFamily.Definitive;
             _directOtherAtUtc = now;
             logger.LogInformation(
                 "Host direct egress (for VPN leak checks): {Ip} country={Country} asn={Asn} ({AsnOrg})",

@@ -82,7 +82,12 @@ public sealed record VpnSelfTestProbeResult(
     /// <summary>ISO 3166 country code of the egress IP, when known (compared in preference to the display name).</summary>
     string? CountryIso = null,
     /// <summary>Where the ASN came from: <c>echo</c>, or <c>none</c> when the echo host reported none.</summary>
-    string? AsnSource = null);
+    string? AsnSource = null,
+    /// <summary>
+    /// A forced-family direct probe only: the host definitively has no usable address in that family (no DNS answer for it, no route,
+    /// or the connection was refused). A timeout or a 5xx is NOT definitive and leaves this false (local-service #56).
+    /// </summary>
+    bool NoAddressInFamily = false);
 
 /// <summary>
 /// Walks each hop LocalService needs before /play and /v2 can leave through
@@ -341,6 +346,11 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
         ConnectCallback = async (context, token) =>
         {
             var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, family, token).ConfigureAwait(false);
+            if (addresses.Length == 0)
+            {
+                throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.HostNotFound);
+            }
+
             var socket = new System.Net.Sockets.Socket(family, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
             try
             {
@@ -409,7 +419,8 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 null,
                 null,
                 null,
-                detail);
+                detail,
+                NoAddressInFamily: family is not null && IsNoAddressInFamily(ex));
         }
 
         try
@@ -518,6 +529,30 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 null,
                 "probe from " + probeUri.Host + " returned invalid json");
         }
+    }
+
+    /// <summary>
+    /// True when a forced-family probe failed because the host has no usable address in that family: no DNS answer for it, no route, or
+    /// the connection was refused. A timeout (the route may be slow or briefly down) and anything above the transport are not.
+    /// </summary>
+    internal static bool IsNoAddressInFamily(Exception exception)
+    {
+        for (var inner = exception; inner is not null; inner = inner.InnerException)
+        {
+            if (inner is System.Net.Sockets.SocketException socket)
+            {
+                return socket.SocketErrorCode is
+                    System.Net.Sockets.SocketError.HostNotFound or
+                    System.Net.Sockets.SocketError.NoData or
+                    System.Net.Sockets.SocketError.NetworkUnreachable or
+                    System.Net.Sockets.SocketError.HostUnreachable or
+                    System.Net.Sockets.SocketError.ConnectionRefused or
+                    System.Net.Sockets.SocketError.AddressFamilyNotSupported or
+                    System.Net.Sockets.SocketError.AddressNotAvailable;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Where the probe went: through the VPN proxy, or (a forced-family probe) direct on that family.</summary>
