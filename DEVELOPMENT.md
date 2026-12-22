@@ -514,3 +514,27 @@ When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets*
 
 - **Publish runtime NuGets** uses `permissions.packages: write` so `GITHUB_TOKEN` can push `VardyParty.LocalService.Runtime.<rid>`. The host project does not restore plugins, so that job does not need a `read:packages` token for host `PackageReference`s. Plugin assemblies are copied beside the host later and are not included in the published nupkg.
 - Workflow `permissions.packages: write` on **Publish runtime NuGets** so `GITHUB_TOKEN` can push the host packages. This repo does not create tags or GitHub Releases.
+
+## Open PRs follow main
+
+`.github/workflows/update-open-prs-from-main.yml` (logic in `.github/scripts/update-open-prs-from-main.sh`, tests in `.github/scripts/`, run by the Script tests check) merges `main` into every open, non-draft,
+same-repo PR branch that is behind, after every push to `main` (merge commit; never a rebase,
+never a force-push), so nobody clicks "Update branch" (`main` requires branches to be up to
+date before merging). It then dispatches `ci.yml` on each updated branch: pushes made with
+`GITHUB_TOKEN` start no workflows, but `workflow_dispatch` is allowed, so the new head gets
+the required checks without a PAT (the dispatched run reports the same check names as the
+PR run). Drafts, forks, bot PRs (type Bot, `bot/*`),
+up-to-date PRs and PRs that conflict with `main` are skipped and listed in the run summary;
+the run does not fail. A conflicting PR needs a session to merge `origin/main` by hand. A
+push refused because the branch moved meanwhile is retried once (re-fetch, merge again), never forced, and listed if it is refused again; the next run catches up, or
+merge `origin/main` yourself. Limits: a merge to `main` made with `GITHUB_TOKEN` starts no
+workflow, and a PR opened or taken out of draft while behind waits for the next push to
+`main`; run the workflow by hand (Actions > Update open PRs from main > Run workflow) to
+catch up. The merge push dismisses stale approvals exactly as "Update branch" does. Each
+updated PR costs one dispatched CI run (Linux amd64 and arm64, Windows, macOS gate) per merge.
+
+Known caveat (seen on Client, which uses the same mechanism): a push made with `GITHUB_TOKEN` still
+creates a `pull_request` run for the new head, held as `action_required` (approval for a bot
+actor), and the dispatched `workflow_dispatch` run may not show its checks on the PR. If the
+required checks do not appear on an updated PR, approve the held run or push an empty commit
+from a session (the old manual way).

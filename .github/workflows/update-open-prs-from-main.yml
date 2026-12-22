@@ -1,0 +1,61 @@
+name: Update open PRs from main
+
+# After any push to main, merge main INTO every open, non-draft, same-repo PR branch
+# that is behind it (merge commit; never a rebase, never a force-push), so nobody has
+# to click "Update branch". Same behaviour as Vardy-Party/Client's workflow of the same
+# name (Client#236). Logic: .github/scripts/update-open-prs-from-main.sh; tests: .github/scripts/ (run by the "Script tests" check).
+#
+#   1. Drafts, forks, bot-authored PRs (type Bot, or branches bot/*),
+#      up-to-date PRs and PRs that conflict with main are skipped and
+#      listed in the run summary. The run never fails because of them.
+#   2. The push uses GITHUB_TOKEN, and a GITHUB_TOKEN push starts no workflows. So
+#      this job dispatches "CI" (workflow_dispatch IS allowed for GITHUB_TOKEN) on each
+#      updated branch, which gives the new head its checks. No PAT; the token only has
+#      contents: write and actions: write.
+#
+# Limits: a merge to main made with GITHUB_TOKEN (by another workflow)
+# starts no workflow, so it does not trigger this one; the next human merge does, or
+# run it by hand (Actions > Run workflow). A PR opened or taken out of draft while
+# behind waits for the next push to main or a manual run.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      dispatch_ci:
+        description: "Start CI on each updated head"
+        type: boolean
+        default: true
+
+# Serialise: each run merges the CURRENT tip of main; never cancel one part-way
+# through pushing.
+concurrency:
+  group: update-open-prs-from-main-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update:
+    name: Merge main into open PR branches
+    # Only ever main: a manual run from another ref must not touch other bases.
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write   # push the merge commit to the PR branch
+      actions: write    # gh workflow run ci.yml (workflow_dispatch)
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Merge main into open PR branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: main
+          DISPATCH_CI: ${{ github.event_name != 'workflow_dispatch' || inputs.dispatch_ci }}
+        run: bash .github/scripts/update-open-prs-from-main.sh
