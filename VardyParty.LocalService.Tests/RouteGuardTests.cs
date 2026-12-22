@@ -281,22 +281,116 @@ public sealed class RouteGuardTests
         Assert.False(stillOpen);
     }
 
-    [Fact]
-    public async Task RealV2_AfterAnAnsweredRequest_DoesNotLeaveTheProcessWideResolveGateHeld()
+    private sealed class ThrowingPlugins(bool throwInFind, bool throwInBegin) : IPluginHost
+    {
+        public int BeginCalls { get; private set; }
+
+        public object? Find(IServiceProvider services, string operation) =>
+            throwInFind ? throw new InvalidOperationException("plugin contract fault in Find") : new object();
+
+        public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy)
+        {
+            BeginCalls++;
+            return throwInBegin ? throw new InvalidOperationException("plugin contract fault in Begin") : new NoScope();
+        }
+
+        private sealed class NoScope : IDisposable
+        {
+            public void Dispose()
+            {
+            }
+        }
+    }
+
+    private static async Task<bool> ProxyStillOpenAsync(Uri proxyUrl)
+    {
+        using var tcp = new System.Net.Sockets.TcpClient();
+        try
+        {
+            await tcp.ConnectAsync(IPAddress.Loopback, proxyUrl.Port).WaitAsync(TimeSpan.FromSeconds(5));
+            return true;
+        }
+        catch (System.Net.Sockets.SocketException)
+        {
+            return false;
+        }
+    }
+
+    [Theory]
+    [InlineData("/play/https%3A%2F%2Fexample.test%2Fpage", "GET", true, false)]
+    [InlineData("/v2", "POST", true, false)]
+    [InlineData("/v2", "POST", false, true)]
+    public async Task RealEndpoint_WhenFindOrBeginThrowsAfterAVerifiedEgress_Answers500_ClosesTheVpnProxy_AndTheNextRequestIsNotBlocked(string path, string method, bool throwInFind, bool throwInBegin)
     {
         // Arrange
-        var connection = "viewer-gate-" + Guid.NewGuid().ToString("N");
-        var (factory, client, socket, _) = await ShutdownAbortTests.StartRealHostAsync(connection, new VerifiedProbe());
+        var connection = "viewer-throwing-" + Guid.NewGuid().ToString("N");
+        var probe = new VerifiedProbe();
+        var plugins = new ThrowingPlugins(throwInFind, throwInBegin);
+        var (factory, client, socket, _) = await ShutdownAbortTests.StartRealHostAsync(connection, probe, plugins);
         await using var _ = factory;
         using var __ = socket;
-        using var content = System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" });
-        using var request = ShutdownAbortTests.VpnRequest(HttpMethod.Post, "/v2", connection, content);
+        using var content = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
+        using var request = ShutdownAbortTests.VpnRequest(new HttpMethod(method), path, connection, content);
+        using var content2 = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
+        using var second = ShutdownAbortTests.VpnRequest(new HttpMethod(method), path, connection, content2);
 
         // Act
         using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+        var firstProxy = probe.ProxyUrl!;
+        var firstStillOpen = await ProxyStillOpenAsync(firstProxy);
+        using var response2 = await client.SendAsync(second).WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
-        Assert.Equal(1, V2ChromeWaitGate.OneResolve.CurrentCount);
+        Assert.Equal(HttpStatusCode.InternalServerError, response2.StatusCode);
+        Assert.False(firstStillOpen);
+        Assert.Equal(throwInBegin ? 2 : 0, plugins.BeginCalls);
+        if (path.StartsWith("/play", StringComparison.Ordinal))
+        {
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("play execution failed", body.RootElement.GetProperty("error").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task AV2LookupThatThrowsOrFindsNothing_DoesNotWaitBehindAHeldResolveGate_AndStillClosesTheProxy()
+    {
+        // Arrange — a gate this test owns, held by someone else's in-flight resolve
+        var gate = new SemaphoreSlim(1, 1);
+        await gate.WaitAsync();
+        var proxy = new FakeProxy();
+        var lifetime = new FakeLifetime();
+
+        // Act
+        var result = await V2ChromeWaitGate.RunGatedAsync(
+            gate, new DefaultHttpContext(), lifetime, CancellationToken.None, new ListLoggerProvider().CreateLogger("t"), "c1", "203.0.113.9",
+            _ => throw new InvalidOperationException("plugin contract fault"),
+            Failure,
+            () => proxy.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal(StatusCodes.Status500InternalServerError, Status(result));
+        Assert.Equal(1, proxy.Disposals);
+        Assert.Equal(0, gate.CurrentCount); // still held by the other resolve: this request never took or released a permit
+    }
+
+    [Fact]
+    public async Task AV2ResolveThatThrowsUnderTheGate_ReturnsThePermit_AndClosesTheProxy()
+    {
+        // Arrange
+        var gate = new SemaphoreSlim(1, 1);
+        var proxy = new FakeProxy();
+
+        // Act
+        var result = await V2ChromeWaitGate.RunGatedAsync(
+            gate, new DefaultHttpContext(), new FakeLifetime(), CancellationToken.None, new ListLoggerProvider().CreateLogger("t"), "c1", "203.0.113.9",
+            async underGate => await underGate(() => throw new InvalidOperationException("resolve fault")),
+            Failure,
+            () => proxy.DisposeAsync());
+
+        // Assert
+        Assert.Equal(StatusCodes.Status500InternalServerError, Status(result));
+        Assert.Equal(1, proxy.Disposals);
+        Assert.Equal(1, gate.CurrentCount);
     }
 }

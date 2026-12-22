@@ -281,6 +281,9 @@ if (conformance is { DiscoveryPort: > 0 })
 builder.Services.AddLocalServiceAuth(builder.Environment, builder.Configuration, auth0Settings,
     allowOfflineSigningKeys: testingHost || conformance is not null);
 
+// The plugin calls /play and /v2 make after a verified egress, behind a seam so a test can make them throw (local-service #55).
+Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.TryAddSingleton<IPluginHost, ReflectionPluginHost>(builder.Services);
+
 if (!skipLanHost)
 {
     // ── Application services ─────────────────────────────────────────────────────
@@ -555,7 +558,8 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
         "/play", httpContext, lifetime, ct, requestLogger, correlationId, remoteIp,
         async () =>
         {
-            var scrape = StrategyPlugins.Find(httpContext.RequestServices, "play");
+            var plugins = httpContext.RequestServices.GetRequiredService<IPluginHost>();
+            var scrape = plugins.Find(httpContext.RequestServices, "play");
             if (scrape is null)
             {
                 requestLogger.LogError("[{CorrelationId}] /play rejected from {RemoteIp}: play plugin not registered", correlationId, remoteIp);
@@ -682,9 +686,12 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     // (V2ChromeWaitGate.RunGatedAsync over RouteGuard), so a throw anywhere after the verified egress still closes the proxy (local-service #55).
     return await V2ChromeWaitGate.RunGatedAsync(
         V2ChromeWaitGate.OneResolve, httpContext, lifetime, ct, requestLogger, correlationId, remoteIp,
-        async () =>
+        async underGate =>
         {
-            var scrape = StrategyPlugins.Find(httpContext.RequestServices, "v2");
+            // The lookup and the request scope run before the one-resolve gate is taken (as before #55), so a missing plugin or a
+            // throwing Find / Begin never queues behind an in-flight resolve; the proxy is still closed by the guard around them.
+            var plugins = httpContext.RequestServices.GetRequiredService<IPluginHost>();
+            var scrape = plugins.Find(httpContext.RequestServices, "v2");
             if (scrape is null)
             {
                 requestLogger.LogError("[{CorrelationId}] /v2 rejected from {RemoteIp}: v2 plugin not registered", correlationId, remoteIp);
@@ -702,7 +709,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 PlayDns.PopFlag(popProxy),
                 connectionId ?? "(none)");
 
-            using var requestScope = StrategyPlugins.Begin(httpContext.RequestServices, "v2", dohTemplate, popProxy);
+            using var requestScope = plugins.Begin(httpContext.RequestServices, "v2", dohTemplate, popProxy);
             if (popProxy is not null)
             {
                 requestLogger.LogInformation(
@@ -713,6 +720,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     (int)PhonePathBudget.SegmentWait.TotalSeconds);
             }
 
+            return await underGate(async () =>
+            {
             httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
             httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()
                 ?.DisableBuffering();
@@ -754,6 +763,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     durationMs: null);
             }
             return Results.Empty;
+            });
         },
         async ex =>
         {

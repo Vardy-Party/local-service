@@ -222,7 +222,7 @@ public sealed class ShutdownAbortTests
     }
 
     /// <summary>The real host with a real VPN tunnel for <paramref name="connection"/>, answering the egress probes with <paramref name="probe"/>.</summary>
-    internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, ListLoggerProvider Log)> StartRealHostAsync(string connection, IVpnSelfTestProbe probe)
+    internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, ListLoggerProvider Log)> StartRealHostAsync(string connection, IVpnSelfTestProbe probe, IPluginHost? plugins = null)
     {
         var log = new ListLoggerProvider();
         var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
@@ -233,6 +233,12 @@ public sealed class ShutdownAbortTests
         {
             services.RemoveAll<IVpnSelfTestProbe>();
             services.AddSingleton<IVpnSelfTestProbe>(probe);
+            if (plugins is not null)
+            {
+                services.RemoveAll<IPluginHost>();
+                services.AddSingleton(plugins);
+            }
+
             var readiness = new BrowserReadiness();
             readiness.Set(BrowserState.Ready);
             services.RemoveAll<BrowserReadiness>();
