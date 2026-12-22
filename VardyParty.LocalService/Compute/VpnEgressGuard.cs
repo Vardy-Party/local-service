@@ -42,7 +42,9 @@ public sealed record VpnEgressCheck(
 /// Hybrid rule (local-service #41): when both networks are known the exit must not be on the host's own network and country.
 /// When the exit's ASN is unknown (the echo omitted it) but the host's is known, the exit is accepted because its public
 /// IP differs from the host's real IP, which is required before anything else; this is looser than comparing networks and is a
-/// deliberate decision. If the host's real IP cannot be determined, play is refused. When no ASN is known on either side the
+/// deliberate decision. The host's real IP is read on both IP families (the family the first echo answered in, then the other one,
+/// local-service #43), so an exit on the host's real address in either family is refused; a host with no address in the other family
+/// (or an unreadable one) adds nothing to compare, so an exit in that family is still accepted (the First Possum case). If the host's real IP cannot be determined, play is refused. When no ASN is known on either side the
 /// verdict is <c>egress-exit-network-unknown</c>.
 /// </para>
 /// <para>
@@ -63,6 +65,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     public static readonly TimeSpan VerifiedTtl = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan DirectTtl = TimeSpan.FromMinutes(30);
 
+    /// <summary>
+    /// How long "no address found in the other family" is trusted before it is read again. Short on purpose: a one-off timeout or 5xx
+    /// of the family probe must not switch the other-family comparison off for the whole <see cref="DirectTtl"/>.
+    /// </summary>
+    public static readonly TimeSpan OtherFamilyRetryTtl = TimeSpan.FromMinutes(2);
+
     /// <summary>Hard bound on reusing the last known direct egress after a failed re-read.</summary>
     public static readonly TimeSpan DirectMaxAge = DirectTtl + DirectTtl;
 
@@ -71,6 +79,8 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     private readonly SemaphoreSlim _gate = new(1, 1);
     private VpnSelfTestProbeResult? _direct;
     private DateTimeOffset _directAtUtc;
+    private VpnSelfTestProbeResult? _directOtherFamily;
+    private DateTimeOffset _directOtherAtUtc;
 
     /// <summary>The latest check (any connection), for status and diagnose views.</summary>
     public VpnEgressCheck? Last { get; private set; }
@@ -181,7 +191,8 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             _time.GetUtcNow(),
             direct.ReadAtUtc,
             direct.Stale,
-            providerRequired: mode == VpnEgressProbeMode.ProviderExitAssert);
+            providerRequired: mode == VpnEgressProbeMode.ProviderExitAssert,
+            directOtherFamily: direct.OtherFamily);
     }
 
     /// <summary>Forget a connection's proof (its tunnel went away or changed exit).</summary>
@@ -209,7 +220,8 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         DateTimeOffset now,
         DateTimeOffset? directReadAtUtc = null,
         bool directStale = false,
-        bool providerRequired = false)
+        bool providerRequired = false,
+        VpnSelfTestProbeResult? directOtherFamily = null)
     {
         var ip = generic.Ok ? generic.Ip : provider?.Ok == true ? provider.Ip : null;
         VpnEgressCheck Result(bool ok, string? error, string? reason = null) => new(
@@ -267,6 +279,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         if (SameIp(direct.Ip, ip) || (provider?.Ok == true && SameIp(direct.Ip, provider.Ip)))
         {
             return Result(false, "egress IP through the VPN equals this host's direct IP " + direct.Ip);
+        }
+
+        if (directOtherFamily is { Ok: true } other && (SameIp(other.Ip, ip) || (provider?.Ok == true && SameIp(other.Ip, provider.Ip))))
+        {
+            // A dual-stack host: the exit sits on the host's real address in the family the first echo did not answer in (#43).
+            return Result(false, "egress IP through the VPN equals this host's direct IP " + other.Ip);
         }
 
         if (!generic.Ok)
@@ -376,32 +394,64 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     }
 
     /// <summary>The host's direct egress used for a check, with when it was read and whether it is a reused value.</summary>
-    private sealed record DirectBaseline(VpnSelfTestProbeResult? Result, DateTimeOffset? ReadAtUtc, bool Stale);
+    private sealed record DirectBaseline(VpnSelfTestProbeResult? Result, DateTimeOffset? ReadAtUtc, bool Stale, VpnSelfTestProbeResult? OtherFamily = null);
+
+    /// <summary>
+    /// The host's real address in the IP family the first echo did NOT answer in, or null when the host has none there (or it could not
+    /// be read): a host with no route in that family has nothing to compare, which must not refuse an exit in that family.
+    /// </summary>
+    private async Task<VpnSelfTestProbeResult?> OtherFamilyAsync(VpnSelfTestProbeResult direct, CancellationToken cancellationToken)
+    {
+        if (!TryNormalize(direct.Ip, out var address))
+        {
+            return null;
+        }
+
+        var other = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+            ? System.Net.Sockets.AddressFamily.InterNetworkV6
+            : System.Net.Sockets.AddressFamily.InterNetwork;
+        var result = await probe.ProbeDirectAsync(other, cancellationToken).ConfigureAwait(false);
+        return result.Ok && TryNormalize(result.Ip, out var otherAddress) && otherAddress.AddressFamily == other ? result : null;
+    }
 
     private async Task<DirectBaseline> DirectAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
         if (_direct is { Ok: true } && now - _directAtUtc < DirectTtl)
         {
-            return new DirectBaseline(_direct, _directAtUtc, Stale: false);
+            if (_directOtherFamily is null && now - _directOtherAtUtc >= OtherFamilyRetryTtl)
+            {
+                // Nothing was found in the other family last time: look again sooner than the baseline expires, so a one-off failure
+                // is not trusted for the whole baseline TTL. Assigned only after the read completes (a cancelled read changes nothing).
+                var retried = await OtherFamilyAsync(_direct, cancellationToken).ConfigureAwait(false);
+                _directOtherFamily = retried;
+                _directOtherAtUtc = now;
+            }
+
+            return new DirectBaseline(_direct, _directAtUtc, Stale: false, _directOtherFamily);
         }
 
         var direct = await probe.ProbeAsync(null, VpnEgressProbeMode.Generic, cancellationToken).ConfigureAwait(false);
         if (direct.Ok)
         {
+            // The other family is read BEFORE anything is cached: if that read is cancelled or throws, no fresh baseline is left behind
+            // next to an old (or missing) other-family address, which would let an exit on the host's real other-family address pass.
+            var otherFamily = await OtherFamilyAsync(direct, cancellationToken).ConfigureAwait(false);
             _direct = direct;
             _directAtUtc = now;
+            _directOtherFamily = otherFamily;
+            _directOtherAtUtc = now;
             logger.LogInformation(
                 "Host direct egress (for VPN leak checks): {Ip} country={Country} asn={Asn} ({AsnOrg})",
                 direct.Ip,
                 direct.Country ?? "?",
                 direct.Asn ?? "?",
                 direct.AsnOrg ?? "?");
-            return new DirectBaseline(direct, now, Stale: false);
+            return new DirectBaseline(direct, now, Stale: false, _directOtherFamily);
         }
 
         logger.LogWarning("Host direct egress could not be read ({Error}); VPN leak check reuses the last known value for up to {Minutes} minutes", direct.Error, (int)DirectMaxAge.TotalMinutes);
         return _direct is { Ok: true } && now - _directAtUtc < DirectMaxAge
-            ? new DirectBaseline(_direct, _directAtUtc, Stale: true)
+            ? new DirectBaseline(_direct, _directAtUtc, Stale: true, _directOtherFamily)
             : new DirectBaseline(null, null, Stale: false);
     }
 }
