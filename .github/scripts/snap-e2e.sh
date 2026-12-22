@@ -24,7 +24,7 @@ main_pid() { systemctl show -p MainPID --value "$UNIT"; }
 
 ports() { sudo ss -ltnpH | grep "pid=$(main_pid)," | awk '{print $4}' | sed 's/.*://' | sort -un; }
 
-# Sets HTTP_PORT and (when there is one) HTTPS_PORT once /health answers.
+# Sets HTTP_PORT once /health answers. With "https" as the first argument, waits for the HTTPS listener (HTTPS_PORT) too.
 wait_for_health() {
   HTTP_PORT=""; HTTPS_PORT=""
   for _ in $(seq 1 90); do
@@ -32,10 +32,11 @@ wait_for_health() {
       if curl -fsS --max-time 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then HTTP_PORT=$port; fi
       if curl -fsSk --max-time 3 "https://127.0.0.1:$port/health" >/dev/null 2>&1; then HTTPS_PORT=$port; fi
     done
-    [[ -n "$HTTP_PORT" ]] && return 0
+    if [[ -n "$HTTP_PORT" && ( "${1:-}" != https || -n "$HTTPS_PORT" ) ]]; then return 0; fi
     sleep 2
   done
-  fail "the service did not answer /health"
+  for port in $(ports); do curl -vk --max-time 10 "https://127.0.0.1:$port/health" || true; done
+  fail "the service did not answer /health (${1:-http}; http=${HTTP_PORT:-none} https=${HTTPS_PORT:-none})"
 }
 
 fingerprint() {
@@ -44,9 +45,8 @@ fingerprint() {
 
 echo "=== install the root-running snap ==="
 sudo snap install --classic --dangerous "$OLD_SNAP"
-wait_for_health
+wait_for_health https
 [[ "$(ps -o uid= -p "$(main_pid)" | tr -d ' ')" == 0 ]] || fail "the old snap was expected to run as root"
-[[ -n "$HTTPS_PORT" ]] || fail "the old snap has no HTTPS listener"
 BEFORE="$(fingerprint)"
 echo "old TLS identity: $BEFORE"
 sudo find /root/snap/vardyparty-local-service /tmp/VardyParty.LocalService -name 'host-share*' -o -name '*.xml' 2>/dev/null || true
@@ -54,7 +54,7 @@ sudo find /root/snap/vardyparty-local-service /tmp/VardyParty.LocalService -name
 echo "=== upgrade ==="
 sudo snap install --classic --dangerous "$NEW_SNAP"
 sleep 5
-wait_for_health
+wait_for_health https
 SERVICE_UID="$(id -u vardyparty)" || fail "no vardyparty account"
 [[ "$SERVICE_UID" != 0 ]] || fail "vardyparty is root"
 [[ "$(ps -o uid= -p "$(main_pid)" | tr -d ' ')" == "$SERVICE_UID" ]] || fail "the daemon does not run as vardyparty"
