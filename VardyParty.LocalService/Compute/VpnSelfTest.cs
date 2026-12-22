@@ -51,6 +51,14 @@ public interface IVpnSelfTestProbe
         Uri? proxyUrl,
         VpnEgressProbeMode mode,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// This host's own public address as seen on ONE IP family (no proxy), so the guard can compare a VPN exit with the host on both
+    /// families of a dual-stack host (local-service #43). A host with no route in that family answers a not-Ok result. The default
+    /// answers not-Ok, so a probe that cannot force a family adds nothing to the comparison.
+    /// </summary>
+    Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken) =>
+        Task.FromResult(new VpnSelfTestProbeResult(false, false, null, null, null, null, "a family-specific direct probe is not supported by this probe"));
 }
 
 /// <summary>Outcome of the final egress hop only (HTTP through the proxy).</summary>
@@ -299,17 +307,50 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     /// </summary>
     public static readonly Uri ProviderExitAssertUri = new("https://am.i.mullvad.net/json");
 
-    public async Task<VpnSelfTestProbeResult> ProbeAsync(
+    public Task<VpnSelfTestProbeResult> ProbeAsync(
         Uri? proxyUrl,
         VpnEgressProbeMode mode,
+        CancellationToken cancellationToken) =>
+        ProbeCoreAsync(proxyUrl, mode, family: null, cancellationToken);
+
+    public Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken) =>
+        ProbeCoreAsync(null, VpnEgressProbeMode.Generic, family, cancellationToken);
+
+    /// <summary>One direct connection that dials only addresses of <paramref name="family"/> (TLS and the Host header stay those of the echo host).</summary>
+    private static SocketsHttpHandler FamilyHandler(System.Net.Sockets.AddressFamily family) => new()
+    {
+        UseProxy = false,
+        ConnectCallback = async (context, token) =>
+        {
+            var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, family, token).ConfigureAwait(false);
+            var socket = new System.Net.Sockets.Socket(family, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(addresses, context.DnsEndPoint.Port, token).ConfigureAwait(false);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+    };
+
+    private async Task<VpnSelfTestProbeResult> ProbeCoreAsync(
+        Uri? proxyUrl,
+        VpnEgressProbeMode mode,
+        System.Net.Sockets.AddressFamily? family,
         CancellationToken cancellationToken)
     {
         var probeUri = ResolveProbeUri(mode);
-        using var handler = new HttpClientHandler
-        {
-            UseProxy = proxyUrl is not null,
-            Proxy = proxyUrl is null ? null : new WebProxy(proxyUrl)
-        };
+        using HttpMessageHandler handler = family is { } forced
+            ? FamilyHandler(forced)
+            : new HttpClientHandler
+            {
+                UseProxy = proxyUrl is not null,
+                Proxy = proxyUrl is null ? null : new WebProxy(proxyUrl)
+            };
         using var client = new HttpClient(handler)
         {
             Timeout = TimeSpan.FromSeconds(20)
