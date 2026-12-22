@@ -9,6 +9,9 @@ namespace VardyParty.LocalService.Compute;
 /// </summary>
 internal static class VpnEgressStep
 {
+    /// <summary>Who is asking, for the log lines and the cancellation answer.</summary>
+    internal readonly record struct Request(string Route, string CorrelationId, string RemoteIp);
+
     /// <summary>
     /// Null when there is no VPN proxy or the egress was verified (the caller carries on and still owns the proxy); otherwise the
     /// response to return, with the proxy already disposed. A failure that is not a stop or a client abort is rethrown after the
@@ -21,9 +24,7 @@ internal static class VpnEgressStep
         IHostApplicationLifetime lifetime,
         CancellationToken cancellationToken,
         ILogger logger,
-        string route,
-        string correlationId,
-        string remoteIp)
+        Request request)
     {
         if (proxy is null)
         {
@@ -37,8 +38,9 @@ internal static class VpnEgressStep
         }
         catch (Exception ex)
         {
-            await proxy.DisposeAsync().ConfigureAwait(false);
-            if (RequestCancellation.End(ex, http, lifetime, cancellationToken, logger, route, correlationId, remoteIp) is { } ended)
+            // A failing dispose must not mask the cancellation (or the failure) that is being answered.
+            await DisposeQuietlyAsync(proxy, logger, request).ConfigureAwait(false);
+            if (RequestCancellation.End(ex, http, lifetime, cancellationToken, logger, request.Route, request.CorrelationId, request.RemoteIp) is { } ended)
             {
                 return ended;
             }
@@ -55,8 +57,20 @@ internal static class VpnEgressStep
         return Refusal(check);
     }
 
+    private static async Task DisposeQuietlyAsync(IAsyncDisposable proxy, ILogger logger, Request request)
+    {
+        try
+        {
+            await proxy.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception disposeFailure)
+        {
+            logger.LogWarning(disposeFailure, "[{CorrelationId}] {Route} for {RemoteIp}: disposing the VPN proxy failed", request.CorrelationId, request.Route, request.RemoteIp);
+        }
+    }
+
     /// <summary>The 503 a refused egress answers, shared so /play and /v2 cannot drift.</summary>
-    internal static IResult Refusal(VpnEgressCheck check) =>
+    private static IResult Refusal(VpnEgressCheck check) =>
         Results.Json(new { error = "vpn egress not verified", reason = check.Reason, detail = check.Error },
             statusCode: StatusCodes.Status503ServiceUnavailable);
 }

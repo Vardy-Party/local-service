@@ -27,13 +27,14 @@ public sealed class VpnEgressStepTests
     {
         private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Disposals;
+        public bool ThrowOnDispose;
         public Task Disposed => _disposed.Task;
 
         public ValueTask DisposeAsync()
         {
             Interlocked.Increment(ref Disposals);
             _disposed.TrySetResult();
-            return ValueTask.CompletedTask;
+            return ThrowOnDispose ? throw new IOException("proxy dispose failed") : ValueTask.CompletedTask;
         }
     }
 
@@ -50,7 +51,7 @@ public sealed class VpnEgressStepTests
         new(verified, "198.51.100.7", null, null, null, null, null, null, null, null, error, DateTimeOffset.UnixEpoch, Reason: reason);
 
     private static Task<IResult?> RunAsync(FakeProxy? proxy, Func<Task<VpnEgressCheck>> verify, FakeLifetime lifetime, CancellationToken ct) =>
-        VpnEgressStep.VerifyOrEndAsync(proxy, verify, new DefaultHttpContext(), lifetime, ct, new ListLoggerProvider().CreateLogger("t"), "/play", "c1", "203.0.113.9");
+        VpnEgressStep.VerifyOrEndAsync(proxy, verify, new DefaultHttpContext(), lifetime, ct, new ListLoggerProvider().CreateLogger("t"), new VpnEgressStep.Request("/play", "c1", "203.0.113.9"));
 
     // Unit
     [Fact]
@@ -127,6 +128,25 @@ public sealed class VpnEgressStepTests
     }
 
     [Fact]
+    public async Task ADisposeThatThrows_DoesNotMaskTheClientAbortAnswer_AndIsLoggedAsAWarning()
+    {
+        // Arrange
+        var proxy = new FakeProxy { ThrowOnDispose = true };
+        var log = new ListLoggerProvider();
+        using var requestAborted = new CancellationTokenSource();
+
+        // Act
+        var result = await VpnEgressStep.VerifyOrEndAsync(
+            proxy, () => { requestAborted.Cancel(); throw new OperationCanceledException(requestAborted.Token); }, new DefaultHttpContext(), new FakeLifetime(),
+            requestAborted.Token, log.CreateLogger("t"), new VpnEgressStep.Request("/play", "c1", "203.0.113.9"));
+
+        // Assert
+        Assert.Equal(RequestCancellation.ClientClosedStatus, (result as IStatusCodeHttpResult)?.StatusCode);
+        Assert.Equal(1, proxy.Disposals);
+        Assert.Contains(log.Snapshot(), l => l.Level == LogLevel.Warning && l.Error is IOException);
+    }
+
+    [Fact]
     public async Task CheckThatFailsForAnotherReason_IsRethrown_AfterTheProxyIsDisposedOnce()
     {
         // Arrange
@@ -183,7 +203,7 @@ public sealed class VpnEgressStepTests
                 {
                     if (await VpnEgressStep.VerifyOrEndAsync(
                             state.Proxy, async () => { state.Entered.TrySetResult(); return await verify(ct); },
-                            http, lifetime, ct, logger, route, "c1", "203.0.113.9") is { } ended)
+                            http, lifetime, ct, logger, new VpnEgressStep.Request(route, "c1", "203.0.113.9")) is { } ended)
                     {
                         return ended;
                     }
@@ -271,6 +291,7 @@ public sealed class VpnEgressStepTests
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Equal("service stopping", body.RootElement.GetProperty("error").GetString());
+        Assert.Equal("application/json; charset=utf-8", response.Content.Headers.ContentType?.ToString());
         Assert.Equal(1, state.Proxy.Disposals);
         Assert.Equal(0, state.RouteContinued);
         var lines = log.Snapshot();
@@ -319,17 +340,6 @@ public sealed class VpnEgressStepTests
         }
     }
 
-    private static async Task WaitUntilProxyIsClosedAsync(Uri proxyUrl)
-    {
-        // The client is gone, so there is no response to wait for: poll the closed port against a deadline.
-        var deadline = DateTime.UtcNow.AddSeconds(15);
-        while (!await ProxyIsClosedAsync(proxyUrl))
-        {
-            Assert.True(DateTime.UtcNow < deadline, "the VPN proxy of an aborted request was never disposed");
-            await Task.Delay(20);
-        }
-    }
-
     [Theory]
     [InlineData("/play/https%3A%2F%2Fexample.test%2Fpage", "GET")]
     [InlineData("/v2", "POST")]
@@ -350,10 +360,16 @@ public sealed class VpnEgressStepTests
         // Act
         await cancel.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inFlight);
-        await WaitUntilProxyIsClosedAsync(probe.ProxyUrl!);
+        // The client is gone, so there is no response to wait for: the proxy is disposed before RequestCancellation.End logs
+        // "client went away", so that Debug line is the completion signal; the port is checked once after it.
+        var route = path.StartsWith("/play", StringComparison.Ordinal) ? "/play" : "/v2";
+        await log.WaitForLineAsync(l => l.Level == LogLevel.Debug && l.Message.Contains(route + " for ", StringComparison.Ordinal)
+            && l.Message.Contains("client went away", StringComparison.Ordinal)).WaitAsync(TimeSpan.FromSeconds(15));
+        var closedAfterEnd = await ProxyIsClosedAsync(probe.ProxyUrl!);
 
         // Assert
         Assert.True(openWhileChecking);
+        Assert.True(closedAfterEnd);
         var lines = log.Snapshot();
         Assert.DoesNotContain(lines, l => l.Level >= LogLevel.Error);
         Assert.DoesNotContain(lines, l => l.Message.Contains("service is stopping", StringComparison.Ordinal));
@@ -366,7 +382,7 @@ public sealed class VpnEgressStepTests
     {
         // Arrange
         var connection = "viewer-stop-proxy-" + Guid.NewGuid().ToString("N");
-        var (factory, client, socket, probe, _) = await ShutdownAbortTests.StartRealHostAsync(connection);
+        var (factory, client, socket, probe, log) = await ShutdownAbortTests.StartRealHostAsync(connection);
         await using var _ = factory;
         using var __ = socket;
         using var content = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
@@ -381,5 +397,10 @@ public sealed class VpnEgressStepTests
         // Assert
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.True(await ProxyIsClosedAsync(probe.ProxyUrl!));
+        // The answer comes from RequestCancellation.End (it names the route and the caller), not from ShutdownAbortMiddleware (which names the method and path).
+        var route = path.StartsWith("/play", StringComparison.Ordinal) ? "/play" : "/v2";
+        var stopWarnings = log.Snapshot().Where(l => l.Level == LogLevel.Warning && l.Message.Contains("service is stopping", StringComparison.Ordinal)).Select(l => l.Message).ToList();
+        Assert.Single(stopWarnings, m => m.Contains("] " + route + " for ", StringComparison.Ordinal));
+        Assert.DoesNotContain(stopWarnings, m => m.StartsWith(method + " " + route, StringComparison.Ordinal));
     }
 }

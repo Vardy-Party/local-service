@@ -538,7 +538,7 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
     // The proxy is disposed on every way out of the check (refused, stop, client abort), shared with /v2 (VpnEgressStep).
     if (await VpnEgressStep.VerifyOrEndAsync(
             vpnProxy, () => VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy!, connectionId!, ct),
-            httpContext, lifetime, ct, requestLogger, "/play", correlationId, remoteIp) is { } egressEnded)
+            httpContext, lifetime, ct, requestLogger, new VpnEgressStep.Request("/play", correlationId, remoteIp)) is { } egressEnded)
     {
         return egressEnded;
     }
@@ -674,7 +674,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     dohTemplate = PlayDns.SuppressWhenPopProxy(dohTemplate, popProxy);
     if (await VpnEgressStep.VerifyOrEndAsync(
             vpnProxy, () => VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy!, connectionId!, ct),
-            httpContext, lifetime, ct, requestLogger, "/v2", correlationId, remoteIp) is { } egressEnded)
+            httpContext, lifetime, ct, requestLogger, new VpnEgressStep.Request("/v2", correlationId, remoteIp)) is { } egressEnded)
     {
         return egressEnded;
     }

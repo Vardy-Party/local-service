@@ -28,6 +28,24 @@ public sealed class ListLoggerProvider : ILoggerProvider
     {
     }
 
+    private readonly List<(Func<LogLine, bool> Match, TaskCompletionSource Done)> _waiters = [];
+
+    /// <summary>Completes when a line matching <paramref name="match"/> has been logged (already or later); no polling.</summary>
+    public Task WaitForLineAsync(Func<LogLine, bool> match)
+    {
+        lock (Lines)
+        {
+            if (Lines.Any(match))
+            {
+                return Task.CompletedTask;
+            }
+
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiters.Add((match, done));
+            return done.Task;
+        }
+    }
+
     public List<LogLine> Snapshot()
     {
         lock (Lines)

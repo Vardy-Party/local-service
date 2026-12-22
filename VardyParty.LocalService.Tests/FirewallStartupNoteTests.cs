@@ -226,5 +226,8 @@ public sealed class FirewallStartupNoteTests
         {
             await Task.Delay(50);
         }
+
+        // A timeout used to fall through to the assertions below, which then failed with a misleading message.
+        Assert.True(condition(), "timed out after 15 s waiting for the discovery startup line");
     }
 }

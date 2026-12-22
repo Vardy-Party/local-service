@@ -99,6 +99,7 @@ public sealed class ShutdownAbortTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal("service stopping", body.RootElement.GetProperty("error").GetString());
+        Assert.Equal("application/json; charset=utf-8", response.Content.Headers.ContentType?.ToString());
         var lines = log.Snapshot();
         var warning = Assert.Single(lines, l => l.Message.Contains("service is stopping", StringComparison.Ordinal));
         Assert.Equal(LogLevel.Warning, warning.Level);
@@ -217,7 +218,11 @@ public sealed class ShutdownAbortTests
     {
         var probe = new HangingProbe();
         var log = new ListLoggerProvider();
-        var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
+        {
+            // Debug lines too: the client-abort answer is a Debug line, which tests wait on instead of polling.
+            builder.ConfigureLogging(logging => logging.SetMinimumLevel(LogLevel.Debug).AddFilter(null, LogLevel.Debug));
+            builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IVpnSelfTestProbe>();
             services.AddSingleton<IVpnSelfTestProbe>(probe);
@@ -228,7 +233,8 @@ public sealed class ShutdownAbortTests
             // Only the capturing provider: the Windows event log provider is disposed with the host and throws on a late line.
             services.RemoveAll<ILoggerProvider>();
             services.AddSingleton<ILoggerProvider>(log);
-        }));
+        });
+        });
         var client = factory.CreateClient();
         using var put = await client.PutAsJsonAsync("/vpn/profile", new { conf = SampleConf() });
         Assert.Equal(HttpStatusCode.OK, put.StatusCode);
@@ -286,6 +292,7 @@ public sealed class ShutdownAbortTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal("service stopping", body.RootElement.GetProperty("error").GetString());
+        Assert.Equal("application/json; charset=utf-8", response.Content.Headers.ContentType?.ToString());
         var lines = log.Snapshot();
         Assert.Contains(lines, l => l.Level == LogLevel.Warning && l.Message.Contains("service is stopping", StringComparison.Ordinal));
         Assert.DoesNotContain(lines, l => l.Level >= LogLevel.Error && l.Message.Contains("failed", StringComparison.OrdinalIgnoreCase));

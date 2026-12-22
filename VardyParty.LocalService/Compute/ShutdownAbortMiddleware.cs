@@ -34,10 +34,8 @@ public sealed class ShutdownAbortMiddleware(RequestDelegate next, IHostApplicati
             }
             else
             {
-                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                // Written by hand: no service lookup, because the container may already be going away.
-                context.Response.ContentType = "application/json";
-                await context.Response.WriteAsync("{\"error\":\"service stopping\"}", CancellationToken.None).ConfigureAwait(false);
+                // Written by hand (shared with RequestCancellation): no service lookup, because the container may already be going away.
+                await RequestCancellation.WriteServiceStoppingAsync(context.Response).ConfigureAwait(false);
             }
         }
     }

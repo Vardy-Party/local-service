@@ -24,17 +24,22 @@ internal static class RequestCancellation
     /// </summary>
     private sealed class ServiceStoppingResult : IResult, IStatusCodeHttpResult
     {
-        private static readonly byte[] Body = "{\"error\":\"service stopping\"}"u8.ToArray();
-
         public int? StatusCode => StatusCodes.Status503ServiceUnavailable;
 
-        public Task ExecuteAsync(HttpContext httpContext)
-        {
-            httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-            httpContext.Response.ContentType = "application/json";
-            return httpContext.Response.Body.WriteAsync(Body, CancellationToken.None).AsTask();
-        }
+        public Task ExecuteAsync(HttpContext httpContext) => WriteServiceStoppingAsync(httpContext.Response);
     }
+
+    /// <summary>The one 503 body and content type of a stop, written without any service lookup; shared with <see cref="ShutdownAbortMiddleware"/>.</summary>
+    internal static Task WriteServiceStoppingAsync(HttpResponse response)
+    {
+        response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        response.ContentType = ServiceStoppingContentType;
+        return response.Body.WriteAsync(ServiceStoppingBody, CancellationToken.None).AsTask();
+    }
+
+    internal const string ServiceStoppingContentType = "application/json; charset=utf-8";
+
+    private static readonly byte[] ServiceStoppingBody = "{\"error\":\"service stopping\"}"u8.ToArray();
 
     /// <summary>The stop is checked first: on a stop the request token trips too, and the stop is the answer.</summary>
     internal static Kind Classify(Exception exception, bool serviceStopping, bool clientAborted) =>
