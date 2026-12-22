@@ -23,7 +23,7 @@ namespace VardyParty.LocalService.Tests;
 /// </summary>
 public sealed class VpnEgressStepTests
 {
-    private sealed class FakeProxy : IAsyncDisposable
+    internal sealed class FakeProxy : IAsyncDisposable
     {
         private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Disposals;
@@ -38,7 +38,7 @@ public sealed class VpnEgressStepTests
         }
     }
 
-    private sealed class FakeLifetime : IHostApplicationLifetime
+    internal sealed class FakeLifetime : IHostApplicationLifetime
     {
         private readonly CancellationTokenSource _stopping = new();
         public CancellationToken ApplicationStarted => CancellationToken.None;
