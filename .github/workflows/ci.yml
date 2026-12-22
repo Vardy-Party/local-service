@@ -338,6 +338,10 @@ jobs:
             # Placeholder identity provider: the host refuses to start without one; no token is ever issued here.
             jq '.Auth0.Domain = "idp.example.invalid" | .Auth0.Audience = "https://api.example.invalid"' snap/local-service/appsettings.json > appsettings.ci.json
             mv appsettings.ci.json snap/local-service/appsettings.json
+            # What the public release (M3U8-resolver) does before packing.
+            stat -c '%a %n' snap/local-service/.playwright/node/*/node
+            chmod +x snap/local-service/VardyParty.LocalService
+            find snap/local-service -type f \( -name 'playwright.sh' -o -path '*/.playwright/node/*/node' \) -exec chmod +x {} +
             (cd snap && sudo snapcraft pack --destructive-mode -o "$root/snaps/$([ "$source" = old ] && echo old || echo new).snap")
           done
 
