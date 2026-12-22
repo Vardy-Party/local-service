@@ -535,12 +535,12 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
     }
 
     PopConnectProxy? vpnProxy = playback.Proxy;
-    if (vpnProxy is not null
-        && await VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy, connectionId!, ct) is { Verified: false } refusedEgress)
+    // The proxy is disposed on every way out of the check (refused, stop, client abort), shared with /v2 (VpnEgressStep).
+    if (await VpnEgressStep.VerifyOrEndAsync(
+            vpnProxy, () => VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy!, connectionId!, ct),
+            httpContext, lifetime, ct, requestLogger, new VpnEgressStep.Request("/play", correlationId, remoteIp)) is { } egressEnded)
     {
-        await vpnProxy.DisposeAsync();
-        return Results.Json(new { error = "vpn egress not verified", reason = refusedEgress.Reason, detail = refusedEgress.Error },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+        return egressEnded;
     }
 
     if (vpnProxy is not null)
@@ -672,12 +672,11 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     }
 
     dohTemplate = PlayDns.SuppressWhenPopProxy(dohTemplate, popProxy);
-    if (vpnProxy is not null
-        && await VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy, connectionId!, ct) is { Verified: false } refusedEgress)
+    if (await VpnEgressStep.VerifyOrEndAsync(
+            vpnProxy, () => VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy!, connectionId!, ct),
+            httpContext, lifetime, ct, requestLogger, new VpnEgressStep.Request("/v2", correlationId, remoteIp)) is { } egressEnded)
     {
-        await vpnProxy.DisposeAsync();
-        return Results.Json(new { error = "vpn egress not verified", reason = refusedEgress.Reason, detail = refusedEgress.Error },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+        return egressEnded;
     }
 
     if (vpnProxy is not null)
