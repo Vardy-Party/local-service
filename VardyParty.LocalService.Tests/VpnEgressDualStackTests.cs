@@ -59,6 +59,7 @@ public sealed class VpnEgressDualStackTests
         // Assert
         Assert.False(check.Verified);
         Assert.Contains("direct IP", check.Error, StringComparison.Ordinal);
+        Assert.Equal(VpnEgressGuard.SameAddressReason, check.Reason);
         Assert.Equal(primary, check.DirectIp);
     }
 
@@ -457,6 +458,7 @@ public sealed class VpnEgressDualStackTests
         Assert.False(egressOk);
         Assert.NotEqual(HttpStatusCode.OK, status);
         Assert.Contains(HostV6Ip, detail, StringComparison.Ordinal);
+        Assert.StartsWith(VpnEgressGuard.SameAddressReason + ": ", detail, StringComparison.Ordinal);
     }
 
     [Fact]

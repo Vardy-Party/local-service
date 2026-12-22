@@ -30,10 +30,10 @@ public sealed record VpnEgressCheck(
 /// <para>
 /// Fail-closed policy: a session is verified only when every comparison ran and passed. Three
 /// outcomes refuse play (<see cref="VpnEgressCheck.Verified"/> is false, and /play and /v2 return 503):
-/// a provider that says the IP is not a VPN exit; <c>egress-unverified</c> when no IP echo came back
+/// a provider that says the IP is not a VPN exit (<c>egress-not-a-provider-exit</c>); <c>egress-unverified</c> when no IP echo came back
 /// through the proxy; <c>egress-baseline-unavailable</c> when this host's direct egress is unknown
-/// (never read, or the last good value is older than <see cref="DirectMaxAge"/>). A same IP or same
-/// country and network as the host also refuses play. <c>egress-network-unknown</c> refuses play when
+/// (never read, or the last good value is older than <see cref="DirectMaxAge"/>). A same IP (<c>egress-same-address</c>) or same
+/// country and network (<c>egress-same-network</c>) as the host also refuses play. <c>egress-network-unknown</c> refuses play when
 /// the host's own ASN is unknown, or the generic echo failed and only the provider echo came back (provider-only path).
 /// <c>egress-provider-unavailable</c> refuses play when the provider exit assertion was required and did not succeed,
 /// even if the generic echo passed.
@@ -61,6 +61,15 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     /// <summary>No source could say which network the VPN exit address belongs to (the echo had no ASN and the second lookup gave none).</summary>
     public const string ExitNetworkUnknownReason = "egress-exit-network-unknown";
     public const string ProviderUnavailableReason = "egress-provider-unavailable";
+
+    /// <summary>The exit's public address is this host's own real address.</summary>
+    public const string SameAddressReason = "egress-same-address";
+
+    /// <summary>The exit is in this host's own country and network.</summary>
+    public const string SameNetworkReason = "egress-same-network";
+
+    /// <summary>The provider says the address is not one of its VPN exits.</summary>
+    public const string NotProviderExitReason = "egress-not-a-provider-exit";
 
     public static readonly TimeSpan VerifiedTtl = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan DirectTtl = TimeSpan.FromMinutes(30);
@@ -247,7 +256,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         if (provider is { Ok: false, ViaVpn: true, Ip: not null })
         {
             // The provider says this IP is not one of its exits.
-            return Result(false, provider.Error ?? "egress IP is not a VPN exit");
+            return Result(false, provider.Error ?? "egress IP is not a VPN exit", NotProviderExitReason);
         }
 
         if (string.IsNullOrWhiteSpace(ip))
@@ -278,13 +287,13 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
         if (SameIp(direct.Ip, ip) || (provider?.Ok == true && SameIp(direct.Ip, provider.Ip)))
         {
-            return Result(false, "egress IP through the VPN equals this host's direct IP " + direct.Ip);
+            return Result(false, "egress IP through the VPN equals this host's direct IP " + direct.Ip, SameAddressReason);
         }
 
         if (directOtherFamily is { Ok: true } other && (SameIp(other.Ip, ip) || (provider?.Ok == true && SameIp(other.Ip, provider.Ip))))
         {
             // A dual-stack host: the exit sits on the host's real address in the family the first echo did not answer in (#43).
-            return Result(false, "egress IP through the VPN equals this host's direct IP " + other.Ip);
+            return Result(false, "egress IP through the VPN equals this host's direct IP " + other.Ip, SameAddressReason);
         }
 
         if (!generic.Ok)
@@ -298,7 +307,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             && string.Equals(direct.Asn, generic.Asn, StringComparison.OrdinalIgnoreCase)
             && SameCountry(direct, generic))
         {
-            return Result(false, "egress through the VPN is in this host's own country and network (" + direct.Country + ", " + direct.Asn + ")");
+            return Result(false, "egress through the VPN is in this host's own country and network (" + direct.Country + ", " + direct.Asn + ")", SameNetworkReason);
         }
 
         if (string.IsNullOrWhiteSpace(generic.Asn) && string.IsNullOrWhiteSpace(direct.Asn))
