@@ -65,6 +65,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     public static readonly TimeSpan VerifiedTtl = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan DirectTtl = TimeSpan.FromMinutes(30);
 
+    /// <summary>
+    /// How long "no address found in the other family" is trusted before it is read again. Short on purpose: a one-off timeout or 5xx
+    /// of the family probe must not switch the other-family comparison off for the whole <see cref="DirectTtl"/>.
+    /// </summary>
+    public static readonly TimeSpan OtherFamilyRetryTtl = TimeSpan.FromMinutes(2);
+
     /// <summary>Hard bound on reusing the last known direct egress after a failed re-read.</summary>
     public static readonly TimeSpan DirectMaxAge = DirectTtl + DirectTtl;
 
@@ -74,6 +80,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     private VpnSelfTestProbeResult? _direct;
     private DateTimeOffset _directAtUtc;
     private VpnSelfTestProbeResult? _directOtherFamily;
+    private DateTimeOffset _directOtherAtUtc;
 
     /// <summary>The latest check (any connection), for status and diagnose views.</summary>
     public VpnEgressCheck? Last { get; private set; }
@@ -411,15 +418,28 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     {
         if (_direct is { Ok: true } && now - _directAtUtc < DirectTtl)
         {
+            if (_directOtherFamily is null && now - _directOtherAtUtc >= OtherFamilyRetryTtl)
+            {
+                // Nothing was found in the other family last time: look again sooner than the baseline expires, so a one-off failure
+                // is not trusted for the whole baseline TTL. Assigned only after the read completes (a cancelled read changes nothing).
+                var retried = await OtherFamilyAsync(_direct, cancellationToken).ConfigureAwait(false);
+                _directOtherFamily = retried;
+                _directOtherAtUtc = now;
+            }
+
             return new DirectBaseline(_direct, _directAtUtc, Stale: false, _directOtherFamily);
         }
 
         var direct = await probe.ProbeAsync(null, VpnEgressProbeMode.Generic, cancellationToken).ConfigureAwait(false);
         if (direct.Ok)
         {
+            // The other family is read BEFORE anything is cached: if that read is cancelled or throws, no fresh baseline is left behind
+            // next to an old (or missing) other-family address, which would let an exit on the host's real other-family address pass.
+            var otherFamily = await OtherFamilyAsync(direct, cancellationToken).ConfigureAwait(false);
             _direct = direct;
             _directAtUtc = now;
-            _directOtherFamily = await OtherFamilyAsync(direct, cancellationToken).ConfigureAwait(false);
+            _directOtherFamily = otherFamily;
+            _directOtherAtUtc = now;
             logger.LogInformation(
                 "Host direct egress (for VPN leak checks): {Ip} country={Country} asn={Asn} ({AsnOrg})",
                 direct.Ip,

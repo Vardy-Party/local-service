@@ -316,10 +316,15 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     public Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken) =>
         ProbeCoreAsync(null, VpnEgressProbeMode.Generic, family, cancellationToken);
 
+    internal static readonly TimeSpan FamilyProbeConnectTimeout = TimeSpan.FromSeconds(4);
+    internal static readonly TimeSpan FamilyProbeTimeout = TimeSpan.FromSeconds(8);
+
     /// <summary>One direct connection that dials only addresses of <paramref name="family"/> (TLS and the Host header stay those of the echo host).</summary>
     private static SocketsHttpHandler FamilyHandler(System.Net.Sockets.AddressFamily family) => new()
     {
         UseProxy = false,
+        // A black-holed route in one family must not hold the guard's gate for the 20 s a proxied probe may take.
+        ConnectTimeout = FamilyProbeConnectTimeout,
         ConnectCallback = async (context, token) =>
         {
             var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, family, token).ConfigureAwait(false);
@@ -353,7 +358,7 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
             };
         using var client = new HttpClient(handler)
         {
-            Timeout = TimeSpan.FromSeconds(20)
+            Timeout = family is null ? TimeSpan.FromSeconds(20) : FamilyProbeTimeout
         };
 
         string body;
@@ -382,8 +387,8 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
         catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             var detail = ex is TaskCanceledException && !cancellationToken.IsCancellationRequested
-                ? "probe timed out reaching " + probeUri.Host + " through the VPN proxy"
-                : "probe request to " + probeUri.Host + " failed through the VPN proxy";
+                ? "probe timed out reaching " + probeUri.Host + Via(family)
+                : "probe request to " + probeUri.Host + " failed" + Via(family);
             return new VpnSelfTestProbeResult(
                 false,
                 proxyUrl is not null,
@@ -501,6 +506,14 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 "probe from " + probeUri.Host + " returned invalid json");
         }
     }
+
+    /// <summary>Where the probe went: through the VPN proxy, or (a forced-family probe) direct on that family.</summary>
+    private static string Via(System.Net.Sockets.AddressFamily? family) => family switch
+    {
+        null => " through the VPN proxy",
+        System.Net.Sockets.AddressFamily.InterNetworkV6 => " directly over IPv6",
+        _ => " directly over IPv4",
+    };
 
     private Uri ResolveProbeUri(VpnEgressProbeMode mode)
     {

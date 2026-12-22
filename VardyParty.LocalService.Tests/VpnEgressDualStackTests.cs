@@ -113,6 +113,15 @@ public sealed class VpnEgressDualStackTests
         public List<AddressFamily> FamilyAsks { get; } = [];
         public int DirectReads { get; private set; }
 
+        /// <summary>What the direct (no proxy) read answers; settable so a test can make a later baseline re-read fail.</summary>
+        public VpnSelfTestProbeResult Primary { get; set; } = primary;
+
+        /// <summary>What the IPv6 family read answers; settable so a test can change the host's other-family address.</summary>
+        public VpnSelfTestProbeResult? V6 { get; set; } = v6;
+
+        /// <summary>When set, the next family read throws it (once).</summary>
+        public Exception? FailNextFamilyAsk { get; set; }
+
         public Task<VpnSelfTestProbeResult> ProbeAsync(Uri? proxyUrl, VpnEgressProbeMode mode, CancellationToken cancellationToken)
         {
             if (proxyUrl is null)
@@ -120,13 +129,19 @@ public sealed class VpnEgressDualStackTests
                 DirectReads++;
             }
 
-            return Task.FromResult(proxyUrl is null ? primary : exit);
+            return Task.FromResult(proxyUrl is null ? Primary : exit);
         }
 
         public Task<VpnSelfTestProbeResult> ProbeDirectAsync(AddressFamily family, CancellationToken cancellationToken)
         {
             FamilyAsks.Add(family);
-            return Task.FromResult((family == AddressFamily.InterNetwork ? v4 : v6) ?? NoRoute());
+            if (FailNextFamilyAsk is { } failure)
+            {
+                FailNextFamilyAsk = null;
+                throw failure;
+            }
+
+            return Task.FromResult((family == AddressFamily.InterNetwork ? v4 : V6) ?? NoRoute());
         }
     }
 
@@ -224,6 +239,88 @@ public sealed class VpnEgressDualStackTests
         Assert.Equal(2, probe.FamilyAsks.Count);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnOtherFamilyReadThatIsCancelledOrThrows_LeavesNoFreshBaselineBehind_SoTheNextCheckStillRefusesTheHostsOtherAddress(bool cancelled)
+    {
+        // Arrange — the first check's other-family read fails; the host really is on the exit's IPv6 address
+        var probe = new FamilyProbe(Host(HostV4Ip), ExitWithoutAsn(HostV6Ip), v6: Host(HostV6Ip))
+        {
+            FailNextFamilyAsk = cancelled ? new OperationCanceledException() : new InvalidOperationException("echo host blew up")
+        };
+        var guard = GuardFor(probe);
+
+        // Act
+        var firstFailed = await Record.ExceptionAsync(() => guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None));
+        var second = await guard.VerifyAsync("conn-2", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(firstFailed);
+        Assert.False(second.Verified);
+        Assert.Contains(HostV6Ip, second.Error, StringComparison.Ordinal);
+        Assert.Equal(2, probe.DirectReads);
+    }
+
+    [Fact]
+    public async Task WhenTheBaselineCannotBeReReadAndTheStaleOneIsReused_ItStillCarriesTheCachedOtherFamilyAddress()
+    {
+        // Arrange
+        var probe = new FamilyProbe(Host(HostV4Ip), ExitWithoutAsn(HostV6Ip), v6: Host(HostV6Ip));
+        var clock = new ManualClock(Now);
+        var guard = GuardFor(probe, clock);
+        await guard.VerifyAsync("conn-0", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        probe.Primary = NoRoute("host echo is down");
+        clock.Now = Now + VpnEgressGuard.DirectTtl + TimeSpan.FromMinutes(1);
+
+        // Act
+        var check = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.False(check.Verified);
+        Assert.True(check.DirectStale);
+        Assert.Contains(HostV6Ip, check.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnOtherFamilyReadThatFoundNothing_IsReadAgainAfterTheShortRetryTtl_NotOnEveryCheck_AndNotOnlyWhenTheBaselineExpires()
+    {
+        // Arrange — the first read of the host's IPv6 address fails (a one-off); later the host answers it, and the exit sits on it
+        var probe = new FamilyProbe(Host(HostV4Ip), ExitWithoutAsn(HostV6Ip));
+        var clock = new ManualClock(Now);
+        var guard = GuardFor(probe, clock);
+
+        // Act
+        var first = await guard.EvaluateAsync(Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        clock.Now = Now + VpnEgressGuard.OtherFamilyRetryTtl - TimeSpan.FromSeconds(1);
+        await guard.EvaluateAsync(Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        var asksBeforeRetryTtl = probe.FamilyAsks.Count;
+        probe.V6 = Host(HostV6Ip);
+        clock.Now = Now + VpnEgressGuard.OtherFamilyRetryTtl + TimeSpan.FromSeconds(1);
+        var afterRetryTtl = await guard.EvaluateAsync(Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.True(first.Verified); // nothing known yet: the documented fail-open for this window
+        Assert.Equal(1, asksBeforeRetryTtl);
+        Assert.Equal(2, probe.FamilyAsks.Count);
+        Assert.Equal(1, probe.DirectReads);
+        Assert.False(afterRetryTtl.Verified);
+    }
+
+    [Fact]
+    public void TheForcedFamilyProbe_HasShorterTimeoutsThanAProxiedProbe()
+    {
+        // Arrange
+        var proxiedProbeTimeout = TimeSpan.FromSeconds(20);
+
+        // Act
+        var connect = HttpVpnSelfTestProbe.FamilyProbeConnectTimeout;
+        var total = HttpVpnSelfTestProbe.FamilyProbeTimeout;
+
+        // Assert
+        Assert.True(connect > TimeSpan.Zero && connect < total && total < proxiedProbeTimeout);
+    }
+
     [Fact]
     public async Task AProbeThatCannotForceAFamily_LeavesTheRuleAsItWas()
     {
@@ -275,6 +372,8 @@ public sealed class VpnEgressDualStackTests
         Assert.Equal(HostV4Ip, v4.Ip);
         Assert.False(v6.Ok);
         Assert.Null(v6.Ip);
+        Assert.DoesNotContain("VPN proxy", v6.Error, StringComparison.Ordinal);
+        Assert.Contains("IPv6", v6.Error, StringComparison.Ordinal);
     }
 
     // E2E 2: the real host, real /vpn/self-test, a dual-stack host
