@@ -309,7 +309,7 @@ jobs:
       - name: Checkout the last root-running snap
         uses: actions/checkout@v7
         with:
-          ref: e302e86
+          ref: e302e8642c1b02b4aebf942200dd3b2fdb5baabf
           path: old
 
       - name: Setup .NET
