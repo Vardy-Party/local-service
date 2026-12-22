@@ -29,7 +29,7 @@ internal static class V2ChromeWaitGate
     /// vanished client (499, quiet) before <paramref name="onFailure"/> reports a real failure. The lease is returned and
     /// <paramref name="cleanup"/> runs on every path, success, failure, cancelled while queued, or cancelled after the gate was won.
     /// </summary>
-    internal static async Task<IResult> RunGatedAsync(
+    internal static Task<IResult> RunGatedAsync(
         SemaphoreSlim gate,
         HttpContext http,
         IHostApplicationLifetime lifetime,
@@ -39,29 +39,39 @@ internal static class V2ChromeWaitGate
         string remoteIp,
         Func<Task<IResult>> body,
         Func<Exception, Task<IResult>> onFailure,
+        Func<ValueTask> cleanup) =>
+        RunGatedAsync(
+            gate, http, lifetime, cancellationToken, logger, correlationId, remoteIp,
+            underGate => underGate(body),
+            onFailure,
+            cleanup);
+
+    /// <summary>
+    /// The same, for a route that has work to do BEFORE the gate (the plugin lookup and request scope): <paramref name="prepare"/> runs
+    /// inside the guard without the permit and calls the delegate it is given to run the part that needs the permit. A throw in either
+    /// part, or a wait cancelled while queued, is answered like any other failure and the proxy is still closed.
+    /// </summary>
+    internal static async Task<IResult> RunGatedAsync(
+        SemaphoreSlim gate,
+        HttpContext http,
+        IHostApplicationLifetime lifetime,
+        CancellationToken cancellationToken,
+        ILogger logger,
+        string correlationId,
+        string remoteIp,
+        Func<Func<Func<Task<IResult>>, Task<IResult>>, Task<IResult>> prepare,
+        Func<Exception, Task<IResult>> onFailure,
         Func<ValueTask> cleanup)
     {
-        IDisposable? lease = null;
-        try
-        {
-            lease = await EnterResolveAsync(gate, cancellationToken).ConfigureAwait(false);
-            return await body().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            // A stop answers 503 (or resets a started stream) and a client that left ends quietly (shared by /play and /v2); anything else is a failure.
-            if (RequestCancellation.End(ex, http, lifetime, cancellationToken, logger, "/v2", correlationId, remoteIp) is { } ended)
+        return await RouteGuard.RunAsync(
+            "/v2", http, lifetime, cancellationToken, logger, correlationId, remoteIp,
+            () => prepare(async underGate =>
             {
-                return ended;
-            }
-
-            return await onFailure(ex).ConfigureAwait(false);
-        }
-        finally
-        {
-            lease?.Dispose();
-            await cleanup().ConfigureAwait(false);
-        }
+                using var lease = await EnterResolveAsync(gate, cancellationToken).ConfigureAwait(false);
+                return await underGate().ConfigureAwait(false);
+            }),
+            onFailure,
+            cleanup).ConfigureAwait(false);
     }
 
     private sealed class ResolveLease(SemaphoreSlim gate) : IDisposable
