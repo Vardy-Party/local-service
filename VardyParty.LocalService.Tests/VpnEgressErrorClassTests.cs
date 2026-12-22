@@ -33,6 +33,7 @@ public sealed class VpnEgressErrorClassTests
     [InlineData(SocketError.HostUnreachable, true)]
     [InlineData(SocketError.ConnectionRefused, true)]
     [InlineData(SocketError.AddressFamilyNotSupported, true)]
+    [InlineData(SocketError.AddressNotAvailable, true)]
     [InlineData(SocketError.TimedOut, false)]
     [InlineData(SocketError.ConnectionReset, false)]
     [InlineData(SocketError.TryAgain, false)]
