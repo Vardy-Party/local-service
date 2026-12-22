@@ -49,7 +49,10 @@ wait_for_health https
 [[ "$(ps -o uid= -p "$(main_pid)" | tr -d ' ')" == 0 ]] || fail "the old snap was expected to run as root"
 BEFORE="$(fingerprint)"
 echo "old TLS identity: $BEFORE"
-sudo find /root/snap/vardyparty-local-service /tmp/VardyParty.LocalService -name 'host-share*' -o -name '*.xml' 2>/dev/null || true
+echo "--- where the root daemon keeps its state ---"
+sudo cat "/proc/$(main_pid)/environ" | tr '\0' '\n' | grep -E '^(HOME|XDG_|SNAP_(DATA|COMMON|USER_DATA|USER_COMMON))' || true
+sudo readlink "/proc/$(main_pid)/cwd" || true
+sudo find / \( -path /proc -o -path /sys -o -path /snap \) -prune -o \( -name 'host-share*' -o -name 'tls-*' -o -name '*.pfx*' -o -name 'key-*.xml' -o -path '*VardyParty.LocalService*' \) -print 2>/dev/null | head -40
 
 echo "=== upgrade ==="
 sudo snap install --classic --dangerous "$NEW_SNAP"

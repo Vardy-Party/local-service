@@ -133,7 +133,7 @@ public sealed class SnapServiceAccountTests
         Assert.Contains($"/bin/chmod 700 {SnapServiceAccount.KeyDirectory}", host.Commands);
         Assert.Contains($"/bin/chown -R -h 998:997 {Common}/home {Common}/browsers", host.Commands);
         Assert.Equal(
-            ["/usr/bin/setpriv", "--reuid=998", "--regid=997", "--init-groups", "--", "/usr/bin/env", $"HOME={Common}/home", $"XDG_DATA_HOME={Common}/home/.local/share", Exe, "--urls", "x"],
+            ["/usr/bin/setpriv", "--reuid=998", "--regid=997", "--init-groups", "--", "/usr/bin/env", $"--chdir={Common}/home", $"HOME={Common}/home", $"XDG_DATA_HOME={Common}/home/.local/share", Exe, "--urls", "x"],
             host.Executed);
     }
 

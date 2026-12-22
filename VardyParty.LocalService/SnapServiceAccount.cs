@@ -106,6 +106,8 @@ internal static class SnapServiceAccount
             "--init-groups",
             "--",
             "/usr/bin/env",
+            // The daemon starts in root's own snap directory, which the account cannot enter.
+            "--chdir=" + home,
             "HOME=" + home,
             "XDG_DATA_HOME=" + data,
             executable
