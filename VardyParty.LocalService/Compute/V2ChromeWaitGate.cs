@@ -42,26 +42,19 @@ internal static class V2ChromeWaitGate
         Func<ValueTask> cleanup)
     {
         IDisposable? lease = null;
-        try
-        {
-            lease = await EnterResolveAsync(gate, cancellationToken).ConfigureAwait(false);
-            return await body().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            // A stop answers 503 (or resets a started stream) and a client that left ends quietly (shared by /play and /v2); anything else is a failure.
-            if (RequestCancellation.End(ex, http, lifetime, cancellationToken, logger, "/v2", correlationId, remoteIp) is { } ended)
+        return await RouteGuard.RunAsync(
+            "/v2", http, lifetime, cancellationToken, logger, correlationId, remoteIp,
+            async () =>
             {
-                return ended;
-            }
-
-            return await onFailure(ex).ConfigureAwait(false);
-        }
-        finally
-        {
-            lease?.Dispose();
-            await cleanup().ConfigureAwait(false);
-        }
+                lease = await EnterResolveAsync(gate, cancellationToken).ConfigureAwait(false);
+                return await body().ConfigureAwait(false);
+            },
+            onFailure,
+            () =>
+            {
+                lease?.Dispose();
+                return cleanup();
+            }).ConfigureAwait(false);
     }
 
     private sealed class ResolveLease(SemaphoreSlim gate) : IDisposable

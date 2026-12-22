@@ -549,79 +549,66 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
         dohTemplate = null;
     }
 
-    var scrape = StrategyPlugins.Find(httpContext.RequestServices, "play");
-    if (scrape is null)
-    {
-        if (vpnProxy is not null)
+    // The plugin lookup, the resolve, the stop / client-abort answer, the failure branch and the proxy disposal are one shared helper
+    // (RouteGuard), so a throw anywhere after the verified egress still closes the proxy (local-service #55).
+    return await RouteGuard.RunAsync(
+        "/play", httpContext, lifetime, ct, requestLogger, correlationId, remoteIp,
+        async () =>
         {
-            await vpnProxy.DisposeAsync();
-        }
+            var scrape = StrategyPlugins.Find(httpContext.RequestServices, "play");
+            if (scrape is null)
+            {
+                requestLogger.LogError("[{CorrelationId}] /play rejected from {RemoteIp}: play plugin not registered", correlationId, remoteIp);
+                return Results.Json(new { error = "play plugin not registered" },
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
 
-        requestLogger.LogError("[{CorrelationId}] /play rejected from {RemoteIp}: play plugin not registered", correlationId, remoteIp);
-        return Results.Json(new { error = "play plugin not registered" },
-            statusCode: StatusCodes.Status500InternalServerError);
-    }
+            requestLogger.LogInformation(
+                "[{CorrelationId}] /play request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection}",
+                correlationId,
+                remoteIp,
+                targetUrl,
+                streamName is null ? "" : $" (stream={streamName})",
+                PlayDns.DohFlag(dohTemplate),
+                PlayDns.PopFlag(popProxy),
+                connectionId ?? "(none)");
 
-    requestLogger.LogInformation(
-        "[{CorrelationId}] /play request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection}",
-        correlationId,
-        remoteIp,
-        targetUrl,
-        streamName is null ? "" : $" (stream={streamName})",
-        PlayDns.DohFlag(dohTemplate),
-        PlayDns.PopFlag(popProxy),
-        connectionId ?? "(none)");
-
-    try
-    {
-        var result = await StrategyPlugins.ResolveAsync(httpContext.RequestServices, "play", targetUrl, streamName, dohTemplate, popProxy, connectionId, ct);
-        var statusCode = StrategyPlugins.StatusCodeOf(result);
-        requestLogger.LogInformation("[{CorrelationId}] /play response to {RemoteIp}: status {StatusCode}", correlationId, remoteIp, statusCode);
-        scrapeHealth.TryReport(
-            scrapeContext,
-            targetUrl,
-            streamName,
-            StrategyPlugins.StrategyId("play"),
-            ok: !string.IsNullOrWhiteSpace(StrategyPlugins.Text(result, "Url")),
-            error: StrategyPlugins.Text(result, "Error"),
-            httpStatus: statusCode,
-            durationMs: StrategyPlugins.TimingsTotal(result));
-        return Results.Json(result, statusCode: statusCode);
-    }
-    catch (Exception ex)
-    {
-        // A stop answers 503 and a client that left ends quietly (RequestCancellation, shared by /play and /v2); anything else is a failure.
-        if (RequestCancellation.End(ex, httpContext, lifetime, ct, requestLogger, "/play", correlationId, remoteIp) is { } ended)
+            var result = await StrategyPlugins.ResolveAsync(httpContext.RequestServices, "play", targetUrl, streamName, dohTemplate, popProxy, connectionId, ct);
+            var statusCode = StrategyPlugins.StatusCodeOf(result);
+            requestLogger.LogInformation("[{CorrelationId}] /play response to {RemoteIp}: status {StatusCode}", correlationId, remoteIp, statusCode);
+            scrapeHealth.TryReport(
+                scrapeContext,
+                targetUrl,
+                streamName,
+                StrategyPlugins.StrategyId("play"),
+                ok: !string.IsNullOrWhiteSpace(StrategyPlugins.Text(result, "Url")),
+                error: StrategyPlugins.Text(result, "Error"),
+                httpStatus: statusCode,
+                durationMs: StrategyPlugins.TimingsTotal(result));
+            return Results.Json(result, statusCode: statusCode);
+        },
+        ex =>
         {
-            return ended;
-        }
+            requestLogger.LogError(ex,
+                "[{CorrelationId}] /play failed for {RemoteIp} targeting {TargetUrl}",
+                correlationId,
+                remoteIp,
+                targetUrl);
 
-        requestLogger.LogError(ex,
-            "[{CorrelationId}] /play failed for {RemoteIp} targeting {TargetUrl}",
-            correlationId,
-            remoteIp,
-            targetUrl);
+            scrapeHealth.TryReport(
+                scrapeContext,
+                targetUrl,
+                streamName,
+                StrategyPlugins.StrategyId("play"),
+                ok: false,
+                error: "play execution failed",
+                httpStatus: StatusCodes.Status500InternalServerError,
+                durationMs: null);
 
-        scrapeHealth.TryReport(
-            scrapeContext,
-            targetUrl,
-            streamName,
-            StrategyPlugins.StrategyId("play"),
-            ok: false,
-            error: "play execution failed",
-            httpStatus: StatusCodes.Status500InternalServerError,
-            durationMs: null);
-
-        return Results.Json(new { error = "play execution failed", correlationId },
-            statusCode: StatusCodes.Status500InternalServerError);
-    }
-    finally
-    {
-        if (vpnProxy is not null)
-        {
-            await vpnProxy.DisposeAsync();
-        }
-    }
+            return Task.FromResult(Results.Json(new { error = "play execution failed", correlationId },
+                statusCode: StatusCodes.Status500InternalServerError));
+        },
+        () => vpnProxy is null ? ValueTask.CompletedTask : vpnProxy.DisposeAsync());
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
 // POST /v2
@@ -685,41 +672,37 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         dohTemplate = null;
     }
 
-    var scrape = StrategyPlugins.Find(httpContext.RequestServices, "v2");
-    if (scrape is null)
-    {
-        if (vpnProxy is not null)
-        {
-            await vpnProxy.DisposeAsync();
-        }
-
-        requestLogger.LogError("[{CorrelationId}] /v2 rejected from {RemoteIp}: v2 plugin not registered", correlationId, remoteIp);
-        return Results.Json(new { error = "v2 plugin not registered" },
-            statusCode: StatusCodes.Status500InternalServerError);
-    }
-
-    requestLogger.LogInformation(
-        "[{CorrelationId}] /v2 request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection}",
-        correlationId,
-        remoteIp,
-        pageUrl,
-        string.IsNullOrWhiteSpace(request.Stream) ? "" : $" (stream={request.Stream})",
-        PlayDns.DohFlag(dohTemplate),
-        PlayDns.PopFlag(popProxy),
-        connectionId ?? "(none)");
-
-    using var requestScope = StrategyPlugins.Begin(httpContext.RequestServices, "v2", dohTemplate, popProxy);
     var wrote = false;
     var jsonOptions = new JsonSerializerOptions
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
-    // The gate, the stop/client-abort decision (RequestCancellation) and the cleanup are one shared helper (V2ChromeWaitGate.RunGatedAsync), so a regression there fails its tests.
+    // The gate, the plugin lookup and request scope, the stop/client-abort decision (RequestCancellation) and the cleanup are one shared helper
+    // (V2ChromeWaitGate.RunGatedAsync over RouteGuard), so a throw anywhere after the verified egress still closes the proxy (local-service #55).
     return await V2ChromeWaitGate.RunGatedAsync(
         V2ChromeWaitGate.OneResolve, httpContext, lifetime, ct, requestLogger, correlationId, remoteIp,
         async () =>
         {
+            var scrape = StrategyPlugins.Find(httpContext.RequestServices, "v2");
+            if (scrape is null)
+            {
+                requestLogger.LogError("[{CorrelationId}] /v2 rejected from {RemoteIp}: v2 plugin not registered", correlationId, remoteIp);
+                return Results.Json(new { error = "v2 plugin not registered" },
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+
+            requestLogger.LogInformation(
+                "[{CorrelationId}] /v2 request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection}",
+                correlationId,
+                remoteIp,
+                pageUrl,
+                string.IsNullOrWhiteSpace(request.Stream) ? "" : $" (stream={request.Stream})",
+                PlayDns.DohFlag(dohTemplate),
+                PlayDns.PopFlag(popProxy),
+                connectionId ?? "(none)");
+
+            using var requestScope = StrategyPlugins.Begin(httpContext.RequestServices, "v2", dohTemplate, popProxy);
             if (popProxy is not null)
             {
                 requestLogger.LogInformation(

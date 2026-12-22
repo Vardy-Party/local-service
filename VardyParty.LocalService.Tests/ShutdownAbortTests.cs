@@ -217,6 +217,13 @@ public sealed class ShutdownAbortTests
     internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, HangingProbe Probe, ListLoggerProvider Log)> StartRealHostAsync(string connection)
     {
         var probe = new HangingProbe();
+        var (factory, client, socket, log) = await StartRealHostAsync(connection, probe);
+        return (factory, client, socket, probe, log);
+    }
+
+    /// <summary>The real host with a real VPN tunnel for <paramref name="connection"/>, answering the egress probes with <paramref name="probe"/>.</summary>
+    internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, ListLoggerProvider Log)> StartRealHostAsync(string connection, IVpnSelfTestProbe probe)
+    {
         var log = new ListLoggerProvider();
         var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
         {
@@ -257,7 +264,7 @@ public sealed class ShutdownAbortTests
         ready.Content = JsonContent.Create(new { ready = true });
         using var readyResponse = await client.SendAsync(ready);
         Assert.Equal(HttpStatusCode.OK, readyResponse.StatusCode);
-        return (factory, client, socket, probe, log);
+        return (factory, client, socket, log);
     }
 
     internal static HttpRequestMessage VpnRequest(HttpMethod method, string path, string connection, HttpContent? content = null)
