@@ -7,7 +7,8 @@ namespace VardyParty.LocalService.Compute;
 /// One checked step on the path LocalService uses to fetch through the
 /// client's VPN tunnel. Later hops are omitted once an earlier one fails.
 /// </summary>
-public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail);
+/// <param name="Reason">The guard's stable refusal code when the hop failed with one (the egress probe), otherwise null.</param>
+public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail, string? Reason = null);
 
 /// <summary>
 /// Result of asking the local-service to fetch a public-IP probe through the
@@ -186,7 +187,7 @@ public static class VpnSelfTest
                 .ConfigureAwait(false);
             if (!check.Verified)
             {
-                hops.Add(Fail(HopEgressProbe, check.Error ?? "egress not verified"));
+                hops.Add(new VpnSelfTestHop(HopEgressProbe, false, EgressHopDetail(check), check.Reason));
                 return Report(hops, viaVpn: true);
             }
 
@@ -283,6 +284,18 @@ public static class VpnSelfTest
             null,
             null,
             hops);
+    }
+
+    /// <summary>
+    /// The egress hop's detail as <c>reason: text</c>. The guard's older coded refusals already start with their code, so their text
+    /// is unchanged; the refusals that had no code get it as a prefix, which keeps the old text as a substring.
+    /// </summary>
+    internal static string EgressHopDetail(VpnEgressCheck check)
+    {
+        var text = check.Error ?? "egress not verified";
+        return string.IsNullOrEmpty(check.Reason) || text.StartsWith(check.Reason + ":", StringComparison.Ordinal)
+            ? text
+            : check.Reason + ": " + text;
     }
 
     private static VpnSelfTestHop Pass(string id, string? detail = null) => new(id, true, detail);

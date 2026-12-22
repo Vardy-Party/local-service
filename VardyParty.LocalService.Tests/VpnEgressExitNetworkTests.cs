@@ -151,9 +151,9 @@ public sealed class VpnEgressExitNetworkTests
     }
 
     [Fact]
-    public void Judge_WhenTheRefusalHasNoCode_ReasonIsNullEvenIfTheProviderTextLooksLikeOne()
+    public void Judge_WhenTheProviderTextLooksLikeAnotherCode_ReasonIsStillTheProviderExitCode()
     {
-        // Arrange
+        // Arrange — the provider refusal used to have no code (local-service #50 gave it one); its text can never choose the code
         var provider = new VpnSelfTestProbeResult(false, true, "203.0.113.9", null, null, null, "egress-network-unknown: spoofed by provider text");
 
         // Act
@@ -161,7 +161,7 @@ public sealed class VpnEgressExitNetworkTests
 
         // Assert
         Assert.False(check.Verified);
-        Assert.Null(check.Reason);
+        Assert.Equal(VpnEgressGuard.NotProviderExitReason, check.Reason);
     }
 
     [Fact]

@@ -148,6 +148,21 @@ Applies to `POST /v2` and `GET /play`. The Client states what it wants with `X-V
 | `vpn exit is offline` | A profile exists but cannot carry the request: unreadable, not enabled, exit not ready, or this connection's tunnel is not up. |
 | `vpn egress not verified` | A live exit failed the egress proof (the `detail` field says why). |
 
+**Egress refusal codes.** A `vpn egress not verified` 503 also carries a stable `reason` (`{"error": "vpn egress not verified", "reason": "<code>", "detail": "<text>"}`). A Client should match the code, not the `detail` wording. `detail` is the human text and is never prefixed with the code.
+
+| `reason` | Meaning |
+| --- | --- |
+| `egress-unverified` | No usable IP echo came back through the VPN proxy. |
+| `egress-baseline-unavailable` | This host's own direct address is unknown (never read, unparsable, or older than the allowed age), so the exit cannot be compared with it. |
+| `egress-network-unknown` | The host's own network (ASN) is unknown, or only the provider echo came back, so the same-network comparison could not run. |
+| `egress-exit-network-unknown` | No network (ASN) is known for the exit or for the host. |
+| `egress-provider-unavailable` | The provider exit assertion was required and did not succeed. |
+| `egress-same-address` | The exit's public address is this host's own address. |
+| `egress-same-network` | The exit is in this host's own country and network. |
+| `egress-not-a-provider-exit` | The provider says the address is not one of its VPN exits. |
+
+`POST /vpn/self-test` reports the same verdict on its `egress.probe` hop: every hop is `{"id", "ok", "detail", "reason"}`, where `reason` is the code above on a refused egress hop and `null` otherwise. On that hop `detail` has the form `reason: text` (the five older codes always started that way; the three newest are prefixed the same way, with the unchanged text after the prefix). Unknown future codes should degrade to the generic text.
+
 **Compute-share relay.** The host agent calls this host's own loopback `/v2` and `/play` for a paired phone, with `X-Vardy-Pop-Proxy` set to the relay tunnel, so page and stream traffic leaves from the phone and not from the host PC's network (Chrome's own Google infrastructure hosts, see `PopProxyDirect`, still leave the host directly, as before). Those calls are not subject to the rule above: the agent replaces whatever `X-Vardy-Vpn` the guest sent with `0`, and never routes a relayed call through this host's own VPN exit. A guest could already send `X-Vardy-Vpn: 0` itself, so this grants nothing new; it stops a host with no profile from answering every relayed call with `503 no vpn profile on this local-service`. Covered by `ComputeHostAgentTests.RelayedCall_IsMarkedAsNotUsingTheHostsOwnNetwork_WhateverTheGuestSent` and `VpnClientLiaisonBusinessRuleTests.WhenAPairedPhoneRelaysACall_TheHostDoesNotRefuseIt_AndDoesNotUseItsOwnExit`.
 
 The 503 is returned before any plugin runs, so a refused request never starts Chrome. The success response does not say which route was used; a Client that wants VPN knows it was the exit because the alternative is a 503.
