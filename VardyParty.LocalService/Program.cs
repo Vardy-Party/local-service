@@ -1006,7 +1006,7 @@ app.MapPost("/vpn/self-test", async (
         city = report.City,
         region = report.Region,
         country = report.Country,
-        hops = report.Hops.Select(h => new { id = h.Id, ok = h.Ok, detail = h.Detail })
+        hops = report.Hops.Select(h => new { id = h.Id, ok = h.Ok, detail = h.Detail, reason = h.Reason })
     }, statusCode: VpnSelfTest.StatusCodeFor(report));
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
