@@ -14,6 +14,9 @@ internal interface ISnapHost
 
     string? Variable(string name);
 
+    /// <summary>Where this process, still root, would keep the host share: what the root-running daemon before it used.</summary>
+    string RootStateDirectory { get; }
+
     bool TryFindAccount(string name, out uint uid, out uint gid);
 
     /// <summary>Runs a program and throws when it does not exit with 0.</summary>
@@ -44,9 +47,6 @@ internal static class SnapServiceAccount
     public const string StateDirectory = "/var/lib/vardyparty-local-service";
     public const string KeyDirectory = UnixServiceVpnKeySeal.DirectoryPath;
     private const string ShareFolder = "VardyParty.LocalService";
-
-    /// <summary>Where a root-running snap left its state when it had no <c>~/.local/share</c> (see <see cref="HostShareStore.DefaultFilePath"/>).</summary>
-    public const string TemporaryStateDirectory = "/tmp/" + ShareFolder;
 
     public static void DropPrivileges(ISnapHost host, string? executable, IReadOnlyList<string> arguments)
     {
@@ -129,9 +129,9 @@ internal static class SnapServiceAccount
             return;
         }
 
-        var previousData = host.Variable("XDG_DATA_HOME") is { Length: > 0 } xdg ? xdg : host.Variable("HOME") + "/.local/share";
-        var source = new[] { previousData + "/" + ShareFolder, TemporaryStateDirectory }.FirstOrDefault(host.IsRootOwnedDirectory);
-        if (source is null)
+        // It can be under /tmp (the daemon has no HOME, and ~/.local/share may not exist), where anybody can create a directory.
+        var source = host.RootStateDirectory;
+        if (!host.IsRootOwnedDirectory(source))
         {
             return;
         }
@@ -151,6 +151,8 @@ internal sealed class LinuxSnapHost : ISnapHost
     public uint EffectiveUserId => OperatingSystem.IsWindows() ? uint.MaxValue : VpnProfileAccess.CurrentEuid();
 
     public string? Variable(string name) => Environment.GetEnvironmentVariable(name);
+
+    public string RootStateDirectory => Path.GetDirectoryName(HostShareStore.DefaultFilePath())!;
 
     public bool TryFindAccount(string name, out uint uid, out uint gid) => VpnProfileAccess.TryLookupAccount(name, out uid, out gid);
 

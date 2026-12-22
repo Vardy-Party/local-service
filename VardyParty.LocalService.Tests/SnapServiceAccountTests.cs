@@ -13,7 +13,7 @@ public sealed class SnapServiceAccountTests
 {
     private const string Exe = "/snap/vardyparty-local-service/x1/opt/vardyparty-local-service/VardyParty.LocalService";
     private const string Common = "/var/snap/vardyparty-local-service/common";
-    private const string RootShare = "/root/snap/vardyparty-local-service/x1/.local/share/VardyParty.LocalService";
+    private const string RootShare = "/root/.local/share/VardyParty.LocalService";
 
     private sealed class Replaced : Exception;
 
@@ -24,9 +24,9 @@ public sealed class SnapServiceAccountTests
         public Dictionary<string, string?> Environment { get; } = new()
         {
             ["SNAP_NAME"] = SnapServiceAccount.SnapName,
-            ["SNAP_COMMON"] = Common,
-            ["HOME"] = "/root/snap/vardyparty-local-service/x1"
+            ["SNAP_COMMON"] = Common
         };
+        public string RootStateDirectory { get; init; } = RootShare;
         public (uint Uid, uint Gid)? Account { get; set; }
         public bool UseraddCreatesTheAccount { get; init; } = true;
         public string? FailingProgram { get; init; }
@@ -139,11 +139,11 @@ public sealed class SnapServiceAccountTests
 
     [Theory]
     [InlineData(RootShare)]
-    [InlineData(SnapServiceAccount.TemporaryStateDirectory)]
+    [InlineData("/tmp/VardyParty.LocalService")]
     public void AnUpgradeFromTheRootSnap_CopiesItsStateOnce_BeforeHandingItOver(string oldState)
     {
         // Arrange
-        var host = new FakeHost();
+        var host = new FakeHost { RootStateDirectory = oldState };
         host.RootOwned.Add(oldState);
 
         // Act
@@ -164,8 +164,8 @@ public sealed class SnapServiceAccountTests
     public void AStateDirectoryThatIsNotRootsOwn_IsNotCopied()
     {
         // Arrange — anybody can create a directory in /tmp
-        var host = new FakeHost();
-        host.Directories.Add(SnapServiceAccount.TemporaryStateDirectory);
+        var host = new FakeHost { RootStateDirectory = "/tmp/VardyParty.LocalService" };
+        host.Directories.Add(host.RootStateDirectory);
 
         // Act
         Start(host);
