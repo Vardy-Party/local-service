@@ -28,6 +28,24 @@ public sealed class ListLoggerProvider : ILoggerProvider
     {
     }
 
+    private readonly List<(Func<LogLine, bool> Match, TaskCompletionSource Done)> _waiters = [];
+
+    /// <summary>Completes when a line matching <paramref name="match"/> has been logged (already or later); no polling.</summary>
+    public Task WaitForLineAsync(Func<LogLine, bool> match)
+    {
+        lock (Lines)
+        {
+            if (Lines.Any(match))
+            {
+                return Task.CompletedTask;
+            }
+
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiters.Add((match, done));
+            return done.Task;
+        }
+    }
+
     public List<LogLine> Snapshot()
     {
         lock (Lines)
@@ -46,7 +64,14 @@ public sealed class ListLoggerProvider : ILoggerProvider
         {
             lock (owner.Lines)
             {
-                owner.Lines.Add(new LogLine(logLevel, formatter(state, exception), exception));
+                // Under the same lock that WaitForLineAsync registers under, so a waiter is either completed here or sees the line already.
+                var line = new LogLine(logLevel, formatter(state, exception), exception);
+                owner.Lines.Add(line);
+                foreach (var waiter in owner._waiters.Where(w => w.Match(line)).ToList())
+                {
+                    owner._waiters.Remove(waiter);
+                    waiter.Done.TrySetResult(); // continuations run asynchronously, never inside the lock
+                }
             }
         }
     }
