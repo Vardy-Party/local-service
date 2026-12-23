@@ -208,7 +208,9 @@ public sealed class FirewallStartupNoteTests
 
         // Act
         using var client = factory.CreateClient();
-        await WaitForAsync(() => logs.Entries.Any(e => e.Message.Contains("Discovery configured") || e.Message.Contains("Discovery is off")));
+        // Wait for the asserted line itself: the host logs it after "Discovery configured", on its own thread, and
+        // CreateClient can return between the two (issue 64).
+        await WaitForLineAsync(logs, expected);
         var messages = logs.Entries.Select(e => e.Message).ToList();
 
         // Assert
@@ -219,15 +221,14 @@ public sealed class FirewallStartupNoteTests
         }
     }
 
-    private static async Task WaitForAsync(Func<bool> condition)
+    private static async Task WaitForLineAsync(CapturingLoggerProvider logs, string text)
     {
         var until = DateTime.UtcNow.AddSeconds(15);
-        while (!condition() && DateTime.UtcNow < until)
+        while (!logs.Entries.Any(e => e.Message.Contains(text)) && DateTime.UtcNow < until)
         {
             await Task.Delay(50);
         }
 
-        // A timeout used to fall through to the assertions below, which then failed with a misleading message.
-        Assert.True(condition(), "timed out after 15 s waiting for the discovery startup line");
+        Assert.True(logs.Entries.Any(e => e.Message.Contains(text)), $"no line containing '{text}' within 15 s; logged: {string.Join(" | ", logs.Entries.Select(e => e.Message))}");
     }
 }
