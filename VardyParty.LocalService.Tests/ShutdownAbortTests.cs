@@ -201,84 +201,11 @@ public sealed class ShutdownAbortTests
         }
     }
 
-    private static string SampleConf() => $"""
-        [Interface]
-        # Device: Blue Heron
-        PrivateKey = {Convert.ToBase64String(new byte[32])}
-        Address = 10.64.0.2/32
-        DNS = 100.64.0.0
-
-        [Peer]
-        PublicKey = {Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray())}
-        AllowedIPs = 0.0.0.0/0,::0/0
-        Endpoint = 192.0.2.10:51820
-        """;
-
     internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, HangingProbe Probe, ListLoggerProvider Log)> StartRealHostAsync(string connection)
     {
         var probe = new HangingProbe();
-        var (factory, client, socket, log) = await StartRealHostAsync(connection, probe);
+        var (factory, client, socket, log) = await RealHostVpnFixture.StartAsync(connection, probe);
         return (factory, client, socket, probe, log);
-    }
-
-    /// <summary>The real host with a real VPN tunnel for <paramref name="connection"/>, answering the egress probes with <paramref name="probe"/>.</summary>
-    internal static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, ListLoggerProvider Log)> StartRealHostAsync(string connection, IVpnSelfTestProbe probe, IPluginHost? plugins = null)
-    {
-        var log = new ListLoggerProvider();
-        var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
-        {
-            // Debug lines too: the client-abort answer is a Debug line, which tests wait on instead of polling.
-            builder.ConfigureLogging(logging => logging.SetMinimumLevel(LogLevel.Debug).AddFilter(null, LogLevel.Debug));
-            builder.ConfigureTestServices(services =>
-        {
-            services.RemoveAll<IVpnSelfTestProbe>();
-            services.AddSingleton<IVpnSelfTestProbe>(probe);
-            if (plugins is not null)
-            {
-                services.RemoveAll<IPluginHost>();
-                services.AddSingleton(plugins);
-            }
-
-            var readiness = new BrowserReadiness();
-            readiness.Set(BrowserState.Ready);
-            services.RemoveAll<BrowserReadiness>();
-            services.AddSingleton(readiness);
-            // Only the capturing provider: the Windows event log provider is disposed with the host and throws on a late line.
-            services.RemoveAll<ILoggerProvider>();
-            services.AddSingleton<ILoggerProvider>(log);
-        });
-        });
-        var client = factory.CreateClient();
-        using var put = await client.PutAsJsonAsync("/vpn/profile", new { conf = SampleConf() });
-        Assert.Equal(HttpStatusCode.OK, put.StatusCode);
-        using var enable = await client.PostAsJsonAsync("/vpn/enable", new { listenHost = "192.168.55.20", listenPort = 48732 });
-        Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
-        var token = JsonDocument.Parse(await enable.Content.ReadAsStringAsync()).RootElement.GetProperty("tunnelToken").GetString()!;
-
-        var ws = factory.Server.CreateWebSocketClient();
-        ws.ConfigureRequest = request =>
-        {
-            request.Headers["X-Vardy-Connection"] = connection;
-            request.Headers[VpnSession.TunnelTokenHeader] = token;
-        };
-        using var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var socket = await ws.ConnectAsync(new UriBuilder(factory.Server.BaseAddress!) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri, connectCts.Token);
-
-        using var ready = new HttpRequestMessage(HttpMethod.Post, "/vpn/ready");
-        ready.Headers.TryAddWithoutValidation("X-Vardy-Connection", connection);
-        ready.Headers.TryAddWithoutValidation(VpnSession.TunnelTokenHeader, token);
-        ready.Content = JsonContent.Create(new { ready = true });
-        using var readyResponse = await client.SendAsync(ready);
-        Assert.Equal(HttpStatusCode.OK, readyResponse.StatusCode);
-        return (factory, client, socket, log);
-    }
-
-    internal static HttpRequestMessage VpnRequest(HttpMethod method, string path, string connection, HttpContent? content = null)
-    {
-        var request = new HttpRequestMessage(method, path) { Content = content };
-        request.Headers.TryAddWithoutValidation("X-Vardy-Connection", connection);
-        request.Headers.TryAddWithoutValidation("X-Vardy-Vpn", "1");
-        return request;
     }
 
     [Theory]
@@ -293,7 +220,7 @@ public sealed class ShutdownAbortTests
         await using var _ = factory;
         using var __ = socket;
         using var content = method == "POST" && path == "/v2" ? JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
-        using var request = VpnRequest(new HttpMethod(method), path, connection, content);
+        using var request = RealHostVpnFixture.Request(new HttpMethod(method), path, connection, content);
         var inFlight = client.SendAsync(request);
         await probe.Entered.WaitAsync(TimeSpan.FromSeconds(15));
 
@@ -319,7 +246,7 @@ public sealed class ShutdownAbortTests
         var (factory, client, socket, probe, _) = await StartRealHostAsync(connection);
         await using var _ = factory;
         using var __ = socket;
-        using var request = VpnRequest(HttpMethod.Post, "/vpn/self-test", connection);
+        using var request = RealHostVpnFixture.Request(HttpMethod.Post, "/vpn/self-test", connection);
         var inFlight = client.SendAsync(request);
         await probe.Entered.WaitAsync(TimeSpan.FromSeconds(15));
         var host = factory.Services.GetRequiredService<IHost>();

@@ -255,11 +255,11 @@ public sealed class RouteGuardTests
         // Arrange
         var connection = "viewer-noplugin-" + Guid.NewGuid().ToString("N");
         var probe = new VerifiedProbe();
-        var (factory, client, socket, _) = await ShutdownAbortTests.StartRealHostAsync(connection, probe);
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, probe);
         await using var _ = factory;
         using var __ = socket;
         using var content = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
-        using var request = ShutdownAbortTests.VpnRequest(new HttpMethod(method), path, connection, content);
+        using var request = RealHostVpnFixture.Request(new HttpMethod(method), path, connection, content);
 
         // Act
         using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
@@ -334,13 +334,13 @@ public sealed class RouteGuardTests
         var connection = "viewer-throwing-" + Guid.NewGuid().ToString("N");
         var probe = new VerifiedProbe();
         var plugins = new ThrowingPlugins(throwInFind, throwInBegin);
-        var (factory, client, socket, _) = await ShutdownAbortTests.StartRealHostAsync(connection, probe, plugins);
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, probe, plugins);
         await using var _ = factory;
         using var __ = socket;
         using var content = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
-        using var request = ShutdownAbortTests.VpnRequest(new HttpMethod(method), path, connection, content);
+        using var request = RealHostVpnFixture.Request(new HttpMethod(method), path, connection, content);
         using var content2 = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
-        using var second = ShutdownAbortTests.VpnRequest(new HttpMethod(method), path, connection, content2);
+        using var second = RealHostVpnFixture.Request(new HttpMethod(method), path, connection, content2);
 
         // Act
         using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
