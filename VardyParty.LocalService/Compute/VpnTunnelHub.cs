@@ -156,8 +156,9 @@ internal sealed class VpnClientTunnel
             // The exit answered open-failed (it could not reach the host through its tunnel),
             // or the tunnel dropped while waiting: say which, not "offline" for both.
             _links.TryRemove(id, out _);
+            var why = link.OpenFailure is { } reason ? $": {reason}" : "";
             throw new IOException(Connected
-                ? $"vpn exit could not open {host}:{port}"
+                ? $"vpn exit could not open {host}:{port}{why}"
                 : "vpn exit is offline");
         }
 
@@ -237,7 +238,7 @@ internal sealed class VpnClientTunnel
         }
         else if (kind == "open-failed")
         {
-            link.SignalOpen(false);
+            link.SignalOpenFailed(RelayOpenFailure.Describe(frame));
             link.Complete();
         }
         else if (kind == "close")

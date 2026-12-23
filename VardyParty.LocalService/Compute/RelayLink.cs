@@ -26,6 +26,15 @@ internal sealed class RelayLink
 
     public void SignalOpen(bool opened) => Opened.TrySetResult(opened);
 
+    /// <summary>Why the other end could not open the host, when it said.</summary>
+    public string? OpenFailure { get; private set; }
+
+    public void SignalOpenFailed(string? why)
+    {
+        OpenFailure = why;
+        SignalOpen(false);
+    }
+
     public void Push(byte[] payload) => _incoming.Writer.TryWrite(payload);
 
     public void Complete() => _incoming.Writer.TryComplete();
