@@ -65,12 +65,12 @@ Describe 'DocsOnly.ps1 against a real merge commit' {
             return $repo
         }
 
-        function Invoke-Detection([string]$Repo, [string]$EventName) {
+        function Invoke-Detection([string]$Repo, [string]$EventName, [string]$BaseRef) {
             $output = Join-Path $Repo '.git' 'gh-output'
             $previous = $env:GITHUB_OUTPUT
             $env:GITHUB_OUTPUT = $output
             try {
-                & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'DocsOnly.ps1') -EventName $EventName -RepositoryRoot $Repo | Out-Null
+                & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'DocsOnly.ps1') -EventName $EventName -BaseRef $BaseRef -RepositoryRoot $Repo | Out-Null
             }
             finally {
                 $env:GITHUB_OUTPUT = $previous
@@ -78,6 +78,18 @@ Describe 'DocsOnly.ps1 against a real merge commit' {
 
             return (Get-Content $output -Raw).Trim()
         }
+    }
+
+    It 'builds a documentation change whose pull request does not target main' {
+        # Arrange
+        $repo = New-PullRequestCheckout { param($r) Set-Content (Join-Path $r 'README.md') 'two' }
+
+        # Act
+        $result = Invoke-Detection $repo 'pull_request' 'release'
+
+        # Assert
+        $result | Should -Be 'docs_only=false'
+        Remove-Item -Recurse -Force $repo
     }
 
     It 'says <Expected> for <Name> on <EventName>' -ForEach @(
@@ -90,7 +102,7 @@ Describe 'DocsOnly.ps1 against a real merge commit' {
         $repo = New-PullRequestCheckout $Change
 
         # Act
-        $result = Invoke-Detection $repo $EventName
+        $result = Invoke-Detection $repo $EventName 'main'
 
         # Assert
         $result | Should -Be $Expected

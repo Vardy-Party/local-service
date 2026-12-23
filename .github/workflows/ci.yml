@@ -52,7 +52,7 @@ jobs:
       - name: Detect a documentation-only pull request
         id: changes
         shell: pwsh
-        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}' -BaseRef '${{ github.base_ref }}'
 
       - name: Setup .NET
         if: steps.changes.outputs.docs_only != 'true'
@@ -98,17 +98,22 @@ jobs:
             dotnet build VardyParty.LocalService.slnx -c Release --no-restore
           }
 
-      - name: Build PlayClientProbe (not in the solution; restores from GitHub Packages)
-        if: steps.changes.outputs.docs_only != 'true' && (runner.os == 'Windows')
+      # Not in the solution: it restores private Strategies packages (VardyParty.LocalService.V1.Scrape, .V1 and
+      # .Abstractions). Each of those grants this repository Actions read access, so GITHUB_TOKEN restores them; without
+      # it this step FAILS. A fork's token can never read them, so the step does not run for fork pull requests.
+      - name: Build PlayClientProbe (restores from GitHub Packages)
+        if: steps.changes.outputs.docs_only != 'true' && (runner.os == 'Windows' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))
         shell: pwsh
         env:
-          NUGET_TOKEN: ${{ secrets.NUGET_GITHUB_TOKEN }}
+          NUGET_TOKEN: ${{ secrets.NUGET_GITHUB_TOKEN || github.token }}
         run: |
-          if (-not $env:NUGET_TOKEN) {
-            Write-Host '::warning::No package feed token (fork or bot run): PlayClientProbe was not compiled.'
-            exit 0
-          }
-          dotnet build VardyParty.LocalService.PlayClientProbe/VardyParty.LocalService.PlayClientProbe.csproj -c Release
+          # A clean copy of the committed config: the step above may have disabled the feed.
+          $config = Join-Path (New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'probe')) 'NuGet.config'
+          git show HEAD:NuGet.config | Set-Content $config
+          dotnet nuget update source github-vardy-party --username x-access-token --password $env:NUGET_TOKEN --store-password-in-clear-text --configfile $config
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build VardyParty.LocalService.PlayClientProbe/VardyParty.LocalService.PlayClientProbe.csproj -c Release "-p:RestoreConfigFile=$config"
+          exit $LASTEXITCODE
 
       - name: Publish ${{ matrix.publish_rid }}
         if: steps.changes.outputs.docs_only != 'true' && (matrix.publish_rid != '')
@@ -182,7 +187,7 @@ jobs:
       - name: Detect a documentation-only pull request
         id: changes
         shell: pwsh
-        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}' -BaseRef '${{ github.base_ref }}'
 
       - name: Setup .NET
         if: steps.changes.outputs.docs_only != 'true'
@@ -329,7 +334,7 @@ jobs:
       - name: Detect a documentation-only pull request
         id: changes
         shell: pwsh
-        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}' -BaseRef '${{ github.base_ref }}'
 
       - name: Pester
         if: steps.changes.outputs.docs_only != 'true'
@@ -357,7 +362,7 @@ jobs:
       - name: Detect a documentation-only pull request
         id: changes
         shell: pwsh
-        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}' -BaseRef '${{ github.base_ref }}'
 
       - name: Checkout the last root-running snap
         if: steps.changes.outputs.docs_only != 'true'
@@ -419,7 +424,7 @@ jobs:
       - name: Detect a documentation-only pull request
         id: changes
         shell: pwsh
-        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}' -BaseRef '${{ github.base_ref }}'
 
       - name: Setup .NET
         if: steps.changes.outputs.docs_only != 'true'

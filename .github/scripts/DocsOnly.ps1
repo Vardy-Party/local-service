@@ -3,6 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$EventName,
+    [string]$BaseRef,
     [string]$RepositoryRoot = '.'
 )
 
@@ -26,9 +27,15 @@ function Test-DocumentationOnlyChange {
 }
 
 function Get-DocumentationOnly {
-    param([string]$EventName, [string]$RepositoryRoot = '.')
+    param([string]$EventName, [string]$BaseRef, [string]$RepositoryRoot = '.')
     # Pushes to main always build: a skip there could follow a failed or cancelled code run and report main green.
     if ($EventName -ne 'pull_request') {
+        return $false
+    }
+
+    # Checks attach to the head commit, so a docs-only diff against another branch must not add
+    # skipped-but-green required checks to a commit that main may merge.
+    if ($BaseRef -ne 'main') {
         return $false
     }
 
@@ -44,7 +51,7 @@ function Get-DocumentationOnly {
 }
 
 if ($EventName) {
-    $docsOnly = (Get-DocumentationOnly -EventName $EventName -RepositoryRoot $RepositoryRoot).ToString().ToLowerInvariant()
+    $docsOnly = (Get-DocumentationOnly -EventName $EventName -BaseRef $BaseRef -RepositoryRoot $RepositoryRoot).ToString().ToLowerInvariant()
     Write-Host "Documentation-only pull request: $docsOnly"
     if ($env:GITHUB_OUTPUT) {
         "docs_only=$docsOnly" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
