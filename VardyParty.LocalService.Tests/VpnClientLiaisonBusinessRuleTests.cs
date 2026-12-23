@@ -471,6 +471,33 @@ public sealed class VpnClientLiaisonBusinessRuleTests
         Assert.Equal(1, hub.RelayStats.Snapshot()["liveverse.example"].Failed);
     }
 
+    [Theory(Timeout = 60000)]
+    [InlineData("dns", ": DNS lookup failed)")]
+    [InlineData("no-route", ": no route to host)")]
+    [InlineData("see https://elsewhere.example/why", ": reason not recognised)")]
+    [InlineData(null, "stream.example:443)")]
+    [Trait("Protocol", "SRV-RLY-02")]
+    public async Task ExitSayingWhyItCouldNotOpenAHost_IsLoggedWithThatReason(string? sent, string expected)
+    {
+        // Arrange
+        await using var h = await VpnHarness.StartAsync();
+        var token = await h.EnableAsync(TvConnection);
+        await using var carrier = await h.AttachCarrierAsync(TvConnection, token, refuseHost: "stream.example", refuseReason: sent);
+        await h.MarkReadyAsync(TvConnection, token);
+        var hub = h.Services.GetRequiredService<VpnTunnelHub>();
+        await using var proxy = hub.CreateProxy(TvConnection);
+
+        // Act
+        using var http = ProbeLikeClient(proxy.ProxyUrl);
+        await Assert.ThrowsAnyAsync<HttpRequestException>(() => http.GetStringAsync("https://stream.example/live.m3u8"));
+
+        // Assert
+        var line = Assert.Single(h.Trace.Text.Split('\n'), l => l.Contains("[VpnProxy] open stream.example:443 failed", StringComparison.Ordinal));
+        Assert.Contains("vpn exit could not open stream.example:443", line, StringComparison.Ordinal);
+        Assert.Contains(expected, line, StringComparison.Ordinal);
+        Assert.DoesNotContain("elsewhere.example", line, StringComparison.Ordinal);
+    }
+
     [Fact(Timeout = 60000)]
     [Trait("Protocol", "SRV-KEY-06")]
     public async Task ExitStage_OnlyTheOwnerMaySetIt_AndEveryDeviceSeesIt_UntilTheClaimEnds()
@@ -646,7 +673,7 @@ public sealed class VpnClientLiaisonBusinessRuleTests
             return response;
         }
 
-        public async Task<FakeCarrier> AttachCarrierAsync(string connection, string token, bool leakToHost = false, string? refuseHost = null)
+        public async Task<FakeCarrier> AttachCarrierAsync(string connection, string token, bool leakToHost = false, string? refuseHost = null, object? refuseReason = null)
         {
             var ws = _factory.Server.CreateWebSocketClient();
             ws.ConfigureRequest = request =>
@@ -659,7 +686,7 @@ public sealed class VpnClientLiaisonBusinessRuleTests
             Trace.Step($"carrier connecting as {connection}");
             var socket = await ws.ConnectAsync(uri, connect.Token);
             Trace.Step($"carrier connected as {connection}");
-            return new FakeCarrier(socket, leakToHost ? HostEcho.Port : ExitEcho.Port, refuseHost, Trace);
+            return new FakeCarrier(socket, leakToHost ? HostEcho.Port : ExitEcho.Port, refuseHost, Trace, refuseReason);
         }
 
         public async ValueTask DisposeAsync()
@@ -717,8 +744,11 @@ public sealed class VpnClientLiaisonBusinessRuleTests
 
         private readonly HarnessTrace _trace;
 
-        public FakeCarrier(WebSocket socket, int internetPort, string? refuseHost, HarnessTrace trace)
+        private readonly object? _refuseReason;
+
+        public FakeCarrier(WebSocket socket, int internetPort, string? refuseHost, HarnessTrace trace, object? refuseReason = null)
         {
+            _refuseReason = refuseReason;
             _trace = trace;
             _socket = socket;
             _internetPort = internetPort;
@@ -779,7 +809,10 @@ public sealed class VpnClientLiaisonBusinessRuleTests
             _trace.Step($"carrier open #{id} {host}:{port}");
             if (string.Equals(host, _refuseHost, StringComparison.OrdinalIgnoreCase))
             {
-                await SendTextAsync(new { t = "open-failed", id });
+                // With no reason this is what an older exit sends.
+                await SendTextAsync(_refuseReason is null
+                    ? new { t = "open-failed", id }
+                    : (object)new { t = "open-failed", id, reason = _refuseReason });
                 return;
             }
 
