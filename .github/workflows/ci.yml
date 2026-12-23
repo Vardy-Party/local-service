@@ -46,13 +46,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Detect a documentation-only pull request
+        id: changes
+        shell: pwsh
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
 
       - name: Setup .NET
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
 
       - name: Authenticate GitHub Packages (NuGet.config)
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         env:
           NUGET_USER: ${{ secrets.NUGET_GITHUB_USERNAME }}
@@ -72,9 +81,11 @@ jobs:
             --configfile NuGet.config
 
       - name: Restore
+        if: steps.changes.outputs.docs_only != 'true'
         run: dotnet restore VardyParty.LocalService.slnx
 
       - name: Build
+        if: steps.changes.outputs.docs_only != 'true'
         shell: pwsh
         env:
           PUBLISH_RID: ${{ matrix.publish_rid }}
@@ -87,11 +98,24 @@ jobs:
             dotnet build VardyParty.LocalService.slnx -c Release --no-restore
           }
 
+      - name: Build PlayClientProbe (not in the solution; restores from GitHub Packages)
+        if: steps.changes.outputs.docs_only != 'true' && (runner.os == 'Windows')
+        shell: pwsh
+        env:
+          NUGET_TOKEN: ${{ secrets.NUGET_GITHUB_TOKEN }}
+        run: |
+          if (-not $env:NUGET_TOKEN) {
+            Write-Host '::warning::No package feed token (fork or bot run): PlayClientProbe was not compiled.'
+            exit 0
+          }
+          dotnet build VardyParty.LocalService.PlayClientProbe/VardyParty.LocalService.PlayClientProbe.csproj -c Release
+
       - name: Publish ${{ matrix.publish_rid }}
-        if: matrix.publish_rid != ''
+        if: steps.changes.outputs.docs_only != 'true' && (matrix.publish_rid != '')
         run: dotnet publish VardyParty.LocalService/VardyParty.LocalService.csproj -c Release -r ${{ matrix.publish_rid }} --self-contained true --no-build -o artifacts/publish/${{ matrix.publish_rid }}
 
       - name: Test
+        if: steps.changes.outputs.docs_only != 'true'
         shell: pwsh
         env:
           PUBLISH_RID: ${{ matrix.publish_rid }}
@@ -152,13 +176,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Detect a documentation-only pull request
+        id: changes
+        shell: pwsh
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
 
       - name: Setup .NET
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
 
       - name: Authenticate GitHub Packages (NuGet.config)
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         env:
           NUGET_USER: ${{ secrets.NUGET_GITHUB_USERNAME }}
@@ -178,9 +211,11 @@ jobs:
             --configfile NuGet.config
 
       - name: Restore
+        if: steps.changes.outputs.docs_only != 'true'
         run: dotnet restore VardyParty.LocalService.slnx
 
       - name: Build
+        if: steps.changes.outputs.docs_only != 'true'
         shell: pwsh
         env:
           PUBLISH_RID: ""
@@ -194,6 +229,7 @@ jobs:
           }
 
       - name: Test
+        if: steps.changes.outputs.docs_only != 'true'
         shell: pwsh
         env:
           PUBLISH_RID: ""
@@ -229,13 +265,14 @@ jobs:
           }
 
       - name: Warn that macOS failures are informational
-        if: failure()
+        if: steps.changes.outputs.docs_only != 'true' && (failure())
         shell: bash
         run: echo "::warning title=macOS build failed (non-blocking)::macOS is not released yet, so this failure is informational and does not block the PR."
 
       # Always runs once the job has started, so the gate can tell a real failure
       # from a job that never ran. (Job-level continue-on-error can report the
       # job as success to needs.*.result, so the gate also reads this output.)
+
       - name: Record macOS job status
         id: final
         if: always()
@@ -286,8 +323,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Detect a documentation-only pull request
+        id: changes
+        shell: pwsh
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
 
       - name: Pester
+        if: steps.changes.outputs.docs_only != 'true'
         shell: pwsh
         run: |
           if (-not (Get-Module -ListAvailable Pester | Where-Object Version -ge '5.0')) {
@@ -296,6 +341,7 @@ jobs:
           }
           Import-Module Pester -MinimumVersion 5.0
           Invoke-Pester ./.github/scripts -CI
+
   # The real Linux snap on a throwaway runner: the root-running snap from before local-service #62 upgraded to this build.
   # core22 snaps are packed in destructive mode, so the runner is ubuntu-22.04.
   snap-e2e:
@@ -305,19 +351,29 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Detect a documentation-only pull request
+        id: changes
+        shell: pwsh
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
 
       - name: Checkout the last root-running snap
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/checkout@v7
         with:
           ref: e302e8642c1b02b4aebf942200dd3b2fdb5baabf
           path: old
 
       - name: Setup .NET
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
 
       - name: Pack both snaps
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         env:
           NUGET_USER: ${{ secrets.NUGET_GITHUB_USERNAME }}
@@ -346,6 +402,7 @@ jobs:
           done
 
       - name: Install, upgrade and store a profile
+        if: steps.changes.outputs.docs_only != 'true'
         run: bash .github/scripts/snap-e2e.sh snaps/old.snap snaps/new.snap
 
   pack-shared-nugets:
@@ -359,12 +416,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Detect a documentation-only pull request
+        id: changes
+        shell: pwsh
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}'
+
       - name: Setup .NET
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
 
       - name: Authenticate GitHub Packages (NuGet.config)
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         env:
           NUGET_USER: ${{ secrets.NUGET_GITHUB_USERNAME }}
@@ -382,6 +446,7 @@ jobs:
             --configfile NuGet.config
 
       - name: Detect main branch package changes
+        if: steps.changes.outputs.docs_only != 'true'
         id: pkg_changes
         shell: pwsh
         run: |
@@ -418,16 +483,18 @@ jobs:
           Write-Host "Client package changed: $changed"
 
       - name: Restore packable projects
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           dotnet restore VardyParty.LocalService.Client/VardyParty.LocalService.Client.csproj
 
       - name: Pack Client
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           mkdir -p ${{ github.workspace }}/artifacts/nuget
           dotnet pack VardyParty.LocalService.Client/VardyParty.LocalService.Client.csproj -c Release --no-restore -o ${{ github.workspace }}/artifacts/nuget
 
       - name: Upload NuGet artifacts
-        if: steps.pkg_changes.outputs.should_publish == 'true'
+        if: steps.changes.outputs.docs_only != 'true' && (steps.pkg_changes.outputs.should_publish == 'true')
         uses: actions/upload-artifact@v7
         with:
           name: shared-nuget-preview
@@ -437,5 +504,5 @@ jobs:
       - name: Publish NuGet packages to GitHub Packages
         # Client stays on this private repo's package feed. The public local-service
         # repo publishes runtime host packages instead, and must not push this id.
-        if: steps.pkg_changes.outputs.should_publish == 'true' && github.repository == 'Vardy-Party/M3U8-resolver'
+        if: steps.changes.outputs.docs_only != 'true' && (steps.pkg_changes.outputs.should_publish == 'true' && github.repository == 'Vardy-Party/M3U8-resolver')
         run: dotnet nuget push "${{ github.workspace }}/artifacts/nuget/*.nupkg" --source "https://nuget.pkg.github.com/Vardy-Party/index.json" --api-key "${{ secrets.GITHUB_TOKEN }}" --skip-duplicate
