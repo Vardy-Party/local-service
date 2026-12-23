@@ -531,7 +531,10 @@ merge `origin/main` yourself. Limits: a merge to `main` made with `GITHUB_TOKEN`
 workflow, and a PR opened or taken out of draft while behind waits for the next push to
 `main`; run the workflow by hand (Actions > Update open PRs from main > Run workflow) to
 catch up. The merge push dismisses stale approvals exactly as "Update branch" does. Each
-updated PR costs one dispatched CI run (Linux amd64 and arm64, Windows, macOS gate) per merge.
+updated PR costs one dispatched CI run (Linux amd64 and arm64, Windows, macOS) per merge.
+
+The macOS build is informational and lives in `.github/workflows/macos.yml`: if no runner has taken it within a minute, that
+workflow cancels itself (local-service #72). A build that has started runs to the end; fork and bot runs cannot cancel and just wait.
 
 Known caveat (seen on Client, which uses the same mechanism): a push made with `GITHUB_TOKEN` still
 creates a `pull_request` run for the new head, held as `action_required` (approval for a bot

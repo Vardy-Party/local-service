@@ -161,8 +161,8 @@ Describe 'Required CI job names' {
         # Act
         $produced = Get-CiJobNames -CiYamlPath $ci
 
-        # Assert: the macOS jobs exist in ci.yml but are deliberately not required.
-        $produced | Should -Contain 'Build + Test (macos-latest)'
+        # Assert: macOS has its own workflow, and is deliberately not required.
+        $produced | Should -Not -Contain 'Build + Test (macos-latest)'
         Get-RequiredCiJobNames | Should -Not -Contain 'Build + Test (macos-latest)'
         Get-RequiredCiJobNames | Should -Not -Contain 'macOS build gate'
     }

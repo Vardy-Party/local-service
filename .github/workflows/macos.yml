@@ -1,0 +1,142 @@
+name: macOS
+
+# macOS is not released yet, so this build is informational: it is not a required check and nothing waits for it. It has a
+# workflow of its own because hosted macOS runners are scarce and the only way to stop a queued job is to cancel its whole run
+# (local-service #72): the queue-limit job does that when no runner has taken the build within a minute. A build that has
+# started is never cut short. A fork or bot run has a read-only token, so there the build waits as long as GitHub lets it.
+# The build steps are a copy of ci.yml's build-and-test matrix job with publish_rid empty; keep the two in sync.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  queue-limit:
+    name: macOS queue limit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cancel the run if the macOS build has not started
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/Stop-QueuedMacosBuild.ps1 -Repository '${{ github.repository }}' -RunId ${{ github.run_id }} -RunAttempt ${{ github.run_attempt }} -JobName 'Build + Test (macos-latest)' -LimitSeconds 60
+
+  build-and-test-macos:
+    name: Build + Test (macos-latest)
+    runs-on: macos-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Detect a documentation-only pull request
+        id: changes
+        shell: pwsh
+        run: ./.github/scripts/DocsOnly.ps1 -EventName '${{ github.event_name }}' -BaseRef '${{ github.base_ref }}'
+
+      - name: Setup .NET
+        if: steps.changes.outputs.docs_only != 'true'
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Authenticate GitHub Packages (NuGet.config)
+        if: steps.changes.outputs.docs_only != 'true'
+        shell: bash
+        env:
+          NUGET_USER: ${{ secrets.NUGET_GITHUB_USERNAME }}
+          NUGET_TOKEN: ${{ secrets.NUGET_GITHUB_TOKEN }}
+        run: |
+          if [ -z "${NUGET_TOKEN}" ]; then
+            dotnet nuget disable source github-vardy-party --configfile NuGet.config
+            exit 0
+          fi
+          # Write credentials into the repo NuGet.config that restore actually uses.
+          # User-level `dotnet nuget add source` is wiped by <clear /> in NuGet.config.
+          USERNAME="${NUGET_USER:-x-access-token}"
+          dotnet nuget update source github-vardy-party \
+            --username "${USERNAME}" \
+            --password "${NUGET_TOKEN}" \
+            --store-password-in-clear-text \
+            --configfile NuGet.config
+
+      - name: Restore
+        if: steps.changes.outputs.docs_only != 'true'
+        run: dotnet restore VardyParty.LocalService.slnx
+
+      - name: Build
+        if: steps.changes.outputs.docs_only != 'true'
+        shell: pwsh
+        env:
+          PUBLISH_RID: ""
+        run: |
+          # Linux matrix legs build LocalService for that RID. The solution build
+          # also compiles InstallerBootstrapper, which is hardcoded to win-x64.
+          if ($env:PUBLISH_RID) {
+            dotnet build VardyParty.LocalService/VardyParty.LocalService.csproj -c Release -r $env:PUBLISH_RID --self-contained true
+          } else {
+            dotnet build VardyParty.LocalService.slnx -c Release --no-restore
+          }
+
+      - name: Test
+        if: steps.changes.outputs.docs_only != 'true'
+        shell: pwsh
+        env:
+          PUBLISH_RID: ""
+        run: |
+          # Only real test projects (exclude *TestClient*). Aggregate failures so a
+          # later green project cannot mask an earlier failed suite (Win/mac FS order
+          # previously hid Playwright.Tests failures behind TestClient exit 0).
+          $testProjects = Get-ChildItem -Recurse -Filter *.csproj | Where-Object {
+            $_.Name -match '\.Tests\.csproj$' -or $_.Name -match '(?<![A-Za-z])Tests?\.csproj$'
+          }
+
+          if (-not $testProjects) {
+            Write-Host 'No test projects found. Skipping tests.'
+            exit 0
+          }
+
+          $failed = $false
+          foreach ($project in $testProjects) {
+            Write-Host "Running tests in $($project.FullName)"
+            # Live Integration tests hit third-party match URLs / need browsers;
+            # keep them opt-in via Category=Integration (and RUN_LIVE_V1_SCRAPE_TESTS=1 in the Strategies repo).
+            # Linux legs did not build the test projects; let dotnet test compile them.
+            $noBuild = @()
+            if (-not $env:PUBLISH_RID) { $noBuild = @('--no-build') }
+            dotnet test $project.FullName -c Release @noBuild --verbosity normal --filter "Category!=Integration"
+            if ($LASTEXITCODE -ne 0) {
+              $failed = $true
+            }
+          }
+
+          if ($failed) {
+            exit 1
+          }
+
+      - name: Warn that macOS failures are informational
+        if: steps.changes.outputs.docs_only != 'true' && (failure())
+        shell: bash
+        run: echo "::warning title=macOS build failed (non-blocking)::macOS is not released yet, so this failure is informational and does not block the PR."
