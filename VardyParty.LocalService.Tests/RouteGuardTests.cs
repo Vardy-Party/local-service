@@ -234,7 +234,7 @@ public sealed class RouteGuardTests
     }
 
     // E2E: the real host with a verified egress and no plugin assembly: the plugin lookup is reached with the proxy open
-    private sealed class VerifiedProbe : IVpnSelfTestProbe
+    internal sealed class VerifiedProbe : IVpnSelfTestProbe
     {
         public Uri? ProxyUrl { get; private set; }
 
@@ -287,6 +287,14 @@ public sealed class RouteGuardTests
 
         public object? Find(IServiceProvider services, string operation) =>
             throwInFind ? throw new InvalidOperationException("plugin contract fault in Find") : new object();
+
+        public Task<object> ResolveAsync(
+            IServiceProvider services, string operation, string targetUrl, string? stream, string? dnsOverHttps, string? proxy, string? connectionId,
+            CancellationToken cancellationToken) => throw new InvalidOperationException("not reached");
+
+        public IAsyncEnumerable<object> StreamAsync(
+            IServiceProvider services, string operation, string pageUrl, string? stream, bool listOnly, bool streamResults,
+            CancellationToken cancellationToken) => throw new InvalidOperationException("not reached");
 
         public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy)
         {
