@@ -81,6 +81,15 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     /// </summary>
     public static readonly TimeSpan OtherFamilyRetryTtl = TimeSpan.FromMinutes(2);
 
+    /// <summary>
+    /// How long a check waits for a retried other-family read before it goes on without it. A working route answers well inside this; a
+    /// black-holed one only ends at the probe's own timeout, and must not hold the gate that long every <see cref="OtherFamilyRetryTtl"/>.
+    /// </summary>
+    internal TimeSpan OtherFamilyRetryGrace { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The retried other-family read that outlived its check; completed when none is running. For tests to wait on.</summary>
+    internal Task LateOtherFamilyRead { get; private set; } = Task.CompletedTask;
+
     /// <summary>Hard bound on reusing the last known direct egress after a failed re-read.</summary>
     public static readonly TimeSpan DirectMaxAge = DirectTtl + DirectTtl;
 
@@ -430,18 +439,68 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         return (null, !result.Ok && result.NoAddressInFamily);
     }
 
+    /// <summary>
+    /// Reads the other family again. The read is not tied to the request: it is waited for only <see cref="OtherFamilyRetryGrace"/>, and
+    /// one that takes longer finishes on its own (<see cref="ApplyLateOtherFamilyAsync"/>). Called with the gate held.
+    /// </summary>
+    private async Task RetryOtherFamilyAsync(VpnSelfTestProbeResult direct, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var read = OtherFamilyAsync(direct, CancellationToken.None);
+        if (await Task.WhenAny(read, Task.Delay(OtherFamilyRetryGrace, _time, cancellationToken)).ConfigureAwait(false) != read)
+        {
+            _directOtherAtUtc = now;
+            LateOtherFamilyRead = ApplyLateOtherFamilyAsync(read, direct);
+            cancellationToken.ThrowIfCancellationRequested();
+            return;
+        }
+
+        var found = await read.ConfigureAwait(false);
+        _directOtherFamily = found.Address;
+        _directOtherDefinitive = found.Definitive;
+        _directOtherAtUtc = now;
+    }
+
+    private async Task ApplyLateOtherFamilyAsync(Task<(VpnSelfTestProbeResult? Address, bool Definitive)> read, VpnSelfTestProbeResult direct)
+    {
+        try
+        {
+            var found = await read.ConfigureAwait(false);
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!ReferenceEquals(_direct, direct))
+                {
+                    return; // a newer baseline has read the other family itself
+                }
+
+                _directOtherFamily = found.Address;
+                _directOtherDefinitive = found.Definitive;
+                if (found.Address is not null)
+                {
+                    // Proofs given meanwhile compared one family only: every connection is checked again, against both.
+                    _verified.Clear();
+                }
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Reading the host's other-family address failed; it is read again later");
+        }
+    }
+
     private async Task<DirectBaseline> DirectAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
         if (_direct is { Ok: true } && now - _directAtUtc < DirectTtl)
         {
-            if (_directOtherFamily is null && !_directOtherDefinitive && now - _directOtherAtUtc >= OtherFamilyRetryTtl)
+            if (_directOtherFamily is null && !_directOtherDefinitive && now - _directOtherAtUtc >= OtherFamilyRetryTtl && LateOtherFamilyRead.IsCompleted)
             {
                 // Nothing was found in the other family last time: look again sooner than the baseline expires, so a one-off failure
-                // is not trusted for the whole baseline TTL. Assigned only after the read completes (a cancelled read changes nothing).
-                var retried = await OtherFamilyAsync(_direct, cancellationToken).ConfigureAwait(false);
-                _directOtherFamily = retried.Address;
-                _directOtherDefinitive = retried.Definitive;
-                _directOtherAtUtc = now;
+                // is not trusted for the whole baseline TTL.
+                await RetryOtherFamilyAsync(_direct, now, cancellationToken).ConfigureAwait(false);
             }
 
             return new DirectBaseline(_direct, _directAtUtc, Stale: false, _directOtherFamily);
