@@ -19,6 +19,7 @@
     </Folder>
     <Folder Name="/Workflows/">
         <File Path=".github/workflows/ci.yml" />
+        <File Path=".github/workflows/macos.yml" />
         <File Path=".github/workflows/publish-runtime-nugets.yml" />
     </Folder>
     <Project Path="packaging/windows/InstallerBootstrapper/InstallerBootstrapper.csproj" />
