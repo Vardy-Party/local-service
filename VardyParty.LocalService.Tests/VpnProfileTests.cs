@@ -236,6 +236,62 @@ public sealed class VpnProfileStoreTests
     }
 
     [Fact]
+    public void Read_WhenSomethingThatCannotBeReadIsAtThePath_IsUnreadableNotAbsent()
+    {
+        // Arrange — a directory where the file belongs is refused on every platform
+        var directory = Path.Combine(Path.GetTempPath(), "vardy-vpn-denied-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(directory, "vpn-profile.dat");
+        Directory.CreateDirectory(path);
+        var store = new VpnProfileStore(path, new VpnProfileProtector(new EphemeralVpnKeySeal()), sealToService: false);
+
+        try
+        {
+            // Act
+            var loaded = store.Read();
+
+            // Assert
+            Assert.True(loaded.Unreadable);
+            Assert.False(loaded.Absent);
+        }
+        finally
+        {
+            DeleteDirectory(directory);
+        }
+    }
+
+    [LinuxFact]
+    public void Read_WhenTheDirectoryMayNotBeSearched_IsUnreadableNotAbsent()
+    {
+        if (!OperatingSystem.IsLinux() || VpnProfileAccess.CurrentEuid() == 0)
+        {
+            return; // root ignores directory modes
+        }
+
+        // Arrange
+        var directory = Path.Combine(Path.GetTempPath(), "vardy-vpn-locked-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(directory, "vpn-profile.dat");
+        var store = new VpnProfileStore(path, new VpnProfileProtector(new EphemeralVpnKeySeal()), sealToService: false);
+
+        try
+        {
+            store.Save(SampleProfile(Convert.ToBase64String(new byte[32])));
+            File.SetUnixFileMode(directory, UnixFileMode.None);
+
+            // Act
+            var loaded = store.Read();
+
+            // Assert
+            Assert.True(loaded.Unreadable);
+            Assert.False(loaded.Absent);
+        }
+        finally
+        {
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            DeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
     public void Read_WhenSealedWithAnotherKey_IsUnreadable()
     {
         // Arrange
