@@ -3,9 +3,9 @@
 # behind it. Run by .github/workflows/update-open-prs-from-main.yml from a full,
 # DISPOSABLE clone whose origin is this repository, with GH_TOKEN set.
 #
-# Never rebases, never force-pushes, never resolves a conflict, never fails the run
-# because one PR could not be updated: conflicts, failed merges and rejected pushes are
-# listed in the run summary.
+# Never rebases, never force-pushes, never resolves a conflict. Every PR is tried and listed
+# in the run summary; then the run fails if a merge, push or CI dispatch failed. A conflict
+# does not fail the run.
 #
 # Env
 #   BASE         branch whose open PRs are updated (default: main)
@@ -25,7 +25,7 @@ git fetch --quiet origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
 base_sha="$(git rev-parse --short "origin/${BASE}")"
 
 rows=()
-updated=0 problems=0 skipped=0
+updated=0 problems=0 skipped=0 errors=0
 
 # PR authors control branch names and git output: keep them out of workflow commands
 # and Markdown table cells.
@@ -90,11 +90,11 @@ while IFS=$'\t' read -r number ref draft head_repo user_type; do
     failed)
       add_row "${number}" "${ref}" "**merge failed**" "$(esc_cell "${detail}")"
       echo "::warning title=PR #${number} could not be merged::$(esc_cmd "${ref}")"
-      problems=$((problems+1)) ;;
+      problems=$((problems+1)); errors=$((errors+1)) ;;
     rejected)
       add_row "${number}" "${ref}" "**push rejected**" "$(esc_cell "${detail}")"
       echo "::warning title=PR #${number} push rejected::$(esc_cmd "${ref}")"
-      problems=$((problems+1)) ;;
+      problems=$((problems+1)); errors=$((errors+1)) ;;
     updated)
       ci_note="CI dispatch disabled"
       if [[ "${DISPATCH_CI}" == "true" ]]; then
@@ -103,7 +103,7 @@ while IFS=$'\t' read -r number ref draft head_repo user_type; do
         else
           ci_note="**CI dispatch failed** (run CI manually)"
           echo "::warning title=PR #${number}::could not dispatch CI on $(esc_cmd "${ref}")"
-          problems=$((problems+1))
+          problems=$((problems+1)); errors=$((errors+1))
         fi
       fi
       add_row "${number}" "${ref}" updated "\`${old_sha}\` → \`${new_sha}\`; ${ci_note}"
@@ -125,4 +125,8 @@ done <<< "${prs}"
   fi
 } | tee -a "${SUMMARY}"
 
+if [[ ${errors} -gt 0 ]]; then
+  echo "::error title=Open PRs not updated::${errors} merge, push or CI dispatch failure(s); see the run summary"
+  exit 1
+fi
 exit 0
