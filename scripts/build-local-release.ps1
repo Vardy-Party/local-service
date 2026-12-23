@@ -763,6 +763,8 @@ function Get-SnapcraftPackBashCommand {
         'set -euo pipefail'
         "cd $(ConvertTo-BashSingleQuoted $SnapDir)"
         'chmod +x local-service/VardyParty.LocalService'
+        # The daemon runs as its own account (#62), so Playwright's driver must be executable by others, as in the public release.
+        "find local-service -type f \( -name 'playwright.sh' -o -path '*/.playwright/node/*/node' \) -exec chmod +x {} +"
         'command -v snapcraft >/dev/null || { echo "snapcraft is not installed" >&2; exit 1; }'
         'rm -rf "$HOME/.cache/snapcraft/download"'
         'if [ "$(id -u)" = 0 ]; then SUDO=; CAN_APT=1; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -n"; CAN_APT=1; else SUDO=; CAN_APT=0; echo "WARN: no root and no passwordless sudo; apt indexes are not refreshed and stage-package 404s are common" >&2; fi'

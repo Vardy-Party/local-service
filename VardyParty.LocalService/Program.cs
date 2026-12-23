@@ -15,6 +15,10 @@ using VardyParty.LocalService.Discovery;
 using VardyParty.LocalService.ScrapeHealth;
 using VardyParty.LocalService.Tls;
 
+// First, before any file or socket: the Linux snap daemon starts as root and continues as the service account (local-service #62).
+VardyParty.LocalService.SnapServiceAccount.DropPrivileges(
+    new VardyParty.LocalService.LinuxSnapHost(), Environment.ProcessPath, Environment.GetCommandLineArgs().Skip(1).ToArray());
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Test and conformance hosts are isolated: a developer's local settings file and user
