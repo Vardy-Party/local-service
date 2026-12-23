@@ -113,7 +113,7 @@ public sealed class PluginProxyHandoffTests
         var connection = "viewer-handoff-" + Guid.NewGuid().ToString("N");
         var probe = new RouteGuardTests.VerifiedProbe();
         var plugins = new RecordingPlugins();
-        var (factory, client, socket, _) = await ShutdownAbortTests.StartRealHostAsync(connection, probe, plugins);
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, probe, plugins);
         await using var _ = factory;
         using var __ = socket;
         using var request = Request(path, connection, "1");
@@ -137,7 +137,7 @@ public sealed class PluginProxyHandoffTests
         // Arrange
         var connection = "viewer-direct-" + Guid.NewGuid().ToString("N");
         var plugins = new RecordingPlugins();
-        var (factory, client, socket, _) = await ShutdownAbortTests.StartRealHostAsync(connection, new RouteGuardTests.VerifiedProbe(), plugins);
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, new RouteGuardTests.VerifiedProbe(), plugins);
         await using var _ = factory;
         using var __ = socket;
         using var request = Request(path, connection, "0");

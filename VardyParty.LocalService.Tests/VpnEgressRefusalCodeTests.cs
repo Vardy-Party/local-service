@@ -196,66 +196,11 @@ public sealed class VpnEgressRefusalCodeTests
     }
 
     // E2E: the real host, real routes and real self-test
-    private static string SampleConf(string endpoint) => $"""
-        [Interface]
-        # Device: Blue Heron
-        PrivateKey = {Convert.ToBase64String(new byte[32])}
-        Address = 10.64.0.2/32
-        DNS = 100.64.0.0
-
-        [Peer]
-        PublicKey = {Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray())}
-        AllowedIPs = 0.0.0.0/0,::0/0
-        Endpoint = {endpoint}
-        """;
-
-    private static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket)> StartRealHostAsync(string connection, Scenario scenario)
-    {
-        var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
-        {
-            services.RemoveAll<IVpnSelfTestProbe>();
-            services.AddSingleton<IVpnSelfTestProbe>(new ScenarioProbe(scenario));
-            var readiness = new BrowserReadiness();
-            readiness.Set(BrowserState.Ready);
-            services.RemoveAll<BrowserReadiness>();
-            services.AddSingleton(readiness);
-            // Only a capturing provider: the Windows event log provider is disposed with the host and throws on a late line.
-            services.RemoveAll<ILoggerProvider>();
-            services.AddSingleton<ILoggerProvider>(new ListLoggerProvider());
-        }));
-        var client = factory.CreateClient();
-        var endpoint = scenario.Mode == VpnEgressProbeMode.ProviderExitAssert ? "gb-lon-wg-001.mullvad.net:51820" : "192.0.2.10:51820";
-        using var put = await client.PutAsJsonAsync("/vpn/profile", new { conf = SampleConf(endpoint) });
-        Assert.Equal(HttpStatusCode.OK, put.StatusCode);
-        using var enable = await client.PostAsJsonAsync("/vpn/enable", new { listenHost = "192.168.55.20", listenPort = 48732 });
-        Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
-        var token = JsonDocument.Parse(await enable.Content.ReadAsStringAsync()).RootElement.GetProperty("tunnelToken").GetString()!;
-
-        var ws = factory.Server.CreateWebSocketClient();
-        ws.ConfigureRequest = request =>
-        {
-            request.Headers["X-Vardy-Connection"] = connection;
-            request.Headers[VpnSession.TunnelTokenHeader] = token;
-        };
-        using var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var socket = await ws.ConnectAsync(new UriBuilder(factory.Server.BaseAddress!) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri, connectCts.Token);
-
-        using var ready = new HttpRequestMessage(HttpMethod.Post, "/vpn/ready");
-        ready.Headers.TryAddWithoutValidation("X-Vardy-Connection", connection);
-        ready.Headers.TryAddWithoutValidation(VpnSession.TunnelTokenHeader, token);
-        ready.Content = JsonContent.Create(new { ready = true });
-        using var readyResponse = await client.SendAsync(ready);
-        Assert.Equal(HttpStatusCode.OK, readyResponse.StatusCode);
-        return (factory, client, socket);
-    }
-
-    private static HttpRequestMessage VpnRequest(HttpMethod method, string path, string connection, HttpContent? content = null)
-    {
-        var request = new HttpRequestMessage(method, path) { Content = content };
-        request.Headers.TryAddWithoutValidation("X-Vardy-Connection", connection);
-        request.Headers.TryAddWithoutValidation("X-Vardy-Vpn", "1");
-        return request;
-    }
+    private static Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket, ListLoggerProvider Log)> StartRealHostAsync(string connection, Scenario scenario) =>
+        RealHostVpnFixture.StartAsync(
+            connection,
+            new ScenarioProbe(scenario),
+            endpoint: scenario.Mode == VpnEgressProbeMode.ProviderExitAssert ? "gb-lon-wg-001.mullvad.net:51820" : RealHostVpnFixture.GenericEndpoint);
 
     [Theory]
     [MemberData(nameof(Names))]
@@ -264,10 +209,10 @@ public sealed class VpnEgressRefusalCodeTests
         // Arrange
         var scenario = ByName(name);
         var connection = "viewer-code-" + Guid.NewGuid().ToString("N");
-        var (factory, client, socket) = await StartRealHostAsync(connection, scenario);
+        var (factory, client, socket, _) = await StartRealHostAsync(connection, scenario);
         await using var _ = factory;
         using var __ = socket;
-        using var request = VpnRequest(HttpMethod.Post, "/vpn/self-test", connection);
+        using var request = RealHostVpnFixture.Request(HttpMethod.Post, "/vpn/self-test", connection);
 
         // Act
         using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
@@ -288,10 +233,10 @@ public sealed class VpnEgressRefusalCodeTests
         // Arrange — an exit on another network and country than the host
         var passing = new Scenario("verified", "", "", new(true, true, "203.0.113.50", null, null, "Exitland", null, Asn: "AS64501", CountryIso: "XL", AsnSource: "echo"), null, VpnEgressProbeMode.Generic);
         var connection = "viewer-pass-" + Guid.NewGuid().ToString("N");
-        var (factory, client, socket) = await StartRealHostAsync(connection, passing);
+        var (factory, client, socket, _) = await StartRealHostAsync(connection, passing);
         await using var _ = factory;
         using var __ = socket;
-        using var request = VpnRequest(HttpMethod.Post, "/vpn/self-test", connection);
+        using var request = RealHostVpnFixture.Request(HttpMethod.Post, "/vpn/self-test", connection);
 
         // Act
         using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
@@ -311,10 +256,10 @@ public sealed class VpnEgressRefusalCodeTests
         // Arrange
         var scenario = ByName(name);
         var connection = "viewer-play-code-" + Guid.NewGuid().ToString("N");
-        var (factory, client, socket) = await StartRealHostAsync(connection, scenario);
+        var (factory, client, socket, _) = await StartRealHostAsync(connection, scenario);
         await using var _ = factory;
         using var __ = socket;
-        using var request = VpnRequest(HttpMethod.Get, "/play/https%3A%2F%2Fexample.test%2Fpage", connection);
+        using var request = RealHostVpnFixture.Request(HttpMethod.Get, "/play/https%3A%2F%2Fexample.test%2Fpage", connection);
 
         // Act
         using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
