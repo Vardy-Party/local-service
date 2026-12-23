@@ -351,7 +351,7 @@ public sealed class VpnEgressStepTests
         await using var _ = factory;
         using var __ = socket;
         using var content = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
-        using var request = ShutdownAbortTests.VpnRequest(new HttpMethod(method), path, connection, content);
+        using var request = RealHostVpnFixture.Request(new HttpMethod(method), path, connection, content);
         using var cancel = new CancellationTokenSource();
         var inFlight = client.SendAsync(request, cancel.Token);
         await probe.Entered.WaitAsync(TimeSpan.FromSeconds(15));
@@ -386,7 +386,7 @@ public sealed class VpnEgressStepTests
         await using var _ = factory;
         using var __ = socket;
         using var content = path == "/v2" ? System.Net.Http.Json.JsonContent.Create(new { pageUrl = "https://example.test/page" }) : null;
-        using var request = ShutdownAbortTests.VpnRequest(new HttpMethod(method), path, connection, content);
+        using var request = RealHostVpnFixture.Request(new HttpMethod(method), path, connection, content);
         var inFlight = client.SendAsync(request);
         await probe.Entered.WaitAsync(TimeSpan.FromSeconds(15));
 

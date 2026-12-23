@@ -378,63 +378,9 @@ public sealed class VpnEgressDualStackTests
     }
 
     // E2E 2: the real host, real /vpn/self-test, a dual-stack host
-    private static string SampleConf() => $"""
-        [Interface]
-        # Device: Blue Heron
-        PrivateKey = {Convert.ToBase64String(new byte[32])}
-        Address = 10.64.0.2/32
-        DNS = 100.64.0.0
-
-        [Peer]
-        PublicKey = {Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray())}
-        AllowedIPs = 0.0.0.0/0,::0/0
-        Endpoint = 192.0.2.10:51820
-        """;
-
-    private static async Task<(WebApplicationFactory<Program> Factory, HttpClient Client, WebSocket Socket)> StartRealHostAsync(string connection, IVpnSelfTestProbe probe)
-    {
-        var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
-        {
-            services.RemoveAll<IVpnSelfTestProbe>();
-            services.AddSingleton(probe);
-            var readiness = new BrowserReadiness();
-            readiness.Set(BrowserState.Ready);
-            services.RemoveAll<BrowserReadiness>();
-            services.AddSingleton(readiness);
-            // Only a capturing provider: the Windows event log provider is disposed with the host and throws on a late line.
-            services.RemoveAll<ILoggerProvider>();
-            services.AddSingleton<ILoggerProvider>(new ListLoggerProvider());
-        }));
-        var client = factory.CreateClient();
-        using var put = await client.PutAsJsonAsync("/vpn/profile", new { conf = SampleConf() });
-        Assert.Equal(HttpStatusCode.OK, put.StatusCode);
-        using var enable = await client.PostAsJsonAsync("/vpn/enable", new { listenHost = "192.168.55.20", listenPort = 48732 });
-        Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
-        var token = JsonDocument.Parse(await enable.Content.ReadAsStringAsync()).RootElement.GetProperty("tunnelToken").GetString()!;
-
-        var ws = factory.Server.CreateWebSocketClient();
-        ws.ConfigureRequest = request =>
-        {
-            request.Headers["X-Vardy-Connection"] = connection;
-            request.Headers[VpnSession.TunnelTokenHeader] = token;
-        };
-        using var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var socket = await ws.ConnectAsync(new UriBuilder(factory.Server.BaseAddress!) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri, connectCts.Token);
-
-        using var ready = new HttpRequestMessage(HttpMethod.Post, "/vpn/ready");
-        ready.Headers.TryAddWithoutValidation("X-Vardy-Connection", connection);
-        ready.Headers.TryAddWithoutValidation(VpnSession.TunnelTokenHeader, token);
-        ready.Content = JsonContent.Create(new { ready = true });
-        using var readyResponse = await client.SendAsync(ready);
-        Assert.Equal(HttpStatusCode.OK, readyResponse.StatusCode);
-        return (factory, client, socket);
-    }
-
     private static async Task<(HttpStatusCode Status, bool EgressOk, string? Detail)> SelfTestAsync(HttpClient client, string connection)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/vpn/self-test");
-        request.Headers.TryAddWithoutValidation("X-Vardy-Connection", connection);
-        request.Headers.TryAddWithoutValidation("X-Vardy-Vpn", "1");
+        using var request = RealHostVpnFixture.Request(HttpMethod.Post, "/vpn/self-test", connection);
         using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var hop = body.RootElement.GetProperty("hops").EnumerateArray().Single(h => h.GetProperty("id").GetString() == VpnSelfTest.HopEgressProbe);
@@ -447,7 +393,7 @@ public sealed class VpnEgressDualStackTests
         // Arrange
         var connection = "viewer-dual-" + Guid.NewGuid().ToString("N");
         var probe = new FamilyProbe(Host(HostV4Ip), ExitWithoutAsn(HostV6Ip), v6: Host(HostV6Ip));
-        var (factory, client, socket) = await StartRealHostAsync(connection, probe);
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, probe);
         await using var _ = factory;
         using var __ = socket;
 
@@ -467,7 +413,7 @@ public sealed class VpnEgressDualStackTests
         // Arrange — First Possum
         var connection = "viewer-possum-" + Guid.NewGuid().ToString("N");
         var probe = new FamilyProbe(Host(HostV4Ip), ExitWithoutAsn("2001:db8:ffff::1"));
-        var (factory, client, socket) = await StartRealHostAsync(connection, probe);
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, probe);
         await using var _ = factory;
         using var __ = socket;
 
