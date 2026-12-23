@@ -113,13 +113,18 @@ Describe 'DocsOnly.ps1 against a real merge commit' {
 Describe 'ci.yml' {
     It 'skips at step level: every step of <Job> after the detection is conditional on it' -ForEach @(
         @{ Job = 'build-and-test' }
-        @{ Job = 'build-and-test-macos' }
+        @{ Job = 'build-and-test-macos'; Workflow = 'macos.yml' }
         @{ Job = 'script-tests' }
         @{ Job = 'snap-e2e' }
         @{ Job = 'pack-shared-nugets' }
     ) {
         # Arrange
-        $body = [regex]::Match($script:Ci, "(?ms)^  $Job`:\n(.*?)(?=^  (#|[a-z])|\z)").Groups[1].Value
+        $yaml = $script:Ci
+        if ($Workflow) {
+            $yaml = (Get-Content -Raw (Join-Path $script:Root '.github' 'workflows' $Workflow)) -replace "`r", ''
+        }
+
+        $body = [regex]::Match($yaml, "(?ms)^  $Job`:\n(.*?)(?=^  (#|[a-z])|\z)").Groups[1].Value
         $steps = @([regex]::Split($body, '(?m)^      - ') | Select-Object -Skip 1)
         $detect = 0..($steps.Count - 1) | Where-Object { $steps[$_] -match 'DocsOnly\.ps1' } | Select-Object -First 1
 
