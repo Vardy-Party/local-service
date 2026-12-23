@@ -18,7 +18,7 @@ public sealed record VpnStoredProfile(
 
 /// <summary>
 /// Result of reading the sealed profile. <see cref="Absent"/> is only a missing file.
-/// A present file that cannot be unwrapped is <see cref="Unreadable"/> and must fail closed.
+/// A file that cannot be reached or unwrapped is <see cref="Unreadable"/> and must fail closed.
 /// </summary>
 public sealed record VpnProfileRead(VpnStoredProfile? Profile, bool Unreadable)
 {
@@ -66,11 +66,7 @@ public sealed class VpnProfileStore(string filePath, IHostShareProtector protect
 
     public VpnProfileRead Read()
     {
-        if (!File.Exists(FilePath))
-        {
-            return VpnProfileRead.Missing;
-        }
-
+        // No File.Exists first: it also answers false when the file or its directory may not be read (issue 26).
         try
         {
             var json = Encoding.UTF8.GetString(protector.Unprotect(File.ReadAllBytes(FilePath)));
@@ -81,6 +77,10 @@ public sealed class VpnProfileStore(string filePath, IHostShareProtector protect
             }
 
             return new VpnProfileRead(profile, false);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return VpnProfileRead.Missing;
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException
                                        or CryptographicException or FormatException or ArgumentException)
