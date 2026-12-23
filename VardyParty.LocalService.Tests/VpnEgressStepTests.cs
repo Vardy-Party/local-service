@@ -21,6 +21,7 @@ namespace VardyParty.LocalService.Tests;
 /// Not pinned: that Program.cs passes the proxy it opened and its own egress delegate to the helper (a two-line call per route, covered
 /// only by the real-host tests below, which would fail if either route skipped it).
 /// </summary>
+[Collection(nameof(ClosedPortCollection))]
 public sealed class VpnEgressStepTests
 {
     internal sealed class FakeProxy : IAsyncDisposable

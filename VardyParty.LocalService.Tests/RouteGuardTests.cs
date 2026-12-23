@@ -23,6 +23,7 @@ namespace VardyParty.LocalService.Tests;
 /// reach the plugin lookup, but no plugin assembly is loaded in the test host, so a throwing <c>Find</c> itself is covered by the body-throws
 /// tests of the helper, not end to end).
 /// </summary>
+[Collection(nameof(ClosedPortCollection))]
 public sealed class RouteGuardTests
 {
     private static Task<IResult> RunAsync(
