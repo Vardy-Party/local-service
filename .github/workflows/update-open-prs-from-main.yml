@@ -8,10 +8,13 @@ name: Update open PRs from main
 #   1. Drafts, forks, bot-authored PRs (type Bot, or branches bot/*),
 #      up-to-date PRs and PRs that conflict with main are skipped and
 #      listed in the run summary. The run never fails because of them.
-#   2. The push uses GITHUB_TOKEN, and a GITHUB_TOKEN push starts no workflows. So
-#      this job dispatches "CI" (workflow_dispatch IS allowed for GITHUB_TOKEN) on each
-#      updated branch, which gives the new head its checks. No PAT; the token only has
-#      contents: write and actions: write.
+#   2. With the secret UPDATE_PRS_TOKEN (a token with Contents and Workflows write on
+#      this repository) the push uses it, so the normal pull_request run starts and
+#      its checks show on the PR. Without the secret the push uses GITHUB_TOKEN, which
+#      starts no workflows, so the job dispatches "CI" (workflow_dispatch) on each
+#      updated branch; GitHub does not show those runs in the PR's checks.
+#   3. A failed merge, a rejected push or a failed dispatch fails the run, after every
+#      PR has been tried. A conflict is not a failure: it is listed for a session.
 #
 # Limits: a merge to main made with GITHUB_TOKEN (by another workflow)
 # starts no workflow, so it does not trigger this one; the next human merge does, or
@@ -51,11 +54,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ github.token }}
+          # The credential git pushes with.
+          token: ${{ secrets.UPDATE_PRS_TOKEN || github.token }}
 
       - name: Merge main into open PR branches
         env:
           GH_TOKEN: ${{ github.token }}
           BASE: main
-          DISPATCH_CI: ${{ github.event_name != 'workflow_dispatch' || inputs.dispatch_ci }}
+          DISPATCH_CI: ${{ secrets.UPDATE_PRS_TOKEN == '' && (github.event_name != 'workflow_dispatch' || inputs.dispatch_ci) }}
         run: bash .github/scripts/update-open-prs-from-main.sh

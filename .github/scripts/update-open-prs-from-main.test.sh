@@ -111,7 +111,8 @@ contains "rejected once: CI dispatched" "$(cat "${ROOT}/w/gh.log")" "--ref f1"
 # 7. push always rejected: branch untouched, listed, run still succeeds
 new_world; branch_off f1 b.txt one; advance_main a.txt newer; pr 1 f1; before="$(tip f1)"
 printf '#!/usr/bin/env bash\necho "moved" >&2\nexit 1\n' > "${ORIGIN}/hooks/pre-receive"; chmod +x "${ORIGIN}/hooks/pre-receive"; run_script
-check "rejected twice: exit 0" "${RC}" 0
+check "rejected twice: run fails" "${RC}" 1
+contains "rejected twice: error annotation" "${OUT}" "::error title=Open PRs not updated"
 check "rejected twice: branch untouched" "$(tip f1)" "${before}"
 contains "rejected twice: listed" "${OUT}" "push rejected"
 contains "rejected twice: says it retried" "${OUT}" "retried"
@@ -120,9 +121,18 @@ check "rejected twice: no CI dispatch" "$(wc -c < "${ROOT}/w/gh.log" | tr -d ' '
 # 8. CI dispatch fails: the merge stays, the failure is reported, run succeeds
 new_world; branch_off f1 b.txt one; advance_main a.txt newer; pr 1 f1
 GH_RUN_EXIT=1 run_script
-check "dispatch failure: exit 0" "${RC}" 0
+check "dispatch failure: run fails" "${RC}" 1
 check "dispatch failure: merge kept" "$(is_ancestor f1)" yes
 contains "dispatch failure: reported" "${OUT}" "CI dispatch failed"
+
+# 8b. a merge that fails without a conflict fails the run, after the other PRs were updated
+new_world; branch_off good b.txt one
+( cd "${SEED}" && git checkout -q --orphan alien && git rm -qrf . && echo x > z.txt && git add z.txt && git commit -qm alien && git push -q origin alien && git checkout -q main )
+advance_main a.txt newer; pr 1 alien; pr 2 good; before="$(tip alien)"; run_script
+check "merge failure: run fails" "${RC}" 1
+contains "merge failure: listed" "${OUT}" "merge failed"
+check "merge failure: branch untouched" "$(tip alien)" "${before}"
+check "merge failure: the other PR is still updated" "$(is_ancestor good)" yes
 
 # 9. no open PRs
 new_world; run_script
