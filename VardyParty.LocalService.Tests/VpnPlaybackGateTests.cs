@@ -198,6 +198,32 @@ public sealed class VpnPlaybackGateTests
         Assert.Equal(expected, wants);
     }
 
+    [Fact]
+    public void AProfileThatCannotBeOpened_IsUnreadableAndKeepsRequestsOffTheHostsOwnNetwork()
+    {
+        // Arrange — a directory where the file belongs: it cannot be opened, and File.Exists says it is not there
+        var directory = Path.Combine(Path.GetTempPath(), "vardy-vpn-gate-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(directory, "vpn-profile.dat");
+        Directory.CreateDirectory(path);
+        var store = new VpnProfileStore(path, new VpnProfileProtector(new EphemeralVpnKeySeal()), sealToService: false);
+        var session = new VpnSession(store, new VpnTunnelHub(), NullLogger<VpnSession>.Instance);
+
+        try
+        {
+            // Act
+            var state = session.ExitState();
+            var requiresExit = session.RequiresExit;
+
+            // Assert
+            Assert.Equal(VpnExitState.Unreadable, state);
+            Assert.True(requiresExit);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private sealed class Harness : IDisposable
     {
         private readonly string _directory;

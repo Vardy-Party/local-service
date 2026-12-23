@@ -258,6 +258,23 @@ public sealed class VpnClientLiaisonBusinessRuleTests
         Assert.Equal(0, h.HostEcho.Requests);
     }
 
+    [Fact(Timeout = 60000)]
+    [Trait("Protocol", "SRV-FC-03")]
+    public async Task WhenTheStoredProfileCannotBeOpened_TheHostSaysOffline_NotThatItNeverHadOne()
+    {
+        // Arrange — the file cannot be opened at all, which File.Exists reports as absent (issue 26)
+        await using var h = await VpnHarness.StartAsync();
+        Directory.CreateDirectory(h.ProfilePath);
+
+        // Act
+        using var play = await h.SendAsync(HttpMethod.Get, PlayPath, TvConnection);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, play.StatusCode);
+        Assert.Equal("vpn exit is offline", await ErrorOf(play));
+        Assert.Equal(0, h.HostEcho.Requests);
+    }
+
     /// <summary>
     /// The compute-share relay: the host agent calls this host's own loopback /v2 and /play for a paired
     /// phone, with the pop-proxy set to the relay tunnel (egress is the phone, not this PC). The guest's
