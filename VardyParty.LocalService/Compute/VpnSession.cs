@@ -564,7 +564,28 @@ public sealed class VpnSession(
         }
     }
 
-    public bool TryMarkExitReady(bool ready, string? token, string? connectionId, out string? error)
+    /// <summary>
+    /// The address to try before <paramref name="connectionId"/> may be marked ready, or null when a ready call would not claim
+    /// the exit anyway (VPN off, wrong token, or its tunnel is not open). Never changes state.
+    /// </summary>
+    public VpnExitEndpoint? ReadyProbeTarget(string? token, string? connectionId)
+    {
+        lock (_gate)
+        {
+            var profile = store.Read().Profile;
+            return profile is { Enabled: true, ListenHost: { } host, ListenPort: { } port }
+                && TokensMatch(profile.TunnelToken, token)
+                && !string.IsNullOrWhiteSpace(connectionId)
+                && hub.IsConnected(connectionId)
+                    ? new VpnExitEndpoint(host, port)
+                    : null;
+        }
+    }
+
+    /// <param name="reached">
+    /// When given, the address that was proven reachable: a claim that has moved to another one since is not marked ready.
+    /// </param>
+    public bool TryMarkExitReady(bool ready, string? token, string? connectionId, out string? error, VpnExitEndpoint? reached = null)
     {
         error = null;
         lock (_gate)
@@ -592,7 +613,8 @@ public sealed class VpnSession(
 
             if (ready)
             {
-                if (string.IsNullOrWhiteSpace(connectionId) || !hub.IsConnected(connectionId))
+                if (string.IsNullOrWhiteSpace(connectionId) || !hub.IsConnected(connectionId)
+                    || (reached is { } proven && proven != new VpnExitEndpoint(read.Profile.ListenHost ?? "", read.Profile.ListenPort ?? 0)))
                 {
                     // Marked ready before the owner's own tunnel was up: keep
                     // the announcement not-ready (the caller sends ready again
