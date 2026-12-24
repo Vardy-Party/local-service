@@ -838,7 +838,7 @@ app.MapGet("/vpn/profile", (VpnSession session, ILogger<Program> requestLogger) 
     return Results.Ok(new { conf, exitDevice = status.ExitDevice, serverLabel = status.ServerLabel });
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
-app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub) =>
+app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub, HttpContext httpContext) =>
 {
     var status = session.Status(includeToken: false);
     var egress = egressGuard.Last;
@@ -849,6 +849,9 @@ app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub
         hasProfile = status.HasProfile,
         unreadable = status.Unreadable,
         exitReady = status.ExitReady,
+        // Additive: whether this service holds the asking connection's /vpn/tunnel socket, so a client
+        // left with a half-open one (after a restart here) restarts it. Null without X-Vardy-Connection.
+        carrierConnected = vpnHub.CarrierConnected(ClientConnectionId(httpContext.Request)),
         exitDevice = status.ExitDevice,
         serverLabel = status.ServerLabel,
         listenHost = status.ListenHost,
