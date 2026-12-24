@@ -582,10 +582,12 @@ public sealed class VpnSession(
         }
     }
 
-    /// <param name="reached">
-    /// When given, the address that was proven reachable: a claim that has moved to another one since is not marked ready.
+    /// <param name="probed">
+    /// When given, the address the service tried to connect to. With <paramref name="ready"/>, a claim that has moved to another
+    /// one since is not marked ready. Without it the connection failed: an owner whose tunnel is open is not a gone owner, so
+    /// the claim goes back to having none seen and no timer releases it.
     /// </param>
-    public bool TryMarkExitReady(bool ready, string? token, string? connectionId, out string? error, VpnExitEndpoint? reached = null)
+    public bool TryMarkExitReady(bool ready, string? token, string? connectionId, out string? error, VpnExitEndpoint? probed = null)
     {
         error = null;
         lock (_gate)
@@ -614,7 +616,7 @@ public sealed class VpnSession(
             if (ready)
             {
                 if (string.IsNullOrWhiteSpace(connectionId) || !hub.IsConnected(connectionId)
-                    || (reached is { } proven && proven != new VpnExitEndpoint(read.Profile.ListenHost ?? "", read.Profile.ListenPort ?? 0)))
+                    || (probed is { } proven && proven != new VpnExitEndpoint(read.Profile.ListenHost ?? "", read.Profile.ListenPort ?? 0)))
                 {
                     // Marked ready before the owner's own tunnel was up: keep
                     // the announcement not-ready (the caller sends ready again
@@ -633,6 +635,12 @@ public sealed class VpnSession(
 
             // Explicit negative: forget any owner (keeps "seen" for blip handling).
             ClearOwnerUnlocked();
+            if (probed is not null && !string.IsNullOrWhiteSpace(connectionId) && hub.IsConnected(connectionId))
+            {
+                _claimOwnerSeen = false;
+                _ownerGoneSinceTimestamp = null;
+            }
+
             return true;
         }
     }

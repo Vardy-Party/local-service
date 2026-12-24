@@ -122,6 +122,30 @@ public sealed class VpnExitReachabilityTests
     }
 
     [Fact]
+    public async Task WhenAConnectedOwnerKeepsFailingTheCheck_ItsClaimIsNotReleasedAsOwnerGone()
+    {
+        // Arrange
+        var reachable = true;
+        var probe = new ScriptedReachability(_ => Task.FromResult(reachable));
+        await using var exit = await Exit.StartAsync(probe, listenPort: 48732);
+        using var first = await exit.MarkReadyAsync();
+        Assert.True(await exit.IsReadyAsync());
+        reachable = false;
+        using var second = await exit.MarkReadyAsync();
+
+        // Act
+        exit.PassOwnerGoneGrace();
+        using var third = await exit.MarkReadyAsync();
+        using var play = await exit.PlayAsWatcherAsync();
+
+        // Assert: still the owner's claim, still closed to watchers, and the owner is still told why.
+        Assert.True(await exit.IsEnabledAsync());
+        Assert.Equal(HttpStatusCode.Conflict, third.StatusCode);
+        Assert.Equal(TcpVpnExitReachabilityProbe.UnreachableError, await ErrorOf(third));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, play.StatusCode);
+    }
+
+    [Fact]
     public async Task WhenTheClaimMovesToAnotherPortWhileItIsChecked_TheNewPortIsNotReady()
     {
         // Arrange
@@ -190,6 +214,28 @@ public sealed class VpnExitReachabilityTests
         Assert.False(await exit.IsReadyAsync());
     }
 
+    [Fact]
+    public async Task AnExitWhosePortStopsAnswering_KeepsItsClaimPastTheOwnerGoneGrace()
+    {
+        // Arrange
+        var listener = Listen(out var port);
+        await using var exit = await Exit.StartAsync(new LoopbackReachability(), port);
+        using (listener)
+        {
+            using var first = await exit.MarkReadyAsync();
+            Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        }
+
+        // Act
+        using var second = await exit.MarkReadyAsync();
+        exit.PassOwnerGoneGrace();
+
+        // Assert
+        Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
+        Assert.True(await exit.IsEnabledAsync());
+        Assert.False(await exit.IsReadyAsync());
+    }
+
     private static TcpListener Listen(out int port)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -229,6 +275,18 @@ public sealed class VpnExitReachabilityTests
             _tcp.CanConnectAsync(exit with { Host = "127.0.0.1" }, cancellationToken);
     }
 
+    /// <summary>A clock that only moves when a test moves it.</summary>
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ticks = TimeSpan.TicksPerHour;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
+    }
+
     /// <summary>The real host with an enabled claim and the owner's tunnel open, not yet marked ready.</summary>
     private sealed class Exit : IAsyncDisposable
     {
@@ -236,18 +294,18 @@ public sealed class VpnExitReachabilityTests
         private HttpClient _client = null!;
         private WebSocket? _tunnel;
         private string _token = "";
+        private readonly ManualClock _clock = new();
 
         public static async Task<Exit> StartAsync(IVpnExitReachabilityProbe probe, int listenPort)
         {
-            var exit = new Exit
-            {
-                _factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
-                    builder.ConfigureTestServices(services =>
-                    {
-                        services.RemoveAll<IVpnExitReachabilityProbe>();
-                        services.AddSingleton(probe);
-                    }))
-            };
+            var exit = new Exit();
+            exit._factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
+                builder.ConfigureTestServices(services =>
+                {
+                    services.RemoveAll<IVpnExitReachabilityProbe>();
+                    services.AddSingleton(probe);
+                    services.AddSingleton<TimeProvider>(exit._clock);
+                }));
             exit._client = exit._factory.CreateClient();
             var conf = $"""
                 [Interface]
@@ -301,10 +359,23 @@ public sealed class VpnExitReachabilityTests
             return await _client.SendAsync(request);
         }
 
-        public async Task<bool> IsReadyAsync()
+        public Task<bool> IsReadyAsync() => StatusAsync("exitReady");
+
+        public Task<bool> IsEnabledAsync() => StatusAsync("enabled");
+
+        /// <summary>Runs the service's own stale-claim sweep before and after the grace has passed on its clock.</summary>
+        public void PassOwnerGoneGrace()
+        {
+            var session = _factory.Services.GetRequiredService<VpnSession>();
+            session.SweepStaleClaim();
+            _clock.Advance(VpnSession.OwnerGoneGrace + TimeSpan.FromSeconds(1));
+            session.SweepStaleClaim();
+        }
+
+        private async Task<bool> StatusAsync(string name)
         {
             using var body = JsonDocument.Parse(await _client.GetStringAsync("/vpn"));
-            return body.RootElement.GetProperty("exitReady").GetBoolean();
+            return body.RootElement.GetProperty(name).GetBoolean();
         }
 
         public ValueTask DisposeAsync()
