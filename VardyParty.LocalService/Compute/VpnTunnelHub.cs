@@ -20,6 +20,10 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null)
     public bool IsConnected(string connectionId) =>
         _clients.TryGetValue(connectionId, out var tunnel) && tunnel.Connected;
 
+    /// <summary><see cref="IsConnected"/> for a caller that may not have named itself: null then, not false.</summary>
+    public bool? CarrierConnected(string? connectionId) =>
+        connectionId is null ? null : IsConnected(connectionId);
+
     public bool HasOpenTunnel() => _clients.Values.Any(tunnel => tunnel.Connected);
 
     /// <summary>
