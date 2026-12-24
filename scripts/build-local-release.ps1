@@ -157,6 +157,7 @@ $pluginManifestPath = Join-Path $repoRoot 'packaging/plugins.json'
 # (Get-NupkgLibAssemblyNames, Add-PluginAssemblies, Save-GitHubNuGetPackage).
 . (Join-Path $repoRoot '.github/scripts/RuntimeNuget.ps1')
 Set-StrictMode -Off
+. (Join-Path $repoRoot '.github/scripts/BuildLocalRelease.ps1')
 
 function Get-PluginManifest {
     $plugins = @(Get-Content -LiteralPath $pluginManifestPath -Raw | ConvertFrom-Json)
@@ -432,19 +433,15 @@ Write-Host ("  SHAs  LS={0} Client={1} Plugins={2}" -f `
 # PFX — Windows MSIX signing only; Linux runs skip it (no PFX file, no prompt)
 $needsWindowsSigning = $IsWindowsHost -and ((-not $SkipLocalService -and -not $SkipLocalServiceWindows) -or (-not $SkipClient))
 if ($needsWindowsSigning) {
-    if ([string]::IsNullOrWhiteSpace($PfxPath)) {
-        # The default PFX lives in the Client repo, even when -SkipClient skips the
-        # Client build (the local-service MSIX is still signed with it).
-        # A failed Client repo lookup above is already reported; do not repeat it.
-        if (-not $clientRepoLookupFailed) {
-            try {
-                $pfxClientRepo = Resolve-SiblingRepo $ClientRepo $clientRepoCandidates
-                $PfxPath = Join-Path $pfxClientRepo 'certs\vardyparty.pfx'
-            }
-            catch {
-                Require-Ok $false "PFX file: no -PfxPath given and the Client repo that holds the default PFX was not found, pass -PfxPath or a valid -ClientRepo ($($_.Exception.Message))"
-            }
-        }
+    # The default PFX lives in the Client repo, even when -SkipClient skips the
+    # Client build (the local-service MSIX is still signed with it).
+    $pfxLookupError = $null
+    $PfxPath = Resolve-DefaultPfxPath -PfxPath $PfxPath -ClientRepo $ClientRepo `
+        -ClientRepoLookupFailed:$clientRepoLookupFailed `
+        -ResolveClientRepo { param($repo) Resolve-SiblingRepo $repo $clientRepoCandidates } `
+        -LookupError ([ref]$pfxLookupError)
+    if ($pfxLookupError) {
+        Require-Ok $false "PFX file: no -PfxPath given and the Client repo that holds the default PFX was not found, pass -PfxPath or a valid -ClientRepo ($pfxLookupError)"
     }
     $pfxFound = -not [string]::IsNullOrWhiteSpace($PfxPath) -and (Test-Path -LiteralPath $PfxPath)
     if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
@@ -497,8 +494,8 @@ if (-not $SkipLocalService) {
     Require-Ok (-not [string]::IsNullOrWhiteSpace($env:AUTH0_AUDIENCE)) 'AUTH0_AUDIENCE is set'
 }
 
-# Client user-secrets (PatchAppSettings)
-if (-not $SkipClient) {
+# Client user-secrets (PatchAppSettings). A failed Client repo lookup is already reported above.
+if (-not $SkipClient -and -not $clientRepoLookupFailed) {
     $clientCsproj = Join-Path $ClientRepo 'VardyParty/VardyParty.csproj'
     $secretsList = & dotnet user-secrets list --project $clientCsproj 2>$null | Out-String
     $hasDomain = $secretsList -match '(?m)^Auth0:Domain\s*='
