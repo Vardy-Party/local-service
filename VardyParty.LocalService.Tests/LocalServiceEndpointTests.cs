@@ -4,6 +4,9 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using VardyParty.LocalService.Compute;
 using VardyParty.LocalService.Client.Discovery;
 
 namespace VardyParty.LocalService.Tests;
@@ -271,5 +274,16 @@ public sealed class LocalServiceWebApplicationFactory : WebApplicationFactory<Pr
         // Placeholder Auth0 values so hosts that disable bypass still start.
         builder.UseSetting("Auth0:Domain", "idp.example.invalid");
         builder.UseSetting("Auth0:Audience", "https://api.example.test");
+        // Route tests announce made-up LAN addresses for the exit; the reachability probe has its own tests.
+        builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IVpnExitReachabilityProbe>();
+            services.AddSingleton<IVpnExitReachabilityProbe>(new ReachableExit());
+        });
+    }
+
+    private sealed class ReachableExit : IVpnExitReachabilityProbe
+    {
+        public Task<bool> CanConnectAsync(VpnExitEndpoint exit, CancellationToken cancellationToken) => Task.FromResult(true);
     }
 }

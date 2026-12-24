@@ -703,6 +703,30 @@ public sealed class VpnSessionStaleClaimTests
         Assert.True(took, error);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void Sweep_AfterAFailedReachabilityCheck_ReleasesOnlyAnOwnerWhoseTunnelIsGone(bool tunnelStillOpen, bool keeps)
+    {
+        // Arrange — a live exit whose port the service can no longer connect to
+        using var harness = new Harness();
+        var token = MakeLiveExit(harness, "owner-a", out var tunnel);
+        if (!tunnelStillOpen)
+            harness.Hub.Abandon("owner-a", tunnel);
+        Assert.True(harness.Session.TryMarkExitReady(false, token, "owner-a", out _, new VpnExitEndpoint(ListenHost, 48732)));
+        harness.Session.SweepStaleClaim();
+
+        // Act
+        harness.Time.Advance(VpnSession.OwnerGoneGrace + TimeSpan.FromSeconds(1));
+        harness.Session.SweepStaleClaim();
+        var status = harness.Session.Status(includeToken: false);
+
+        // Assert — an open tunnel holds the claim; a gone one is released, but only once it was seen ready and lost
+        Assert.False(status.ExitReady);
+        Assert.Equal(keeps, status.Enabled);
+        Assert.Equal(keeps ? null : VpnReleaseReasons.OwnerGone, status.ReleaseReason);
+    }
+
     private static string? MakeLiveKeyHolder(Harness harness, string connectionId) =>
         MakeLiveKeyHolder(harness, connectionId, out _);
 

@@ -237,6 +237,7 @@ builder.Services.AddSingleton(sp => new VpnSession(
     sp.GetRequiredService<ILogger<VpnSession>>(),
     time: sp.GetService<TimeProvider>()));
 builder.Services.AddSingleton<VpnTunnelHub>();
+builder.Services.AddSingleton<IVpnExitReachabilityProbe>(_ => new TcpVpnExitReachabilityProbe());
 builder.Services.AddHostedService<VpnClaimSweeper>();
 builder.Services.AddSingleton<IVpnSelfTestProbe, HttpVpnSelfTestProbe>();
 builder.Services.AddSingleton<VpnEgressGuard>();
@@ -935,9 +936,14 @@ app.MapPost("/vpn/enable", (VpnEnableBody body, VpnSession session, HttpContext 
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName)
     .AddEndpointFilter<VpnProfileRefusalFilter>();
 
-app.MapPost("/vpn/ready", (VpnReadyBody body, VpnSession session, HttpContext httpContext) =>
+app.MapPost("/vpn/ready", async (VpnReadyBody body, VpnSession session, IVpnExitReachabilityProbe reachability, HttpContext httpContext, ILogger<Program> readyLogger) =>
 {
-    if (!session.TryMarkExitReady(body.Ready, PresentedTunnelToken(httpContext.Request), ClientConnectionId(httpContext.Request), out var error))
+    var token = PresentedTunnelToken(httpContext.Request);
+    var connectionId = ClientConnectionId(httpContext.Request);
+    // Watchers connect to the exit directly, so it is only ready when this host can connect to it too.
+    var target = body.Ready ? session.ReadyProbeTarget(token, connectionId) : null;
+    var reached = target is { } exit && await reachability.CanConnectAsync(exit, httpContext.RequestAborted);
+    if (!session.TryMarkExitReady(reached, token, connectionId, out var error, target))
     {
         var code = error switch
         {
@@ -946,6 +952,12 @@ app.MapPost("/vpn/ready", (VpnReadyBody body, VpnSession session, HttpContext ht
             _ => StatusCodes.Status401Unauthorized
         };
         return Results.Json(new { error }, statusCode: code);
+    }
+
+    if (target is { } unreached && !reached)
+    {
+        readyLogger.LogWarning("VPN exit not marked ready: no TCP connection to its proxy on port {Port}", unreached.Port);
+        return Results.Json(new { error = TcpVpnExitReachabilityProbe.UnreachableError }, statusCode: StatusCodes.Status409Conflict);
     }
 
     return Results.Ok(new { exitReady = session.ExitReady });
