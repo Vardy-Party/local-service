@@ -31,6 +31,17 @@ Describe 'update-open-prs-from-main.yml' {
         $found | Should -BeTrue
     }
 
+    It 'reads the token from the main-only pr-updates environment' {
+        # Arrange
+        $pattern = '(?m)^    environment: pr-updates$'
+
+        # Act
+        $found = $script:Yaml -match $pattern
+
+        # Assert
+        $found | Should -BeTrue
+    }
+
     It 'dispatches CI only when there is no UPDATE_PRS_TOKEN' {
         # Arrange
         $pattern = "(?m)^\s*DISPATCH_CI: .*secrets\.UPDATE_PRS_TOKEN == '' && "
