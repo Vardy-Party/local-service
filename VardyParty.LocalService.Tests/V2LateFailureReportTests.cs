@@ -98,6 +98,96 @@ public sealed class V2LateFailureReportTests
         Assert.Equal(200, report.GetProperty("httpStatus").GetInt32());
     }
 
+    // No playlist and no error line (local-service #87)
+
+    [Fact]
+    public async Task WhenNoChipGivesAPlaylist_TheReportIsFailedWith502AndTheResponseIsUnchanged()
+    {
+        // Arrange
+        var reports = new CapturedReports();
+        await using var factory = Host(reports, new FakeEvent("chips"), new FakeEvent("chip"), new FakeEvent("chip"), new FakeEvent("done"));
+        using var client = factory.CreateClient();
+
+        // Act
+        using var response = await client.SendAsync(Request());
+        var lines = (await response.Content.ReadAsStringAsync()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var report = await reports.ReadAsync();
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(4, lines.Length);
+        Assert.DoesNotContain(lines, line => line.Contains("\"error\"", StringComparison.Ordinal));
+        Assert.Equal("failed", report.GetProperty("status").GetString());
+        Assert.Equal(502, report.GetProperty("httpStatus").GetInt32());
+        Assert.Equal("v2 stream failed", report.GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task WhenOneChipOfSeveralGivesAPlaylist_TheReportIsOk()
+    {
+        // Arrange
+        var reports = new CapturedReports();
+        await using var factory = Host(reports, new FakeEvent("chips"), new FakeEvent("chip"), new FakeEvent("chip", Url: Playlist), new FakeEvent("done"));
+        using var client = factory.CreateClient();
+
+        // Act
+        using var response = await client.SendAsync(Request());
+        var report = await reports.ReadAsync();
+
+        // Assert
+        Assert.Equal("ok", report.GetProperty("status").GetString());
+        Assert.Equal(200, report.GetProperty("httpStatus").GetInt32());
+    }
+
+    [Fact]
+    public async Task WhenThePluginWritesNothing_TheReportKeepsThe404()
+    {
+        // Arrange
+        var reports = new CapturedReports();
+        await using var factory = Host(reports);
+        using var client = factory.CreateClient();
+
+        // Act
+        using var response = await client.SendAsync(Request());
+        var report = await reports.ReadAsync();
+
+        // Assert
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal("failed", report.GetProperty("status").GetString());
+        Assert.Equal(404, report.GetProperty("httpStatus").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(200, 502)]
+    [InlineData(404, 404)]
+    public void AStreamWithoutAPlaylistOrAnErrorLine_ReportsAFailure(int responseStatus, int expected)
+    {
+        // Arrange
+        var outcome = new V2StreamOutcome();
+        outcome.Observe(new FakeEvent("chip"));
+        outcome.Observe(new FakeEvent("done"));
+
+        // Act
+        var status = outcome.ReportStatus(responseStatus);
+
+        // Assert
+        Assert.Equal(expected, status);
+    }
+
+    [Fact]
+    public void AStreamWithAPlaylist_ReportsTheResponseStatus()
+    {
+        // Arrange
+        var outcome = new V2StreamOutcome();
+        outcome.Observe(new FakeEvent("chip", Url: Playlist));
+
+        // Act
+        var status = outcome.ReportStatus(200);
+
+        // Assert
+        Assert.Equal(200, status);
+    }
+
     // Unit
 
     [Fact]

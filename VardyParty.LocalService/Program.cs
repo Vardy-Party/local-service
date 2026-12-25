@@ -759,8 +759,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 correlationId, remoteIp, httpContext.Response.StatusCode);
             if (!request.ListOnly)
             {
-                // The response status went out with the first line; a later failure is only in the stream (local-service #85).
-                var outcomeStatus = outcome.FailureStatus ?? httpContext.Response.StatusCode;
+                // The response status went out with the first line; a later failure is only in the stream (local-service #85, #87).
+                var outcomeStatus = outcome.ReportStatus(httpContext.Response.StatusCode);
                 var streamedOk = outcomeStatus is >= 200 and < 300;
                 scrapeHealth.TryReport(
                     scrapeContext,
