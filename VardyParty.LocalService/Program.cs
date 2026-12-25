@@ -730,6 +730,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
             httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
             httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()
                 ?.DisableBuffering();
+            var outcome = new V2StreamOutcome();
             await foreach (var ev in plugins.StreamAsync(httpContext.RequestServices, "v2", pageUrl, request.Stream, request.ListOnly, request.StreamResults, ct))
             {
                 if (!wrote)
@@ -739,6 +740,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                         : StatusCodes.Status200OK;
                     wrote = true;
                 }
+
+                outcome.Observe(ev);
 
                 await httpContext.Response.WriteAsync(JsonSerializer.Serialize(ev, jsonOptions) + "\n", ct);
                 await httpContext.Response.Body.FlushAsync(ct);
@@ -756,7 +759,9 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 correlationId, remoteIp, httpContext.Response.StatusCode);
             if (!request.ListOnly)
             {
-                var streamedOk = httpContext.Response.StatusCode is >= 200 and < 300;
+                // The response status went out with the first line; a later failure is only in the stream (local-service #85).
+                var outcomeStatus = outcome.FailureStatus ?? httpContext.Response.StatusCode;
+                var streamedOk = outcomeStatus is >= 200 and < 300;
                 scrapeHealth.TryReport(
                     scrapeContext,
                     pageUrl,
@@ -764,7 +769,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     StrategyPlugins.StrategyId("v2"),
                     ok: streamedOk,
                     error: streamedOk ? null : "v2 stream failed",
-                    httpStatus: httpContext.Response.StatusCode,
+                    httpStatus: outcomeStatus,
                     durationMs: null);
             }
             return Results.Empty;
