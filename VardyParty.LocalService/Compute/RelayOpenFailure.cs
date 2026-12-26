@@ -11,6 +11,13 @@ internal static class RelayOpenFailure
 {
     public const string Unrecognised = "reason not recognised";
 
+    /// <summary>The wire word when the frame carries a recognised reason, else null. Only a dial the exit made has one.</summary>
+    public static string? DialReason(JsonElement frame) =>
+        frame.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String
+        && reason.GetString() is ("dns" or "refused" or "timeout" or "no-route") and var word
+            ? word
+            : null;
+
     /// <summary>The reason in words, or null when the frame carries none.</summary>
     public static string? Describe(JsonElement frame)
     {
