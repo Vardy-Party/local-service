@@ -29,9 +29,13 @@ internal sealed class RelayLink
     /// <summary>Why the other end could not open the host, when it said.</summary>
     public string? OpenFailure { get; private set; }
 
-    public void SignalOpenFailed(string? why)
+    /// <summary><see cref="RelayOpenFailure.DialReason"/> of the answer, when it had one.</summary>
+    public string? DialReason { get; private set; }
+
+    public void SignalOpenFailed(string? why, string? dialReason = null)
     {
         OpenFailure = why;
+        DialReason = dialReason;
         SignalOpen(false);
     }
 

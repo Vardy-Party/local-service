@@ -112,4 +112,52 @@ public sealed class VpnExitScoreBoardTests
         // Assert
         Assert.All(board.Snapshot(), score => Assert.Empty(score.BlockedHosts));
     }
+
+    [Fact]
+    public void AFullServer_DropsTheHostRecordedLongestAgo()
+    {
+        // Arrange
+        var board = new VpnExitScoreBoard();
+        const string Recent = "recent.example.test";
+        board.RecordOpen(ServerB, Host, opened: true);
+        board.RecordOpen(ServerB, Recent, opened: true);
+        Fail(board, ServerA, VpnExitScoreBoard.BlockedAfterFailures);
+        for (var i = 0; i < VpnExitScoreBoard.BlockedAfterFailures; i++)
+        {
+            board.RecordOpen(ServerA, Recent, opened: false);
+        }
+
+        // Act: one more new host than there is room for beside the two above.
+        for (var i = 0; i < VpnExitScoreBoard.MaxHostsPerServer - 1; i++)
+        {
+            board.RecordOpen(ServerA, $"host{i}.example.test", opened: true);
+        }
+
+        // Assert
+        Assert.Equal([Recent], board.Snapshot().Single(s => s.Server == ServerA).BlockedHosts);
+    }
+
+    [Fact]
+    public void BlockedHosts_AreCapped_WithTheMostFailedKept()
+    {
+        // Arrange
+        var board = new VpnExitScoreBoard();
+        const string Worst = "zz.example.test";
+        var hosts = Enumerable.Range(0, VpnExitScoreBoard.MaxBlockedHosts + 5).Select(i => $"host{i:D3}.example.test").Append(Worst).ToList();
+
+        // Act
+        foreach (var host in hosts)
+        {
+            board.RecordOpen(ServerB, host, opened: true);
+            for (var i = 0; i < VpnExitScoreBoard.BlockedAfterFailures + (host == Worst ? 1 : 0); i++)
+            {
+                board.RecordOpen(ServerA, host, opened: false);
+            }
+        }
+
+        // Assert
+        var blocked = board.Snapshot().Single(s => s.Server == ServerA).BlockedHosts;
+        Assert.Equal(VpnExitScoreBoard.MaxBlockedHosts, blocked.Count);
+        Assert.Equal(Worst, blocked[0]);
+    }
 }

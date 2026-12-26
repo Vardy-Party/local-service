@@ -110,15 +110,16 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null, VpnExitSc
                 exitScores?.RecordOpen(server, host, opened: true);
                 return stream;
             }
-            catch (IOException) when (tunnel.Connected)
+            catch (VpnDialFailedException)
             {
-                // The exit answered open-failed. A dropped tunnel says nothing about the server.
+                // Only a dial the exit says it made counts against the server. The exit also answers open-failed without dialling
+                // (backed off, at its relay cap, its own tunnel down), with no reason; a dropped tunnel has none either.
                 exitScores?.RecordOpen(server, host, opened: false);
                 throw;
             }
         }
 
-        return new PopConnectProxy(Open, Open, RelayStats, logger);
+        return new PopConnectProxy(Open, Open, RelayStats, logger, server);
     }
 
 }
@@ -174,9 +175,10 @@ internal sealed class VpnClientTunnel
             // or the tunnel dropped while waiting: say which, not "offline" for both.
             _links.TryRemove(id, out _);
             var why = link.OpenFailure is { } reason ? $": {reason}" : "";
-            throw new IOException(Connected
+            var message = Connected
                 ? $"vpn exit could not open {host}:{port}{why}"
-                : "vpn exit is offline");
+                : "vpn exit is offline";
+            throw link.DialReason is { } dialled ? new VpnDialFailedException(message, dialled) : new IOException(message);
         }
 
         return link.Stream;
@@ -255,7 +257,7 @@ internal sealed class VpnClientTunnel
         }
         else if (kind == "open-failed")
         {
-            link.SignalOpenFailed(RelayOpenFailure.Describe(frame));
+            link.SignalOpenFailed(RelayOpenFailure.Describe(frame), RelayOpenFailure.DialReason(frame));
             link.Complete();
         }
         else if (kind == "close")
