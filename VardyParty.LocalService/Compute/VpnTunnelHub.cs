@@ -10,7 +10,7 @@ namespace VardyParty.LocalService.Compute;
 /// The tunnel a watching client holds open. The local-service sends CONNECT
 /// along that tunnel. The client carries it to the exit device.
 /// </summary>
-public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null)
+public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null, VpnExitScoreBoard? exitScores = null)
 {
     private readonly ConcurrentDictionary<string, VpnClientTunnel> _clients = new(StringComparer.Ordinal);
 
@@ -94,18 +94,31 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null)
         }
     }
 
-    public PopConnectProxy CreateProxy(string connectionId)
+    /// <summary>A proxy through <paramref name="connectionId"/>'s tunnel. <paramref name="server"/> is the VPN server it leaves from, for scoring.</summary>
+    public PopConnectProxy CreateProxy(string connectionId, string? server = null)
     {
         if (!_clients.TryGetValue(connectionId, out var tunnel) || !tunnel.Connected)
         {
             throw new InvalidOperationException("vpn exit is offline");
         }
 
-        return new PopConnectProxy(
-            (host, port, ct) => tunnel.OpenAsync(host, port, ct),
-            (host, port, ct) => tunnel.OpenAsync(host, port, ct),
-            RelayStats,
-            logger);
+        async Task<Stream> Open(string host, int port, CancellationToken ct)
+        {
+            try
+            {
+                var stream = await tunnel.OpenAsync(host, port, ct).ConfigureAwait(false);
+                exitScores?.RecordOpen(server, host, opened: true);
+                return stream;
+            }
+            catch (IOException) when (tunnel.Connected)
+            {
+                // The exit answered open-failed. A dropped tunnel says nothing about the server.
+                exitScores?.RecordOpen(server, host, opened: false);
+                throw;
+            }
+        }
+
+        return new PopConnectProxy(Open, Open, RelayStats, logger);
     }
 
 }

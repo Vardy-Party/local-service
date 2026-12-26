@@ -236,6 +236,7 @@ builder.Services.AddSingleton(sp => new VpnSession(
     sp.GetRequiredService<VpnTunnelHub>(),
     sp.GetRequiredService<ILogger<VpnSession>>(),
     time: sp.GetService<TimeProvider>()));
+builder.Services.AddSingleton<VpnExitScoreBoard>();
 builder.Services.AddSingleton<VpnTunnelHub>();
 builder.Services.AddSingleton<IVpnExitReachabilityProbe>(_ => new TcpVpnExitReachabilityProbe());
 builder.Services.AddHostedService<VpnClaimSweeper>();
@@ -573,24 +574,28 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
             }
 
             requestLogger.LogInformation(
-                "[{CorrelationId}] /play request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection}",
+                "[{CorrelationId}] /play request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection} exit={ExitServer}",
                 correlationId,
                 remoteIp,
                 targetUrl,
                 streamName is null ? "" : $" (stream={streamName})",
                 PlayDns.DohFlag(dohTemplate),
                 PlayDns.PopFlag(popProxy),
-                connectionId ?? "(none)");
+                connectionId ?? "(none)",
+                playback.Server ?? "(none)");
 
             var result = await plugins.ResolveAsync(httpContext.RequestServices, "play", targetUrl, streamName, dohTemplate, popProxy, connectionId, ct);
             var statusCode = StrategyPlugins.StatusCodeOf(result);
-            requestLogger.LogInformation("[{CorrelationId}] /play response to {RemoteIp}: status {StatusCode}", correlationId, remoteIp, statusCode);
+            var resolved = !string.IsNullOrWhiteSpace(StrategyPlugins.Text(result, "Url"));
+            httpContext.RequestServices.GetRequiredService<VpnExitScoreBoard>().RecordResolve(playback.Server, resolved);
+            requestLogger.LogInformation("[{CorrelationId}] /play response to {RemoteIp}: status {StatusCode} exit={ExitServer}",
+                correlationId, remoteIp, statusCode, playback.Server ?? "(none)");
             scrapeHealth.TryReport(
                 scrapeContext,
                 targetUrl,
                 streamName,
                 StrategyPlugins.StrategyId("play"),
-                ok: !string.IsNullOrWhiteSpace(StrategyPlugins.Text(result, "Url")),
+                ok: resolved,
                 error: StrategyPlugins.Text(result, "Error"),
                 httpStatus: statusCode,
                 durationMs: StrategyPlugins.TimingsTotal(result));
@@ -705,14 +710,15 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
             }
 
             requestLogger.LogInformation(
-                "[{CorrelationId}] /v2 request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection}",
+                "[{CorrelationId}] /v2 request from {RemoteIp} targeting {TargetUrl}{StreamSuffix} doh={Doh} pop={Pop} connection={Connection} exit={ExitServer}",
                 correlationId,
                 remoteIp,
                 pageUrl,
                 string.IsNullOrWhiteSpace(request.Stream) ? "" : $" (stream={request.Stream})",
                 PlayDns.DohFlag(dohTemplate),
                 PlayDns.PopFlag(popProxy),
-                connectionId ?? "(none)");
+                connectionId ?? "(none)",
+                playback.Server ?? "(none)");
 
             using var requestScope = plugins.Begin(httpContext.RequestServices, "v2", dohTemplate, popProxy);
             if (popProxy is not null)
@@ -755,13 +761,14 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     ct);
             }
 
-            requestLogger.LogInformation("[{CorrelationId}] /v2 streamed to {RemoteIp}: status {StatusCode}",
-                correlationId, remoteIp, httpContext.Response.StatusCode);
+            requestLogger.LogInformation("[{CorrelationId}] /v2 streamed to {RemoteIp}: status {StatusCode} exit={ExitServer}",
+                correlationId, remoteIp, httpContext.Response.StatusCode, playback.Server ?? "(none)");
             if (!request.ListOnly)
             {
                 // The response status went out with the first line; a later failure is only in the stream (local-service #85, #87).
                 var outcomeStatus = outcome.ReportStatus(httpContext.Response.StatusCode);
                 var streamedOk = outcomeStatus is >= 200 and < 300;
+                httpContext.RequestServices.GetRequiredService<VpnExitScoreBoard>().RecordResolve(playback.Server, streamedOk);
                 scrapeHealth.TryReport(
                     scrapeContext,
                     pageUrl,
@@ -844,7 +851,7 @@ app.MapGet("/vpn/profile", (VpnSession session, ILogger<Program> requestLogger) 
     return Results.Ok(new { conf, exitDevice = status.ExitDevice, serverLabel = status.ServerLabel });
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
-app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub, HttpContext httpContext) =>
+app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub, VpnExitScoreBoard exitScores, HttpContext httpContext) =>
 {
     var status = session.Status(includeToken: false);
     var egress = egressGuard.Last;
@@ -889,6 +896,15 @@ app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub
             .OrderByDescending(kv => kv.Value.Opened + kv.Value.Failed + kv.Value.Rejected)
             .Take(30)
             .Select(kv => new { host = kv.Key, opened = kv.Value.Opened, failed = kv.Value.Failed, refused = kv.Value.Rejected }),
+        // Additive: per-VPN-server results since LocalService started (local-service #92).
+        exitScores = exitScores.Snapshot().Select(score => new
+        {
+            server = score.Server,
+            current = string.Equals(score.Server, status.ServerLabel, StringComparison.OrdinalIgnoreCase),
+            resolves = score.Resolves,
+            resolved = score.Resolved,
+            blockedHosts = score.BlockedHosts
+        }),
         egress = egress is null ? null : new
         {
             verified = egress.Verified && egress.Error is null,
