@@ -1,10 +1,7 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.Loader;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -20,11 +17,12 @@ public sealed class VpnExitMeasurementFaultTests
 
     // Business rules
     [Fact]
-    public async Task ATunnelThatFaultsWhileClosing_DoesNotEndTheRun()
+    public async Task ACloseTheExitDoesNotConfirm_DoesNotEndTheRun()
     {
         // Arrange
         await using var harness = await VpnMeasurementHarness.StartAsync();
-        harness.Tunnels.FailingToClose.Add(FictionalRelays.Near.Hostname);
+        harness.Hub.MeasureCloseTimeout = TimeSpan.FromMilliseconds(500);
+        harness.Tunnels.Unconfirmed.Add(FictionalRelays.Near.Hostname);
         harness.Tunnels.Readable[FictionalRelays.Far.Hostname] = 8;
 
         // Act
@@ -150,7 +148,7 @@ public sealed class VpnExitMeasurementFaultTests
 
     // End to end
     [Fact]
-    public async Task ShuttingTheHostDown_ClosesTheTunnel()
+    public async Task ShuttingTheHostDown_EndsTheRun()
     {
         // Arrange: held while the first other server is being measured.
         await using var harness = await VpnMeasurementHarness.StartAsync();
@@ -159,7 +157,6 @@ public sealed class VpnExitMeasurementFaultTests
         var measurement = harness.Measurement;
         Assert.Null(measurement.TryStart(harness.Connection, harness.Token));
         await harness.Resolvers.Held.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        var openBefore = harness.Tunnels.Open;
 
         // Act
         await harness.Factory.DisposeAsync();
@@ -167,162 +164,7 @@ public sealed class VpnExitMeasurementFaultTests
         await measurement.Running.WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert: the resolver never answers, so only the shutdown can have ended the run.
-        Assert.Equal(1, openBefore);
-        Assert.Equal(0, harness.Tunnels.Open);
-    }
-}
-
-/// <summary>The <c>wireproxy</c> program and its config never outlive what uses them.</summary>
-public sealed class VpnMeasurementTunnelLifetimeTests : IDisposable
-{
-    private const string Conf = "[Interface]\nPrivateKey = fictional-private-key\nAddress = 10.64.0.2/32\n";
-
-    private readonly string _directory = Path.Combine(Path.GetTempPath(), "vardy-measure-test", Guid.NewGuid().ToString("N"));
-    private readonly List<Process> _children = [];
-
-    public VpnMeasurementTunnelLifetimeTests() => Directory.CreateDirectory(_directory);
-
-    public void Dispose()
-    {
-        foreach (var child in _children)
-        {
-            if (!child.HasExited)
-            {
-                child.Kill(entireProcessTree: true);
-                child.WaitForExit(5000);
-            }
-
-            child.Dispose();
-        }
-
-        Directory.Delete(_directory, recursive: true);
-    }
-
-    /// <summary>A program of this test's own that runs for a minute.</summary>
-    private Process Sleeper()
-    {
-        var start = OperatingSystem.IsWindows() ? new ProcessStartInfo("ping", "-n 60 127.0.0.1") : new ProcessStartInfo("sleep", "60");
-        start.UseShellExecute = false;
-        start.CreateNoWindow = true;
-        start.RedirectStandardOutput = true;
-        start.RedirectStandardError = true;
-        var child = Process.Start(start)!;
-        _children.Add(Process.GetProcessById(child.Id));
-        _ = _children[^1].SafeHandle;
-        return child;
-    }
-
-    // Unit
-    [Fact]
-    public async Task WhenTheConfigCannotBeDeleted_TheProgramIsStopped()
-    {
-        // Arrange
-        var tunnels = new WireproxyMeasurementTunnels("unused", _directory)
-        {
-            Launch = _ => Sleeper(),
-            WaitForPort = (_, _, _) => Task.CompletedTask,
-            DeleteConfig = _ => throw new IOException("fictional: the file is held open")
-        };
-
-        // Act
-        var fault = await Record.ExceptionAsync(() => tunnels.StartAsync(Conf, FictionalRelays.Near, CancellationToken.None));
-
-        // Assert
-        Assert.IsType<IOException>(fault);
-        Assert.True(Assert.Single(_children).WaitForExit(5000));
-    }
-
-    [Fact]
-    public async Task APortSomethingElseAnswers_IsNotTakenForTheProgram()
-    {
-        // Arrange
-        await using var other = new FakeInternet(_ => "");
-        var child = Sleeper();
-        child.Kill(entireProcessTree: true);
-        Assert.True(child.WaitForExit(5000));
-
-        // Act
-        var fault = await Record.ExceptionAsync(
-            () => WireproxyMeasurementTunnels.WaitForPortAsync(new Uri(other.ProxyUrl).Port, child, CancellationToken.None));
-
-        // Assert
-        Assert.IsType<InvalidOperationException>(fault);
-        child.Dispose();
-    }
-
-    // Business rules
-    [Fact]
-    public void AtStart_ARecordedProgramIsEnded_AndItsConfigRemoved()
-    {
-        // Arrange
-        var left = Sleeper();
-        WireproxyMeasurementTunnels.Record(Path.Combine(_directory, "measure-a.pid"), left);
-        File.WriteAllText(Path.Combine(_directory, "measure-a.conf"), Conf);
-        File.WriteAllText(Path.Combine(_directory, "vpn-profile.dat"), "sealed");
-        var tunnels = new WireproxyMeasurementTunnels("unused", _directory);
-
-        // Act
-        tunnels.RemoveLeftovers();
-
-        // Assert
-        Assert.True(_children[0].WaitForExit(5000));
-        Assert.Equal(["vpn-profile.dat"], Directory.GetFiles(_directory).Select(Path.GetFileName));
-        left.Dispose();
-    }
-
-    [Fact]
-    public void AtStart_AProcessThatOnlyReusesTheId_IsLeftAlone()
-    {
-        // Arrange
-        using var other = Sleeper();
-        var earlier = other.StartTime.ToUniversalTime().AddHours(-1).Ticks;
-        File.WriteAllText(Path.Combine(_directory, "measure-b.pid"), $"{other.Id} {earlier}");
-        var tunnels = new WireproxyMeasurementTunnels("unused", _directory);
-
-        // Act
-        tunnels.RemoveLeftovers();
-
-        // Assert
-        Assert.False(other.HasExited);
-        Assert.Empty(Directory.GetFiles(_directory));
-    }
-
-    [Fact]
-    public void OnWindows_TheProgramEndsWhenItsJobCloses()
-    {
-        // Arrange: the job closes with the service's last handle to it, which is what a crash does.
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        using var child = Sleeper();
-        var job = ChildProcessLifetime.CreateKillOnCloseJob()!;
-        var assigned = ChildProcessLifetime.Assign(job, child);
-
-        // Act
-        job.Dispose();
-
-        // Assert
-        Assert.True(assigned);
-        Assert.True(child.WaitForExit(5000));
-    }
-
-    // End to end
-    [Fact]
-    public void StartingTheHost_RemovesAConfigAnEarlierRunLeft()
-    {
-        // Arrange
-        var leftover = Path.Combine(_directory, "measure-c.conf");
-        File.WriteAllText(leftover, Conf);
-        using var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
-            builder.UseSetting("Vpn:ProfilePath", Path.Combine(_directory, "vpn-profile.dat")));
-
-        // Act
-        using var client = factory.CreateClient();
-
-        // Assert
-        Assert.False(File.Exists(leftover));
+        Assert.Equal(VpnMeasurementStates.Cancelled, measurement.Status!.State);
     }
 }
 

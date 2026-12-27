@@ -240,17 +240,11 @@ builder.Services.AddSingleton<VpnExitScoreBoard>();
 builder.Services.AddSingleton<VpnTunnelHub>();
 builder.Services.AddSingleton<IVpnExitReachabilityProbe>(_ => new TcpVpnExitReachabilityProbe());
 builder.Services.AddHostedService<VpnClaimSweeper>();
-// Active measurement of VPN servers (local-service #94). The tunnel config holds the private key, so it goes beside the sealed profile.
+// Active measurement of VPN servers (local-service #94). The exit device runs the tunnels; this service only asks for them.
 builder.Services.AddSingleton<VpnExitSamples>();
-builder.Services.AddSingleton<IVpnMeasurementTunnels>(sp => new WireproxyMeasurementTunnels(
-    builder.Configuration[WireproxyMeasurementTunnels.PathKey] is { Length: > 0 } wireproxy
-        ? wireproxy
-        : WireproxyMeasurementTunnels.DefaultExecutable(),
-    Path.GetDirectoryName(Path.GetFullPath(sp.GetRequiredService<VpnProfileStore>().FilePath))!));
 builder.Services.AddSingleton<IVpnSampleResolvers>(sp => new PluginSampleResolvers(builder.Configuration, sp.GetRequiredService<ILoggerFactory>()));
 builder.Services.AddSingleton<IVpnRelaySource, HttpVpnRelaySource>();
 builder.Services.AddSingleton<VpnExitMeasurement>();
-builder.Services.AddHostedService<VpnMeasurementLeftovers>();
 builder.Services.AddSingleton<IVpnSelfTestProbe, HttpVpnSelfTestProbe>();
 builder.Services.AddSingleton<VpnEgressGuard>();
 
@@ -1204,7 +1198,10 @@ app.Map("/vpn/tunnel", async (HttpContext httpContext, VpnTunnelHub hub, VpnSess
 
     // Accept flushes the 101. ConnectAsync can return before this method continues,
     // so the tunnel is registered first and the socket is bound before the next await.
-    if (!hub.TryRegister(connectionId, out var tunnel) || tunnel is null)
+    var canMeasure = httpContext.Request.Headers[VpnMeasurementTunnel.FeaturesHeader].ToString()
+        .Split(',', StringSplitOptions.TrimEntries)
+        .Contains(VpnMeasurementTunnel.MeasureFeature, StringComparer.OrdinalIgnoreCase);
+    if (!hub.TryRegister(connectionId, out var tunnel, canMeasure) || tunnel is null)
     {
         httpContext.Response.StatusCode = StatusCodes.Status409Conflict;
         await httpContext.Response.WriteAsJsonAsync(new { error = "tunnel is already open" });

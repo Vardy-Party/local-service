@@ -26,14 +26,40 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null, VpnExitSc
 
     public bool HasOpenTunnel() => _clients.Values.Any(tunnel => tunnel.Connected);
 
+    /// <summary>How long the exit has to answer <c>measure-open</c>: its own start limit and a margin.</summary>
+    internal TimeSpan MeasureAnswerTimeout { get; set; } = TimeSpan.FromSeconds(25);
+
+    /// <summary>How long the exit has to confirm <c>measure-close</c>.</summary>
+    internal TimeSpan MeasureCloseTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>True when <paramref name="connectionId"/>'s carrier is the exit itself and can run a measurement tunnel.</summary>
+    public bool CanMeasure(string connectionId) =>
+        _clients.TryGetValue(connectionId, out var tunnel) && tunnel.Connected && tunnel.CanMeasure;
+
+    /// <summary>True while the exit has said measurement tunnel <paramref name="measure"/> is open and not said it is closed.</summary>
+    internal bool MeasurementTunnelIsOpen(string connectionId, int measure) =>
+        _clients.TryGetValue(connectionId, out var tunnel) && tunnel.MeasureIsOpen(measure);
+
+    /// <summary>Asks the exit for a measurement tunnel to <paramref name="relay"/>: its public key and address, nothing else.</summary>
+    /// <exception cref="VpnMeasurementRefusedException">The exit said why it did not start one.</exception>
+    internal Task<VpnMeasurementTunnel> OpenMeasurementTunnelAsync(string connectionId, VpnRelay relay, CancellationToken cancellationToken)
+    {
+        if (!_clients.TryGetValue(connectionId, out var tunnel) || !tunnel.Connected || !tunnel.CanMeasure)
+        {
+            throw new IOException("vpn exit is offline");
+        }
+
+        return VpnMeasurementTunnel.OpenAsync(tunnel, relay, MeasureAnswerTimeout, MeasureCloseTimeout, cancellationToken);
+    }
+
     /// <summary>
     /// Puts <paramref name="connectionId"/> in the map before the websocket handshake.
     /// Accepting the socket flushes the 101 response, and the client can finish
     /// ConnectAsync before the handler runs again.
     /// </summary>
-    internal bool TryRegister(string connectionId, out VpnClientTunnel? tunnel)
+    internal bool TryRegister(string connectionId, out VpnClientTunnel? tunnel, bool canMeasure = false)
     {
-        var created = new VpnClientTunnel();
+        var created = new VpnClientTunnel { CanMeasure = canMeasure };
         if (!TryAddClient(connectionId, created))
         {
             tunnel = null;
@@ -133,6 +159,14 @@ internal sealed class VpnClientTunnel
     private int _nextId;
     private int _live = 1;
 
+    // Measurement tunnels on the exit (protocol section 8). Their ids are separate from stream ids.
+    private readonly ConcurrentDictionary<int, VpnMeasureLink> _measures = new();
+    private readonly ConcurrentDictionary<int, int> _measureStreams = new();
+    private int _nextMeasureId;
+
+    /// <summary>The carrier declared <c>measure</c>. Without it, no measurement frame and no <c>tunnel</c> field is ever sent.</summary>
+    public bool CanMeasure { get; init; }
+
     /// <summary>
     /// True once this tunnel is the map entry. A socket is optional until <see cref="Bind"/>.
     /// After the socket is bound, a closed socket is not connected.
@@ -162,18 +196,133 @@ internal sealed class VpnClientTunnel
     {
         _ = await BoundSocket(cancellationToken).ConfigureAwait(false);
         var id = Interlocked.Increment(ref _nextId);
+        var link = NewLink(id, cancellationToken);
+        await SendTextAsync(new { t = "open", id, host, port }, cancellationToken).ConfigureAwait(false);
+        var opened = await link.Opened.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return Answered(link, opened, host, port);
+    }
+
+    public bool MeasureIsOpen(int measure) => _measures.TryGetValue(measure, out var through) && through.IsOpen;
+
+    /// <summary>A relay open carried by measurement tunnel <paramref name="measure"/>: never by the live one.</summary>
+    public async Task<Stream> OpenThroughAsync(int measure, string host, int port, TimeSpan wait, CancellationToken cancellationToken)
+    {
+        if (!MeasureIsOpen(measure))
+        {
+            throw new IOException("the measurement tunnel is not open");
+        }
+
+        var id = Interlocked.Increment(ref _nextId);
+        var link = NewLink(id, cancellationToken);
+        _measureStreams[id] = measure;
+        bool opened;
+        try
+        {
+            // The send is not cancelled: cancelling a socket send would drop the carrier.
+            await SendTextAsync(new { t = "open", id, host, port, tunnel = measure }, CancellationToken.None)
+                .WaitAsync(wait, cancellationToken).ConfigureAwait(false);
+            opened = await link.Opened.Task.WaitAsync(wait, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            _links.TryRemove(id, out _);
+            _measureStreams.TryRemove(id, out _);
+            link.Stream.Dispose();
+            if (ex is TimeoutException)
+            {
+                throw new IOException($"vpn exit did not answer for {host}:{port}");
+            }
+
+            throw;
+        }
+
+        return Answered(link, opened, host, port);
+    }
+
+    /// <summary>Asks the exit for a measurement tunnel and waits for its answer. Throws when it does not give one.</summary>
+    public async Task<(int Id, VpnMeasureLink Link)> OpenMeasureAsync(
+        string publicKey, string endpoint, TimeSpan wait, CancellationToken cancellationToken)
+    {
+        var id = Interlocked.Increment(ref _nextMeasureId);
+        var link = new VpnMeasureLink();
+        _measures[id] = link;
+        try
+        {
+            if (!Connected)
+            {
+                throw new IOException("vpn exit is offline");
+            }
+
+            await SendTextAsync(new { t = "measure-open", id, publicKey, endpoint }, CancellationToken.None)
+                .WaitAsync(wait, cancellationToken).ConfigureAwait(false);
+            var failure = await link.Answer.Task.WaitAsync(wait, cancellationToken).ConfigureAwait(false);
+            if (failure is not null)
+            {
+                _measures.TryRemove(id, out _);
+                throw new VpnMeasurementRefusedException(failure);
+            }
+
+            return (id, link);
+        }
+        catch (Exception ex) when (ex is not VpnMeasurementRefusedException)
+        {
+            // No answer, or the run stopped while waiting: the exit may still start it, so it is told to close.
+            await CloseMeasureAsync(id, TimeSpan.Zero).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>Closes a measurement tunnel and waits, for a limited time, for the exit to say it has. Never throws.</summary>
+    public async Task CloseMeasureAsync(int id, TimeSpan wait)
+    {
+        if (!_measures.TryGetValue(id, out var link))
+        {
+            return;
+        }
+
+        try
+        {
+            if (!link.Closed.Task.IsCompleted && Connected)
+            {
+                var sent = SendTextAsync(new { t = "measure-close", id }, CancellationToken.None);
+                await sent.WaitAsync(wait > TimeSpan.Zero ? wait : TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                if (wait > TimeSpan.Zero)
+                {
+                    await link.Closed.Task.WaitAsync(wait).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is TimeoutException or WebSocketException or ObjectDisposedException or IOException
+                                       or OperationCanceledException)
+        {
+            // The exit closes it itself after its time limit, or with the carrier.
+        }
+        finally
+        {
+            _measures.TryRemove(id, out _);
+            FailStreams(id);
+        }
+    }
+
+    private RelayLink NewLink(int id, CancellationToken cancellationToken)
+    {
         var link = new RelayLink(
             id,
             payload => SendBinaryAsync(RelayFrames.EncodeData(id, payload), cancellationToken),
             () => SendTextAsync(new { t = "close", id }, CancellationToken.None));
         _links[id] = link;
-        await SendTextAsync(new { t = "open", id, host, port }, cancellationToken).ConfigureAwait(false);
-        var opened = await link.Opened.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return link;
+    }
+
+    private Stream Answered(RelayLink link, bool opened, string host, int port)
+    {
+        var id = link.Id;
         if (!opened)
         {
             // The exit answered open-failed (it could not reach the host through its tunnel),
             // or the tunnel dropped while waiting: say which, not "offline" for both.
             _links.TryRemove(id, out _);
+            _measureStreams.TryRemove(id, out _);
             var why = link.OpenFailure is { } reason ? $": {reason}" : "";
             var message = Connected
                 ? $"vpn exit could not open {host}:{port}{why}"
@@ -192,6 +341,47 @@ internal sealed class VpnClientTunnel
         {
             link.SignalOpen(false);
             link.Complete();
+        }
+
+        foreach (var measure in _measures.Values)
+        {
+            measure.Lost();
+        }
+    }
+
+    /// <summary>A measurement tunnel is gone: what it carried ends, answered or not.</summary>
+    private void FailStreams(int measure)
+    {
+        foreach (var (id, through) in _measureStreams)
+        {
+            if (through == measure && _measureStreams.TryRemove(id, out _) && _links.TryGetValue(id, out var link))
+            {
+                link.SignalOpen(false);
+                link.Complete();
+            }
+        }
+    }
+
+    private void HandleMeasure(string kind, int id, JsonElement frame)
+    {
+        if (!_measures.TryGetValue(id, out var measure))
+        {
+            return;
+        }
+
+        var reason = frame.TryGetProperty("reason", out var why) && why.ValueKind == JsonValueKind.String ? why.GetString() : null;
+        if (kind == "measure-opened")
+        {
+            measure.Opened();
+        }
+        else if (kind == "measure-failed")
+        {
+            measure.Failed(VpnMeasureLink.FailureReason(reason));
+        }
+        else if (kind == "measure-closed")
+        {
+            measure.ClosedByExit(VpnMeasureLink.ClosedReason(reason));
+            FailStreams(id);
         }
     }
 
@@ -245,12 +435,18 @@ internal sealed class VpnClientTunnel
             return;
         }
 
+        var kind = RelayFrames.Kind(frame);
+        if (kind.StartsWith("measure-", StringComparison.Ordinal))
+        {
+            HandleMeasure(kind, id, frame);
+            return;
+        }
+
         if (!_links.TryGetValue(id, out var link))
         {
             return;
         }
 
-        var kind = RelayFrames.Kind(frame);
         if (kind == "opened")
         {
             link.SignalOpen(true);

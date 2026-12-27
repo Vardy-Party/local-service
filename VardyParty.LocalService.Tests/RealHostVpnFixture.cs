@@ -41,7 +41,8 @@ internal static class RealHostVpnFixture
         IPluginHost? plugins = null,
         string endpoint = GenericEndpoint,
         Action<IServiceCollection>? services = null,
-        Action<string>? enabled = null)
+        Action<string>? enabled = null,
+        string? carrierFeatures = null)
     {
         var log = new ListLoggerProvider();
         var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
@@ -84,6 +85,10 @@ internal static class RealHostVpnFixture
         {
             request.Headers["X-Vardy-Connection"] = connection;
             request.Headers[VpnSession.TunnelTokenHeader] = token;
+            if (carrierFeatures is not null)
+            {
+                request.Headers["X-Vardy-Carrier-Features"] = carrierFeatures;
+            }
         };
         using var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var socket = await ws.ConnectAsync(new UriBuilder(factory.Server.BaseAddress!) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri, connectCts.Token);

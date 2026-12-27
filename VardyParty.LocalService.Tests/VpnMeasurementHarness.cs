@@ -159,10 +159,11 @@ internal sealed class FakeInternet : IAsyncDisposable
     }
 }
 
-/// <summary>Tunnels that are fake internets: which links a server can read is all that differs between them.</summary>
-internal sealed class FakeTunnels : IVpnMeasurementTunnels
+/// <summary>The measurement tunnels of the fake exit device: which links a server can read is all that differs between them.</summary>
+internal sealed class FakeTunnels
 {
-    public bool Available { get; set; } = true;
+    /// <summary>False: the carrier does not declare <c>measure</c>.</summary>
+    public bool Available { get; init; } = true;
 
     /// <summary>How many of the sample links each server can read, by host name of the server. Unlisted servers read none.</summary>
     public ConcurrentDictionary<string, int> Readable { get; } = new();
@@ -177,32 +178,28 @@ internal sealed class FakeTunnels : IVpnMeasurementTunnels
 
     public int MostOpen => Volatile.Read(ref _mostOpen);
 
-    public HashSet<string> Failing { get; } = [];
+    /// <summary>What <c>measure-failed</c> says for a server, by host name.</summary>
+    public ConcurrentDictionary<string, string> Failing { get; } = new();
 
-    /// <summary>Servers whose tunnel closes and then reports a fault.</summary>
-    public HashSet<string> FailingToClose { get; } = [];
+    /// <summary>Servers whose <c>measure-open</c> is never answered.</summary>
+    public HashSet<string> Silent { get; } = [];
+
+    /// <summary>Servers whose <c>measure-close</c> is never confirmed.</summary>
+    public HashSet<string> Unconfirmed { get; } = [];
 
     /// <summary>Everything asked of any tunnel.</summary>
     public ConcurrentQueue<string> Requested { get; } = new();
 
-    public async Task<IVpnMeasurementTunnel> StartAsync(string conf, VpnRelay relay, CancellationToken cancellationToken)
+    public void Opened()
     {
-        await Task.Yield();
-        Started.Enqueue(relay);
-        if (Failing.Contains(relay.Hostname))
-        {
-            throw new InvalidOperationException("fictional tunnel fault");
-        }
-
         var open = Interlocked.Increment(ref _open);
-        InterlockedMax(ref _mostOpen, open);
-        var internet = new FakeInternet(address =>
+        int seen;
+        while (open > (seen = Volatile.Read(ref _mostOpen)) && Interlocked.CompareExchange(ref _mostOpen, open, seen) != seen)
         {
-            Requested.Enqueue(address);
-            return Playlist(address, Readable.GetValueOrDefault(relay.Hostname));
-        });
-        return new Tunnel(this, internet, FailingToClose.Contains(relay.Hostname));
+        }
     }
+
+    public void Closed() => Interlocked.Decrement(ref _open);
 
     /// <summary>Link n (from the address's <c>/link-n.m3u8</c>) is readable when n is below <paramref name="readable"/>.</summary>
     public static string? Playlist(string address, int readable)
@@ -210,29 +207,6 @@ internal sealed class FakeTunnels : IVpnMeasurementTunnels
         var name = new Uri(address).Segments[^1];
         var number = int.Parse(name["link-".Length..^".m3u8".Length]);
         return number < readable ? "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" : null;
-    }
-
-    private static void InterlockedMax(ref int target, int value)
-    {
-        int seen;
-        while (value > (seen = Volatile.Read(ref target)) && Interlocked.CompareExchange(ref target, value, seen) != seen)
-        {
-        }
-    }
-
-    private sealed class Tunnel(FakeTunnels owner, FakeInternet internet, bool failsToClose) : IVpnMeasurementTunnel
-    {
-        public string ProxyUrl => internet.ProxyUrl;
-
-        public async ValueTask DisposeAsync()
-        {
-            Interlocked.Decrement(ref owner._open);
-            await internet.DisposeAsync();
-            if (failsToClose)
-            {
-                throw new InvalidOperationException("fictional close fault");
-            }
-        }
     }
 }
 
@@ -338,20 +312,58 @@ internal sealed class ExitProbe(string? exitHostname) : IVpnSelfTestProbe
                 ExitHostname: Hostname is null ? exitHostname : Hostname(), Asn: "AS64501", CountryIso: "XL", AsnSource: "echo"));
 }
 
-/// <summary>Plays the exit device: opens what it is asked and answers each request from <paramref name="answer"/>.</summary>
+/// <summary>Plays the exit device over the real carrier socket: live opens, measurement tunnels and the opens they carry.</summary>
 internal sealed class FakeExitDevice : IAsyncDisposable
 {
     private readonly CancellationTokenSource _stop = new();
+    private readonly SemaphoreSlim _send = new(1, 1);
     private readonly Task _loop;
     private readonly WebSocket _socket;
+    private readonly FakeTunnels _tunnels;
+    private readonly IReadOnlyList<VpnRelay> _relays;
+    private readonly ConcurrentDictionary<int, VpnRelay> _measures = new();
+    private readonly Dictionary<int, VpnRelay> _streams = [];
 
-    public FakeExitDevice(WebSocket socket, Func<string, string?> answer)
+    public FakeExitDevice(WebSocket socket, Func<string, string?> answer, FakeTunnels tunnels, IReadOnlyList<VpnRelay> relays)
     {
         _socket = socket;
+        _tunnels = tunnels;
+        _relays = relays;
         _loop = RunAsync(answer);
     }
 
+    /// <summary>What went out through the live tunnel.</summary>
     public ConcurrentQueue<string> Requested { get; } = new();
+
+    /// <summary>Every text frame the service sent.</summary>
+    public ConcurrentQueue<JsonElement> Frames { get; } = new();
+
+    /// <summary>Closes the open measurement tunnel on the exit's own account.</summary>
+    public async Task CloseByExitAsync(string reason)
+    {
+        foreach (var id in _measures.Keys)
+        {
+            if (_measures.TryRemove(id, out _))
+            {
+                _tunnels.Closed();
+                await SendTextAsync(new { t = "measure-closed", id, reason });
+            }
+        }
+    }
+
+    /// <summary>The carrier goes away, as when the device leaves the network.</summary>
+    public async Task DropAsync()
+    {
+        await _send.WaitAsync();
+        try
+        {
+            await _socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "gone", _stop.Token);
+        }
+        finally
+        {
+            _send.Release();
+        }
+    }
 
     private async Task RunAsync(Func<string, string?> answer)
     {
@@ -363,11 +375,10 @@ internal sealed class FakeExitDevice : IAsyncDisposable
                 var received = await _socket.ReceiveAsync(buffer, _stop.Token);
                 if (received.MessageType == WebSocketMessageType.Text)
                 {
-                    var frame = JsonDocument.Parse(buffer.AsMemory(0, received.Count)).RootElement;
-                    if (frame.GetProperty("t").GetString() == "open")
-                    {
-                        await SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "opened", id = frame.GetProperty("id").GetInt32() }), WebSocketMessageType.Text);
-                    }
+                    using var document = JsonDocument.Parse(buffer.AsMemory(0, received.Count));
+                    var frame = document.RootElement.Clone();
+                    Frames.Enqueue(frame);
+                    await AnswerAsync(frame);
                 }
                 else if (received.MessageType == WebSocketMessageType.Binary
                          && RelayFrames.TryDecodeData(buffer.AsSpan(0, received.Count), out var id, out var payload))
@@ -375,9 +386,13 @@ internal sealed class FakeExitDevice : IAsyncDisposable
                     var request = Encoding.ASCII.GetString(payload).Split(' ');
                     var host = Encoding.ASCII.GetString(payload).Split("Host: ")[1].Split('\r')[0];
                     var address = $"http://{host}{request[1]}";
-                    Requested.Enqueue(address);
-                    await SendAsync(RelayFrames.EncodeData(id, FakeInternet.Response(answer(address))), WebSocketMessageType.Binary);
-                    await SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "close", id }), WebSocketMessageType.Text);
+                    var through = _streams.GetValueOrDefault(id);
+                    (through is null ? Requested : _tunnels.Requested).Enqueue(address);
+                    var body = through is null
+                        ? answer(address)
+                        : FakeTunnels.Playlist(address, _tunnels.Readable.GetValueOrDefault(through.Hostname));
+                    await SendAsync(RelayFrames.EncodeData(id, FakeInternet.Response(body)), WebSocketMessageType.Binary);
+                    await SendTextAsync(new { t = "close", id });
                 }
             }
         }
@@ -387,7 +402,73 @@ internal sealed class FakeExitDevice : IAsyncDisposable
         }
     }
 
-    private Task SendAsync(byte[] data, WebSocketMessageType type) => _socket.SendAsync(data, type, true, _stop.Token);
+    private async Task AnswerAsync(JsonElement frame)
+    {
+        var id = frame.GetProperty("id").GetInt32();
+        switch (frame.GetProperty("t").GetString())
+        {
+            case "measure-open":
+                var key = frame.GetProperty("publicKey").GetString();
+                var endpoint = frame.GetProperty("endpoint").GetString();
+                var relay = _relays.Single(candidate => candidate.PublicKey == key && candidate.Endpoint == endpoint);
+                _tunnels.Started.Enqueue(relay);
+                if (_tunnels.Silent.Contains(relay.Hostname))
+                {
+                    return;
+                }
+
+                if (_tunnels.Failing.TryGetValue(relay.Hostname, out var reason))
+                {
+                    await SendTextAsync(new { t = "measure-failed", id, reason });
+                    return;
+                }
+
+                _measures[id] = relay;
+                _tunnels.Opened();
+                await SendTextAsync(new { t = "measure-opened", id });
+                return;
+            case "measure-close":
+                if (_measures.TryRemove(id, out var closing))
+                {
+                    _tunnels.Closed();
+                    if (!_tunnels.Unconfirmed.Contains(closing.Hostname))
+                    {
+                        await SendTextAsync(new { t = "measure-closed", id, reason = "requested" });
+                    }
+                }
+
+                return;
+            case "open":
+                if (frame.TryGetProperty("tunnel", out var tunnel))
+                {
+                    if (!_measures.TryGetValue(tunnel.GetInt32(), out var carrier))
+                    {
+                        await SendTextAsync(new { t = "open-failed", id });
+                        return;
+                    }
+
+                    _streams[id] = carrier;
+                }
+
+                await SendTextAsync(new { t = "opened", id });
+                return;
+        }
+    }
+
+    private Task SendTextAsync(object frame) => SendAsync(JsonSerializer.SerializeToUtf8Bytes(frame), WebSocketMessageType.Text);
+
+    private async Task SendAsync(byte[] data, WebSocketMessageType type)
+    {
+        await _send.WaitAsync(_stop.Token);
+        try
+        {
+            await _socket.SendAsync(data, type, true, _stop.Token);
+        }
+        finally
+        {
+            _send.Release();
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -412,6 +493,27 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
 
     public VpnExitMeasurement Measurement => Factory.Services.GetRequiredService<VpnExitMeasurement>();
 
+    public VpnTunnelHub Hub => Factory.Services.GetRequiredService<VpnTunnelHub>();
+
+    private static async Task UntilAsync(Func<bool> condition)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (!condition())
+        {
+            await Task.Delay(20, limit.Token);
+        }
+    }
+
+    public Task WaitForMeasureOpenAsync() =>
+        UntilAsync(() => Exit.Frames.Any(frame => frame.GetProperty("t").GetString() == "measure-open"));
+
+    /// <summary>Waits until the service has read a <c>measure-closed</c> for the first tunnel it asked for.</summary>
+    public Task WaitForClosedByExitAsync()
+    {
+        var tunnel = Exit.Frames.First(frame => frame.GetProperty("t").GetString() == "measure-open").GetProperty("id").GetInt32();
+        return UntilAsync(() => !Hub.MeasurementTunnelIsOpen(Connection, tunnel));
+    }
+
     /// <param name="currentReads">How many of the links the exit's own server can read.</param>
     /// <param name="links">How many recent links there are, one per site.</param>
     public static async Task<VpnMeasurementHarness> StartAsync(
@@ -419,11 +521,13 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
         int links = 8,
         string? exitHostname = null,
         VpnRelay[]? relays = null,
-        IPluginHost? plugins = null)
+        IPluginHost? plugins = null,
+        bool canMeasure = true)
     {
-        var tunnels = new FakeTunnels();
+        var tunnels = new FakeTunnels { Available = canMeasure };
+        var all = relays ?? [FictionalRelays.Current, FictionalRelays.Near, FictionalRelays.Far];
         var resolvers = new FakeResolvers();
-        var source = new FakeRelaySource(FictionalRelays.Json(relays ?? [FictionalRelays.Current, FictionalRelays.Near, FictionalRelays.Far]));
+        var source = new FakeRelaySource(FictionalRelays.Json(all));
         var connection = "viewer-measure-" + Guid.NewGuid().ToString("N");
         var token = "";
         var probe = new ExitProbe(exitHostname ?? FictionalRelays.Current.Hostname);
@@ -433,14 +537,13 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
             plugins,
             services: collection =>
             {
-                collection.RemoveAll<IVpnMeasurementTunnels>();
-                collection.AddSingleton<IVpnMeasurementTunnels>(tunnels);
                 collection.RemoveAll<IVpnSampleResolvers>();
                 collection.AddSingleton<IVpnSampleResolvers>(resolvers);
                 collection.RemoveAll<IVpnRelaySource>();
                 collection.AddSingleton<IVpnRelaySource>(source);
             },
-            enabled: issued => token = issued);
+            enabled: issued => token = issued,
+            carrierFeatures: canMeasure ? "measure" : null);
         var samples = factory.Services.GetRequiredService<VpnExitSamples>();
         for (var link = 0; link < links; link++)
         {
@@ -453,7 +556,7 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
             Client = client,
             Connection = connection,
             Token = token,
-            Exit = new FakeExitDevice(socket, address => FakeTunnels.Playlist(address, currentReads)),
+            Exit = new FakeExitDevice(socket, address => FakeTunnels.Playlist(address, currentReads), tunnels, all),
             Log = log,
             Tunnels = tunnels,
             Resolvers = resolvers,

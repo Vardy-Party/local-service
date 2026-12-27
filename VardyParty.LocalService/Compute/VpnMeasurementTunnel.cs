@@ -1,316 +1,115 @@
-using System.ComponentModel;
-using System.Diagnostics;
-using System.Globalization;
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
-
 namespace VardyParty.LocalService.Compute;
 
-/// <summary>A tunnel to one server, used for measuring only, as a loopback HTTP proxy.</summary>
-public interface IVpnMeasurementTunnel : IAsyncDisposable
+/// <summary>The exit answered <c>measure-failed</c>, so no measurement tunnel was started.</summary>
+internal sealed class VpnMeasurementRefusedException(string reason)
+    : IOException($"the exit did not start a measurement tunnel: {reason}")
 {
-    string ProxyUrl { get; }
+    public string Reason { get; } = reason;
 }
 
-/// <summary>Starts measurement tunnels.</summary>
-public interface IVpnMeasurementTunnels
+/// <summary>What the exit has said about one measurement tunnel it was asked for.</summary>
+internal sealed class VpnMeasureLink
 {
-    /// <summary>False when this install cannot run a tunnel of its own.</summary>
-    bool Available { get; }
+    public const string Busy = "busy";
+    public const string Playing = "playing";
+    public const string BadPeer = "bad-peer";
+    public const string StartFailed = "start-failed";
+    public const string NotExit = "not-exit";
 
-    /// <param name="conf">The stored profile. It holds the private key: never log it.</param>
-    Task<IVpnMeasurementTunnel> StartAsync(string conf, VpnRelay relay, CancellationToken cancellationToken);
+    public const string Requested = "requested";
+    public const string TimeLimit = "time-limit";
+    public const string ClaimEnded = "claim-ended";
+    public const string TunnelExited = "tunnel-exited";
 
-    /// <summary>Ends and removes what a service that crashed or was killed left behind. Called at start, before any tunnel.</summary>
-    void RemoveLeftovers()
+    private const string Unknown = "unknown";
+
+    private int _open;
+
+    /// <summary>Null once it is open, else why it is not.</summary>
+    public TaskCompletionSource<string?> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Why the exit closed it.</summary>
+    public TaskCompletionSource<string> Closed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public bool IsOpen => Volatile.Read(ref _open) == 1 && !Closed.Task.IsCompleted;
+
+    public void Opened()
     {
+        Volatile.Write(ref _open, 1);
+        Answer.TrySetResult(null);
     }
-}
 
-/// <summary>Removes a dead run's tunnel program and config as the service starts.</summary>
-internal sealed class VpnMeasurementLeftovers(IVpnMeasurementTunnels tunnels, ILogger<VpnMeasurementLeftovers> logger) : IHostedService
-{
-    public Task StartAsync(CancellationToken cancellationToken)
+    public void Failed(string reason) => Answer.TrySetResult(reason);
+
+    public void ClosedByExit(string reason)
     {
-        try
-        {
-            tunnels.RemoveLeftovers();
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning("Leftovers of an earlier VPN measurement could not be removed: {Error}", ex.Message);
-        }
-
-        return Task.CompletedTask;
+        Answer.TrySetResult(StartFailed);
+        Closed.TrySetResult(reason);
     }
 
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <summary>The carrier went: whatever is waiting on this tunnel fails.</summary>
+    public void Lost()
+    {
+        Volatile.Write(ref _open, 0);
+        Answer.TrySetException(new IOException("vpn exit is offline"));
+        // Observed here: nothing may be waiting any more.
+        _ = Answer.Task.Exception;
+        Closed.TrySetCanceled();
+    }
+
+    // Only the protocol's words are kept: what the exit sent is never repeated in a log as it came.
+    public static string FailureReason(string? sent) => sent is Busy or Playing or BadPeer or StartFailed or NotExit ? sent : Unknown;
+
+    public static string ClosedReason(string? sent) =>
+        sent is Requested or Playing or TimeLimit or ClaimEnded or TunnelExited ? sent : Unknown;
 }
 
 /// <summary>
-/// Runs the <c>wireproxy</c> program for a measurement: the stored profile's key and addresses, with another server as its peer
-/// (local-service #94). The program sits beside the service, or where <c>Vpn:Measurement:WireproxyPath</c> says. The config file
-/// holds the private key, so it is written beside the sealed profile, where only the service can read, and deleted as soon as the
-/// program has started.
-/// <para>
-/// The program must not outlive the service, or it holds a tunnel on the key with no time limit. On Windows it is put in a job
-/// that ends it with the service (<see cref="ChildProcessLifetime"/>). Everywhere its process id and start time are recorded
-/// beside the config, and <see cref="RemoveLeftovers"/> ends it at the next start.
-/// </para>
+/// A tunnel to one server that the exit device runs for measuring, as a loopback proxy here (protocol section 8). It goes through
+/// the same <see cref="PopConnectProxy"/> rules as the live exit, so every server is measured under the same host and port rules,
+/// and every host is opened through the tunnel: never through the live one or the direct network.
 /// </summary>
-public sealed class WireproxyMeasurementTunnels(string executable, string workDirectory) : IVpnMeasurementTunnels
+internal sealed class VpnMeasurementTunnel : IAsyncDisposable
 {
-    public const string PathKey = "Vpn:Measurement:WireproxyPath";
+    /// <summary>The <c>/vpn/tunnel</c> header a carrier declares its features in.</summary>
+    public const string FeaturesHeader = "X-Vardy-Carrier-Features";
 
-    public static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(20);
+    public const string MeasureFeature = "measure";
 
-    private const string Prefix = "measure-";
+    private static readonly TimeSpan OpenTimeout = TimeSpan.FromSeconds(20);
 
-    /// <summary>How far a process's start time may differ between two reads of it.</summary>
-    private static readonly TimeSpan StartTimeTolerance = TimeSpan.FromSeconds(2);
+    private readonly VpnClientTunnel _carrier;
+    private readonly int _id;
+    private readonly TimeSpan _closeWait;
+    private readonly PopConnectProxy _proxy;
 
-    /// <summary>Seams for tests: how the program is started, awaited and its config removed.</summary>
-    internal Func<ProcessStartInfo, Process?> Launch { get; init; } = Process.Start;
-
-    internal Func<int, Process, CancellationToken, Task> WaitForPort { get; init; } = WaitForPortAsync;
-
-    internal Action<string> DeleteConfig { get; init; } = File.Delete;
-
-    public static string DefaultExecutable() =>
-        Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "wireproxy.exe" : "wireproxy");
-
-    public bool Available => File.Exists(executable);
-
-    public async Task<IVpnMeasurementTunnel> StartAsync(string conf, VpnRelay relay, CancellationToken cancellationToken)
+    private VpnMeasurementTunnel(VpnClientTunnel carrier, int id, VpnMeasureLink link, TimeSpan closeWait)
     {
-        var port = FreeLoopbackPort();
-        var name = Path.Combine(workDirectory, Prefix + Guid.NewGuid().ToString("N"));
-        var configPath = name + ".conf";
-        var recordPath = name + ".pid";
-        Process? process = null;
-        try
-        {
-            Directory.CreateDirectory(workDirectory);
-            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
-            if (!OperatingSystem.IsWindows())
-            {
-                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            }
-
-            await using (var stream = new FileStream(configPath, options))
-            {
-                await stream.WriteAsync(Encoding.UTF8.GetBytes(Config(conf, relay, port)), cancellationToken).ConfigureAwait(false);
-            }
-
-            var start = new ProcessStartInfo(executable)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            start.ArgumentList.Add("-c");
-            start.ArgumentList.Add(configPath);
-            process = Launch(start) ?? throw new InvalidOperationException("wireproxy did not start");
-            ChildProcessLifetime.EndWithThisProcess(process);
-            Record(recordPath, process);
-            // Read and dropped so the pipes never fill. It is not logged: it can name what was opened.
-            process.OutputDataReceived += static (_, _) => { };
-            process.ErrorDataReceived += static (_, _) => { };
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-            await WaitForPort(port, process, cancellationToken).ConfigureAwait(false);
-            // Inside the try: a config that cannot be deleted must not leave the program running with nothing to stop it.
-            DeleteConfig(configPath);
-            return new Running(process, $"http://127.0.0.1:{port}", recordPath);
-        }
-        catch
-        {
-            Stop(process, recordPath);
-            TryDelete(configPath, DeleteConfig);
-            throw;
-        }
+        _carrier = carrier;
+        _id = id;
+        _closeWait = closeWait;
+        ClosedByExit = link.Closed.Task;
+        _proxy = new PopConnectProxy(Open, Open);
     }
 
-    public void RemoveLeftovers()
+    public static async Task<VpnMeasurementTunnel> OpenAsync(
+        VpnClientTunnel carrier, VpnRelay relay, TimeSpan answerWait, TimeSpan closeWait, CancellationToken cancellationToken)
     {
-        if (!Directory.Exists(workDirectory))
-        {
-            return;
-        }
-
-        foreach (var record in Directory.GetFiles(workDirectory, Prefix + "*.pid"))
-        {
-            EndRecorded(record);
-            TryDelete(record, File.Delete);
-        }
-
-        foreach (var config in Directory.GetFiles(workDirectory, Prefix + "*.conf"))
-        {
-            TryDelete(config, File.Delete);
-        }
+        var (id, link) = await carrier.OpenMeasureAsync(relay.PublicKey, relay.Endpoint, answerWait, cancellationToken).ConfigureAwait(false);
+        return new VpnMeasurementTunnel(carrier, id, link, closeWait);
     }
 
-    internal static void Record(string recordPath, Process process)
+    public string ProxyUrl => _proxy.ProxyUrl;
+
+    /// <summary>Completes with the exit's reason when the exit says the tunnel is closed.</summary>
+    public Task<string> ClosedByExit { get; }
+
+    public async ValueTask DisposeAsync()
     {
-        try
-        {
-            File.WriteAllText(recordPath, string.Create(CultureInfo.InvariantCulture, $"{process.Id} {process.StartTime.ToUniversalTime().Ticks}"));
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
-        {
-            // already gone
-        }
+        await _proxy.DisposeAsync().ConfigureAwait(false);
+        await _carrier.CloseMeasureAsync(_id, _closeWait).ConfigureAwait(false);
     }
 
-    /// <summary>Ends the recorded process. The start time must match too: a process id is reused.</summary>
-    private static void EndRecorded(string recordPath)
-    {
-        try
-        {
-            var parts = File.ReadAllText(recordPath).Split(' ');
-            if (parts.Length != 2
-                || !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var id)
-                || !long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var ticks))
-            {
-                return;
-            }
-
-            using var process = Process.GetProcessById(id);
-            if ((process.StartTime.ToUniversalTime() - new DateTime(ticks, DateTimeKind.Utc)).Duration() <= StartTimeTolerance)
-            {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit(5000);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Win32Exception)
-        {
-            // gone, or not ours to open
-        }
-    }
-
-    private static void TryDelete(string path, Action<string> delete)
-    {
-        try
-        {
-            delete(path);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // the next start removes it
-        }
-    }
-
-    /// <summary>
-    /// The wireproxy config: from the profile only the interface's key, addresses, DNS and MTU (no scripts or routes), and
-    /// <paramref name="relay"/> as the one peer.
-    /// </summary>
-    internal static string Config(string conf, VpnRelay relay, int proxyPort)
-    {
-        var config = new StringBuilder("[Interface]\n");
-        var inInterface = false;
-        foreach (var raw in conf.Split('\n'))
-        {
-            var line = raw.Trim();
-            if (line.StartsWith('['))
-            {
-                inInterface = line.Equals("[Interface]", StringComparison.OrdinalIgnoreCase);
-                continue;
-            }
-
-            var split = line.IndexOf('=');
-            if (inInterface && split > 0 && line[..split].Trim().ToLowerInvariant() is "privatekey" or "address" or "dns" or "mtu")
-            {
-                config.Append(line).Append('\n');
-            }
-        }
-
-        config.Append("\n[Peer]\n")
-            .Append("PublicKey = ").Append(relay.PublicKey).Append('\n')
-            .Append("AllowedIPs = 0.0.0.0/0,::/0\n")
-            .Append("Endpoint = ").Append(relay.Endpoint).Append('\n')
-            .Append("\n[http]\n")
-            .Append("BindAddress = 127.0.0.1:").Append(proxyPort).Append('\n');
-        return config.ToString();
-    }
-
-    private static int FreeLoopbackPort()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
-    }
-
-    internal static async Task WaitForPortAsync(int port, Process process, CancellationToken cancellationToken)
-    {
-        var clock = Stopwatch.StartNew();
-        while (clock.Elapsed < StartTimeout)
-        {
-            if (process.HasExited)
-            {
-                throw new InvalidOperationException($"wireproxy exited with code {process.ExitCode}");
-            }
-
-            try
-            {
-                using var probe = new TcpClient();
-                await probe.ConnectAsync(IPAddress.Loopback, port, cancellationToken).ConfigureAwait(false);
-                if (!process.HasExited)
-                {
-                    return;
-                }
-
-                // Something else holds the port: the next pass reports the exit.
-            }
-            catch (SocketException)
-            {
-                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        throw new TimeoutException("wireproxy did not open its proxy port");
-    }
-
-    private static void Stop(Process? process, string recordPath)
-    {
-        if (process is null)
-        {
-            return;
-        }
-
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit(5000);
-            }
-
-            if (process.HasExited)
-            {
-                TryDelete(recordPath, File.Delete);
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            // already gone
-            TryDelete(recordPath, File.Delete);
-        }
-
-        process.Dispose();
-    }
-
-    private sealed class Running(Process process, string proxyUrl, string recordPath) : IVpnMeasurementTunnel
-    {
-        public string ProxyUrl => proxyUrl;
-
-        public ValueTask DisposeAsync()
-        {
-            Stop(process, recordPath);
-            return ValueTask.CompletedTask;
-        }
-    }
+    private Task<Stream> Open(string host, int port, CancellationToken cancellationToken) =>
+        _carrier.OpenThroughAsync(_id, host, port, OpenTimeout, cancellationToken);
 }

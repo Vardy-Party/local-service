@@ -39,7 +39,7 @@ public static class VpnMeasurementReasons
     public const string Playing = "playing";
     public const string ExitNotReady = "exit-not-ready";
     public const string NotTheOwner = "not-the-exit-owner";
-    public const string NoTunnelProgram = "no-tunnel-program";
+    public const string ExitCannotMeasure = "exit-cannot-measure";
     public const string NoScraper = "no-scraper";
     public const string BrowserInstalling = "browser-installing";
     public const string TooFewSamples = "too-few-recent-links";
@@ -74,10 +74,10 @@ public sealed record VpnMeasurementStatus(
 /// </para>
 /// <para>
 /// Traffic: the current server is measured through the live exit itself, never through a second tunnel to it, which could take
-/// the live one's place on the server. Every other server is measured through a tunnel of its own, one at a time. The relay list
-/// is read through the live exit. Nothing falls back to the direct network. Another server's traffic passes the same
-/// <see cref="PopConnectProxy"/> rules as the live exit's (<see cref="VpnMeasurementProxy"/>), and the exit is asked again which
-/// server is live before each tunnel.
+/// the live one's place on the server. Every other server is measured through a tunnel the exit device runs for it, one at a
+/// time (<see cref="VpnMeasurementTunnel"/>). The relay list is read through the live exit. Nothing falls back to the live tunnel
+/// or the direct network. Another server's traffic passes the same <see cref="PopConnectProxy"/> rules as the live exit's, and
+/// the exit is asked again which server is live before each tunnel.
 /// </para>
 /// </summary>
 public sealed class VpnExitMeasurement(
@@ -86,7 +86,6 @@ public sealed class VpnExitMeasurement(
     VpnTunnelHub hub,
     VpnEgressGuard egress,
     VpnExitSamples samples,
-    IVpnMeasurementTunnels tunnels,
     IVpnSampleResolvers resolvers,
     IVpnRelaySource relaySource,
     BrowserReadiness browser,
@@ -182,9 +181,9 @@ public sealed class VpnExitMeasurement(
             return VpnMeasurementReasons.NotTheOwner;
         }
 
-        if (!tunnels.Available)
+        if (!hub.CanMeasure(connectionId))
         {
-            return VpnMeasurementReasons.NoTunnelProgram;
+            return VpnMeasurementReasons.ExitCannotMeasure;
         }
 
         if (!resolvers.Available(services))
@@ -203,11 +202,6 @@ public sealed class VpnExitMeasurement(
             return VpnMeasurementReasons.TooFewSamples;
         }
 
-        if (!session.TryReadConf(out var conf, out _))
-        {
-            return VpnMeasurementReasons.ExitNotReady;
-        }
-
         lock (_gate)
         {
             if (_playing > 0)
@@ -220,7 +214,7 @@ public sealed class VpnExitMeasurement(
                 return VpnMeasurementReasons.AlreadyRunning;
             }
 
-            var run = new Run(connectionId, tunnelToken!, server, conf!, links, CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping));
+            var run = new Run(connectionId, tunnelToken!, server, links, CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping));
             _run = run;
             _status = new VpnMeasurementStatus(VpnMeasurementStates.Running, null, _time.GetUtcNow(), null, links.Count, null, [], null);
             run.Task = Task.Run(() => MeasureAsync(run));
@@ -403,30 +397,62 @@ public sealed class VpnExitMeasurement(
 
     private async Task<VpnExitResult> ScoreThroughOwnTunnelAsync(Run run, VpnRelay relay, CancellationToken cancellationToken)
     {
-        IVpnMeasurementTunnel tunnel;
+        VpnMeasurementTunnel tunnel;
         try
         {
-            tunnel = await tunnels.StartAsync(run.Conf, relay, cancellationToken).ConfigureAwait(false);
+            tunnel = await hub.OpenMeasurementTunnelAsync(run.ConnectionId, relay, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            // The message only: it never holds the config.
+            // Playing, or no longer the exit, is not this server's fault and ends the run; so does a lost carrier.
+            StopFor(run, (ex as VpnMeasurementRefusedException)?.Reason);
+            cancellationToken.ThrowIfCancellationRequested();
             logger.LogWarning("VPN exit measurement could not start a tunnel to {Server}: {Error}", relay.Hostname, ex.Message);
             return new VpnExitResult(relay, 0, run.Links.Count);
         }
 
-        try
+        await using (tunnel.ConfigureAwait(false))
         {
-            await using var proxy = VpnMeasurementProxy.Over(tunnel.ProxyUrl);
-            return await ScoreAsync(run, relay, proxy.ProxyUrl, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            await CloseAsync(tunnel, relay).ConfigureAwait(false);
+            // The exit may close it on its own: playback or the claim ending stops the run at once.
+            _ = tunnel.ClosedByExit.ContinueWith(
+                closed => StopFor(run, closed.Result), CancellationToken.None,
+                TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+            var result = await ScoreAsync(run, relay, tunnel.ProxyUrl, cancellationToken).ConfigureAwait(false);
+            if (tunnel.ClosedByExit.IsCompletedSuccessfully)
+            {
+                StopFor(run, tunnel.ClosedByExit.Result);
+            }
+
+            StopFor(run, null);
+            cancellationToken.ThrowIfCancellationRequested();
+            return result;
         }
     }
 
-    /// <summary>A tunnel or resolver that will not close is one server's fault: it is logged and the run goes on.</summary>
+    /// <summary>Stops the run for what the exit said about a measurement tunnel, or for a carrier that has gone.</summary>
+    private void StopFor(Run run, string? exitReason)
+    {
+        var reason = exitReason switch
+        {
+            VpnMeasureLink.Playing => VpnMeasurementReasons.PlaybackStarted,
+            VpnMeasureLink.ClaimEnded or VpnMeasureLink.NotExit => VpnMeasurementReasons.ExitChanged,
+            _ => hub.IsConnected(run.ConnectionId) ? null : VpnMeasurementReasons.ExitChanged
+        };
+        if (reason is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (ReferenceEquals(_run, run))
+            {
+                StopUnlocked(reason);
+            }
+        }
+    }
+
+    /// <summary>A resolver that will not close is one server's fault: it is logged and the run goes on.</summary>
     private async Task CloseAsync(IAsyncDisposable measured, VpnRelay relay)
     {
         try
@@ -528,12 +554,11 @@ public sealed class VpnExitMeasurement(
     }
 
     private sealed class Run(
-        string connectionId, string tunnelToken, string? storedServer, string conf, IReadOnlyList<VpnExitSample> links, CancellationTokenSource cancel)
+        string connectionId, string tunnelToken, string? storedServer, IReadOnlyList<VpnExitSample> links, CancellationTokenSource cancel)
     {
         public string ConnectionId { get; } = connectionId;
         public string TunnelToken { get; } = tunnelToken;
         public string? StoredServer { get; } = storedServer;
-        public string Conf { get; } = conf;
         public IReadOnlyList<VpnExitSample> Links { get; } = links;
         public CancellationTokenSource Cancel { get; } = cancel;
         public string? StoppedBecause { get; set; }

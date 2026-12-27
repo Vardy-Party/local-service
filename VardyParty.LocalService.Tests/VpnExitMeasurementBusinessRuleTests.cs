@@ -103,12 +103,16 @@ public sealed class VpnExitMeasurementBusinessRuleTests
         Assert.Equal(1, harness.Tunnels.MostOpen);
     }
 
-    [Fact]
-    public async Task AServerWhoseTunnelWillNotStart_ReadsNothing_AndTheOthersAreStillTried()
+    [Theory]
+    [InlineData("start-failed")]
+    [InlineData("bad-peer")]
+    [InlineData("busy")]
+    [InlineData("something else")]
+    public async Task AServerWhoseTunnelWillNotStart_ReadsNothing_AndTheOthersAreStillTried(string reason)
     {
         // Arrange
         await using var harness = await VpnMeasurementHarness.StartAsync();
-        harness.Tunnels.Failing.Add(FictionalRelays.Near.Hostname);
+        harness.Tunnels.Failing[FictionalRelays.Near.Hostname] = reason;
         harness.Tunnels.Readable[FictionalRelays.Far.Hostname] = 8;
 
         // Act
@@ -135,16 +139,139 @@ public sealed class VpnExitMeasurementBusinessRuleTests
     }
 
     [Fact]
-    public async Task WithoutATunnelProgram_NothingIsMeasured()
+    public async Task AnExitThatDidNotDeclareIt_IsSentNothing()
     {
-        // Arrange
-        await using var harness = await VpnMeasurementHarness.StartAsync();
-        harness.Tunnels.Available = false;
+        // Arrange: an older Client, which would carry a tunnel's opens over the live one.
+        await using var harness = await VpnMeasurementHarness.StartAsync(canMeasure: false);
 
         // Act
         var refusal = harness.Measurement.TryStart(harness.Connection, harness.Token);
 
         // Assert
-        Assert.Equal(VpnMeasurementReasons.NoTunnelProgram, refusal);
+        Assert.Equal(VpnMeasurementReasons.ExitCannotMeasure, refusal);
+        Assert.Empty(harness.Exit.Frames);
+    }
+
+    [Fact]
+    public async Task TheExit_IsSentTheOtherServersKeyAndAddress_AndNothingFromTheProfile()
+    {
+        // Arrange
+        await using var harness = await VpnMeasurementHarness.StartAsync();
+
+        // Act
+        await harness.MeasureAsync();
+
+        // Assert
+        var asked = harness.Exit.Frames.Where(frame => frame.GetProperty("t").GetString() == "measure-open").ToArray();
+        Assert.Equal(2, asked.Length);
+        Assert.All(asked, frame => Assert.Equal(["t", "id", "publicKey", "endpoint"], frame.EnumerateObject().Select(field => field.Name)));
+    }
+
+    [Theory]
+    [InlineData("playing", VpnMeasurementReasons.PlaybackStarted)]
+    [InlineData("not-exit", VpnMeasurementReasons.ExitChanged)]
+    public async Task AnExitThatIsPlaying_OrNoLongerTheExit_EndsTheRun(string answer, string reason)
+    {
+        // Arrange
+        await using var harness = await VpnMeasurementHarness.StartAsync();
+        harness.Tunnels.Failing[FictionalRelays.Near.Hostname] = answer;
+
+        // Act
+        await harness.MeasureAsync();
+
+        // Assert
+        var status = harness.Measurement.Status!;
+        Assert.Equal((VpnMeasurementStates.Cancelled, reason), (status.State, status.Reason));
+        Assert.Null(status.Recommendation);
+        Assert.Equal([FictionalRelays.Near.Hostname], harness.Tunnels.Started.Select(relay => relay.Hostname));
+    }
+
+    [Theory]
+    [InlineData("playing", VpnMeasurementReasons.PlaybackStarted)]
+    [InlineData("claim-ended", VpnMeasurementReasons.ExitChanged)]
+    public async Task ATunnelTheExitCloses_ForPlaybackOrTheClaim_EndsTheRun(string closed, string reason)
+    {
+        // Arrange: held while the first other server is being measured.
+        await using var harness = await VpnMeasurementHarness.StartAsync();
+        harness.Resolvers.Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Resolvers.HoldFrom = 2;
+        Assert.Null(harness.Measurement.TryStart(harness.Connection, harness.Token));
+        await harness.Resolvers.Held.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act
+        await harness.Exit.CloseByExitAsync(closed);
+        await harness.ResultAsync();
+
+        // Assert
+        var status = harness.Measurement.Status!;
+        Assert.Equal((VpnMeasurementStates.Cancelled, reason), (status.State, status.Reason));
+        Assert.Equal([FictionalRelays.Near.Hostname], harness.Tunnels.Started.Select(relay => relay.Hostname));
+    }
+
+    [Theory]
+    [InlineData("tunnel-exited")]
+    [InlineData("time-limit")]
+    public async Task ATunnelThatEndsByItself_GivesNothingMore_AndIsNeverReplacedByAnotherRoute(string closed)
+    {
+        // Arrange: it closes before any of its links has resolved.
+        await using var harness = await VpnMeasurementHarness.StartAsync(currentReads: 1);
+        harness.Tunnels.Readable[FictionalRelays.Near.Hostname] = 8;
+        harness.Tunnels.Readable[FictionalRelays.Far.Hostname] = 8;
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Resolvers.Hold = hold;
+        harness.Resolvers.HoldFrom = 2;
+        Assert.Null(harness.Measurement.TryStart(harness.Connection, harness.Token));
+        await harness.Resolvers.Held.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act
+        await harness.Exit.CloseByExitAsync(closed);
+        // The closing has been read once the next frame sent after it is answered.
+        await harness.WaitForClosedByExitAsync();
+        hold.SetResult();
+        await harness.ResultAsync();
+
+        // Assert
+        var status = harness.Measurement.Status!;
+        Assert.Equal(VpnMeasurementStates.Done, status.State);
+        Assert.Equal([1, 0, 8], status.Results.Select(result => result.Readable));
+        Assert.Single(harness.Exit.Requested, address => address.EndsWith("/link-0.m3u8", StringComparison.Ordinal));
+        Assert.Equal(8, harness.Exit.Requested.Count);
+    }
+
+    [Fact]
+    public async Task ACarrierThatDrops_EndsTheRun_WithoutWaitingForTheExit()
+    {
+        // Arrange: the exit never answers for the first other server.
+        await using var harness = await VpnMeasurementHarness.StartAsync();
+        harness.Tunnels.Silent.Add(FictionalRelays.Near.Hostname);
+        Assert.Null(harness.Measurement.TryStart(harness.Connection, harness.Token));
+        await harness.WaitForMeasureOpenAsync();
+
+        // Act
+        await harness.Exit.DropAsync();
+        await harness.Measurement.Running.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        var status = harness.Measurement.Status!;
+        Assert.Equal((VpnMeasurementStates.Cancelled, VpnMeasurementReasons.ExitChanged), (status.State, status.Reason));
+    }
+
+    [Fact]
+    public async Task AnExitThatDoesNotAnswer_IsGivenALimitedTime_AndToldToClose()
+    {
+        // Arrange
+        await using var harness = await VpnMeasurementHarness.StartAsync();
+        harness.Hub.MeasureAnswerTimeout = TimeSpan.FromSeconds(2);
+        harness.Tunnels.Silent.Add(FictionalRelays.Near.Hostname);
+        harness.Tunnels.Readable[FictionalRelays.Far.Hostname] = 8;
+
+        // Act
+        await harness.MeasureAsync();
+
+        // Assert
+        Assert.Equal([0, 0, 8], harness.Measurement.Status!.Results.Select(result => result.Readable));
+        var frames = harness.Exit.Frames.Select(frame => (Kind: frame.GetProperty("t").GetString(), Id: frame.GetProperty("id").GetInt32())).ToArray();
+        var unanswered = frames.First(frame => frame.Kind == "measure-open").Id;
+        Assert.Contains(("measure-close", unanswered), frames);
     }
 }

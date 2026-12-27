@@ -1,3 +1,5 @@
+using System.Net;
+using Microsoft.AspNetCore.Http;
 using VardyParty.LocalService.Compute;
 using Xunit;
 
@@ -5,20 +7,6 @@ namespace VardyParty.LocalService.Tests;
 
 public sealed class VpnExitMeasurementUnitTests
 {
-    private const string Conf = """
-        [Interface]
-        # Device: Blue Heron
-        PrivateKey = fictional-private-key
-        Address = 10.64.0.2/32
-        DNS = 100.64.0.1
-        PostUp = fictional-command
-
-        [Peer]
-        PublicKey = old-server-key
-        PresharedKey = old-preshared-key
-        Endpoint = 192.0.2.99:51820
-        """;
-
     private sealed class Clock : TimeProvider
     {
         public DateTimeOffset Now = new(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -218,36 +206,56 @@ public sealed class VpnExitMeasurementUnitTests
         Assert.Empty(internet.Requested);
     }
 
-    [Fact]
-    public void TheTunnelConfig_HasTheProfilesInterface_AndTheOtherServerAsItsOnlyPeer()
+    [Theory]
+    [InlineData("busy", "busy")]
+    [InlineData("playing", "playing")]
+    [InlineData("bad-peer", "bad-peer")]
+    [InlineData("start-failed", "start-failed")]
+    [InlineData("not-exit", "not-exit")]
+    [InlineData("a line the exit made up", "unknown")]
+    [InlineData(null, "unknown")]
+    public void OnlyTheProtocolsFailureWords_AreKept(string? sent, string kept)
     {
         // Arrange
 
         // Act
-        var config = WireproxyMeasurementTunnels.Config(Conf, FictionalRelays.Near, 40000);
+        var reason = VpnMeasureLink.FailureReason(sent);
 
         // Assert
-        Assert.Equal(
-            "[Interface]\nPrivateKey = fictional-private-key\nAddress = 10.64.0.2/32\nDNS = 100.64.0.1\n"
-            + $"\n[Peer]\nPublicKey = {FictionalRelays.Near.PublicKey}\nAllowedIPs = 0.0.0.0/0,::/0\nEndpoint = {FictionalRelays.Near.Endpoint}\n"
-            + "\n[http]\nBindAddress = 127.0.0.1:40000\n",
-            config);
+        Assert.Equal(kept, reason);
     }
 
     [Fact]
-    public async Task ATunnelThatDoesNotStart_LeavesNoConfigBehind()
+    public async Task ALostCarrier_FailsWhateverWaitsOnATunnel()
     {
         // Arrange
-        var directory = Path.Combine(Path.GetTempPath(), "vardy-measure-test", Guid.NewGuid().ToString("N"));
-        var tunnels = new WireproxyMeasurementTunnels(Path.Combine(directory, "missing-program"), directory);
+        var link = new VpnMeasureLink();
 
         // Act
-        var fault = await Record.ExceptionAsync(() => tunnels.StartAsync(Conf, FictionalRelays.Near, CancellationToken.None));
+        link.Lost();
 
         // Assert
-        Assert.False(tunnels.Available);
-        Assert.NotNull(fault);
-        Assert.Empty(Directory.GetFiles(directory));
-        Directory.Delete(directory);
+        await Assert.ThrowsAsync<IOException>(() => link.Answer.Task);
+        Assert.True(link.Closed.Task.IsCanceled);
+        Assert.False(link.IsOpen);
+    }
+
+    [Theory]
+    [InlineData("192.0.2.20", false, true)]
+    [InlineData("192.0.2.20", true, false)]
+    [InlineData("127.0.0.1", false, false)]
+    public void AskingForAMeasurement_PresentsTheTunnelToken_SoItNeverCrossesTheNetworkInClear(string peer, bool https, bool refused)
+    {
+        // Arrange
+        var context = new DefaultHttpContext();
+        context.Request.Path = "/vpn/measure";
+        context.Request.Scheme = https ? "https" : "http";
+        context.Connection.RemoteIpAddress = IPAddress.Parse(peer);
+
+        // Act
+        var result = VpnSecretTransport.Refuses(context);
+
+        // Assert
+        Assert.Equal(refused, result);
     }
 }

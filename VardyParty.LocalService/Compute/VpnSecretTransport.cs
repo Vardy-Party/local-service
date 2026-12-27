@@ -15,7 +15,7 @@ public static class VpnSecretTransport
 
     private static readonly string[] SecretPaths =
     [
-        "/vpn/profile", "/vpn/enable", "/vpn/ready", "/vpn/stage", "/vpn/disable", "/vpn/tunnel"
+        "/vpn/profile", "/vpn/enable", "/vpn/ready", "/vpn/stage", "/vpn/disable", "/vpn/tunnel", "/vpn/measure"
     ];
 
     /// <summary>True when the request reads or presents a VPN secret.</summary>
