@@ -82,6 +82,7 @@ public sealed class VpnExitMeasurementEndToEndTests
     }
 
     [Fact]
+    [Trait("Protocol", "SRV-MSR-02")]
     public async Task AStreamRequest_StopsTheMeasurement_AndItsTunnels()
     {
         // Arrange
@@ -105,6 +106,7 @@ public sealed class VpnExitMeasurementEndToEndTests
     }
 
     [Fact]
+    [Trait("Protocol", "SRV-MSR-02")]
     public async Task TheOwner_CanStopIt()
     {
         // Arrange
@@ -129,6 +131,7 @@ public sealed class VpnExitMeasurementEndToEndTests
     }
 
     [Fact]
+    [Trait("Protocol", "SRV-MSR-02")]
     public async Task SwitchingTheVpnOff_StopsTheMeasurement()
     {
         // Arrange
@@ -151,6 +154,7 @@ public sealed class VpnExitMeasurementEndToEndTests
     [InlineData(null, 8, HttpStatusCode.Unauthorized, VpnMeasurementReasons.NotTheOwner)]
     [InlineData("wrong", 8, HttpStatusCode.Unauthorized, VpnMeasurementReasons.NotTheOwner)]
     [InlineData("owner", VpnExitMeasurement.MinSamples - 1, HttpStatusCode.Conflict, VpnMeasurementReasons.TooFewSamples)]
+    [Trait("Protocol", "SRV-MSR-01")]
     public async Task ARefusedStart_SaysWhy_AndOpensNothing(string? who, int links, HttpStatusCode status, string error)
     {
         // Arrange
@@ -168,6 +172,7 @@ public sealed class VpnExitMeasurementEndToEndTests
     }
 
     [Fact]
+    [Trait("Protocol", "SRV-MSR-01")]
     public async Task WithoutALiveExit_NothingIsMeasured()
     {
         // Arrange

@@ -51,6 +51,7 @@ public static class VpnMeasurementReasons
     public const string ServerUnknown = "current-server-unknown";
     public const string RelayListUnavailable = "relay-list-unavailable";
     public const string TimedOut = "timed-out";
+    public const string NoServerMeasured = "no-server-measured";
     public const string Error = "error";
 }
 
@@ -138,6 +139,9 @@ public sealed class VpnExitMeasurement(
     /// <summary>How long one run may take. A test shortens it.</summary>
     internal TimeSpan TimeLimit { get; set; } = RunTimeout;
 
+    /// <summary>How often a run looks at the claim. A lost carrier does not wait for it. A test lengthens it.</summary>
+    internal TimeSpan ClaimCheckInterval { get; set; } = TimeSpan.FromMilliseconds(500);
+
     /// <summary>Called once an ended run's cancellation source is disposed, for a test to act inside that window.</summary>
     internal Action? RunReleased { get; set; }
 
@@ -196,6 +200,8 @@ public sealed class VpnExitMeasurement(
             return VpnMeasurementReasons.BrowserInstalling;
         }
 
+        // This carrier, not this connection id: a reconnect is a new one, and the exit closed its tunnel with the old one.
+        var carrierLost = hub.CarrierLost(connectionId);
         var links = samples.Take();
         if (links.Count < MinSamples)
         {
@@ -214,7 +220,7 @@ public sealed class VpnExitMeasurement(
                 return VpnMeasurementReasons.AlreadyRunning;
             }
 
-            var run = new Run(connectionId, tunnelToken!, server, links, CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping));
+            var run = new Run(connectionId, carrierLost, tunnelToken!, server, links, CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping));
             _run = run;
             _status = new VpnMeasurementStatus(VpnMeasurementStates.Running, null, _time.GetUtcNow(), null, links.Count, null, [], null);
             run.Task = Task.Run(() => MeasureAsync(run));
@@ -243,6 +249,7 @@ public sealed class VpnExitMeasurement(
         var watcher = WatchClaimAsync(run, watching.Token);
         try
         {
+            using var carrier = run.CarrierLost.Register(() => Stop(run, VpnMeasurementReasons.ExitChanged));
             logger.LogInformation("VPN exit measurement started with {Samples} recent links", run.Links.Count);
             var reason = await MeasureCoreAsync(run, run.Cancel.Token).ConfigureAwait(false);
             run.Cancel.Token.ThrowIfCancellationRequested();
@@ -340,11 +347,7 @@ public sealed class VpnExitMeasurement(
 
                 if (!string.Equals(stillLive, liveHostname, StringComparison.OrdinalIgnoreCase))
                 {
-                    lock (_gate)
-                    {
-                        StopUnlocked(VpnMeasurementReasons.ExitChanged);
-                    }
-
+                    Stop(run, VpnMeasurementReasons.ExitChanged);
                     cancellationToken.ThrowIfCancellationRequested();
                 }
 
@@ -353,12 +356,24 @@ public sealed class VpnExitMeasurement(
                 Add(run, result);
             }
 
+            // No tunnel started for any of them: more of the same would not start either.
+            if (others.TrueForAll(other => other.Tried == 0))
+            {
+                break;
+            }
+
             // Widen only when everything did badly: under a quarter of the links.
             var best = others.Select(other => other.Readable).Append(currentResult.Readable).Max();
             if (best * 4 >= run.Links.Count)
             {
                 break;
             }
+        }
+
+        // Nothing was compared, so there is no advice to give.
+        if (others.Count > 0 && others.TrueForAll(other => other.Tried == 0))
+        {
+            return VpnMeasurementReasons.NoServerMeasured;
         }
 
         Recommend(run, currentResult, others);
@@ -377,7 +392,7 @@ public sealed class VpnExitMeasurement(
     private bool RecommendFromFinished(Run run)
     {
         var results = Status?.Results ?? [];
-        if (results.Count < 2)
+        if (!results.Skip(1).Any(other => other.Tried > 0))
         {
             return false;
         }
@@ -400,6 +415,7 @@ public sealed class VpnExitMeasurement(
         VpnMeasurementTunnel tunnel;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             tunnel = await hub.OpenMeasurementTunnelAsync(run.ConnectionId, relay, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -408,7 +424,7 @@ public sealed class VpnExitMeasurement(
             StopFor(run, (ex as VpnMeasurementRefusedException)?.Reason);
             cancellationToken.ThrowIfCancellationRequested();
             logger.LogWarning("VPN exit measurement could not start a tunnel to {Server}: {Error}", relay.Hostname, ex.Message);
-            return new VpnExitResult(relay, 0, run.Links.Count);
+            return new VpnExitResult(relay, 0, 0);
         }
 
         await using (tunnel.ConfigureAwait(false))
@@ -436,13 +452,17 @@ public sealed class VpnExitMeasurement(
         {
             VpnMeasureLink.Playing => VpnMeasurementReasons.PlaybackStarted,
             VpnMeasureLink.ClaimEnded or VpnMeasureLink.NotExit => VpnMeasurementReasons.ExitChanged,
-            _ => hub.IsConnected(run.ConnectionId) ? null : VpnMeasurementReasons.ExitChanged
+            _ => !run.CarrierLost.IsCancellationRequested && hub.IsConnected(run.ConnectionId) ? null : VpnMeasurementReasons.ExitChanged
         };
-        if (reason is null)
+        if (reason is not null)
         {
-            return;
+            Stop(run, reason);
         }
+    }
 
+    /// <summary>Stops <paramref name="run"/>, and only it, for <paramref name="reason"/>.</summary>
+    private void Stop(Run run, string reason)
+    {
         lock (_gate)
         {
             if (ReferenceEquals(_run, run))
@@ -510,20 +530,13 @@ public sealed class VpnExitMeasurement(
         {
             while (true)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(ClaimCheckInterval, cancellationToken).ConfigureAwait(false);
                 if (session.ExitState(out var server) != VpnExitState.Ready
                     || !string.Equals(server, run.StoredServer, StringComparison.Ordinal)
                     || !session.TunnelTokenMatches(run.TunnelToken)
                     || !hub.IsConnected(run.ConnectionId))
                 {
-                    lock (_gate)
-                    {
-                        if (ReferenceEquals(_run, run))
-                        {
-                            StopUnlocked(VpnMeasurementReasons.ExitChanged);
-                        }
-                    }
-
+                    Stop(run, VpnMeasurementReasons.ExitChanged);
                     return;
                 }
             }
@@ -554,9 +567,10 @@ public sealed class VpnExitMeasurement(
     }
 
     private sealed class Run(
-        string connectionId, string tunnelToken, string? storedServer, IReadOnlyList<VpnExitSample> links, CancellationTokenSource cancel)
+        string connectionId, CancellationToken carrierLost, string tunnelToken, string? storedServer, IReadOnlyList<VpnExitSample> links, CancellationTokenSource cancel)
     {
         public string ConnectionId { get; } = connectionId;
+        public CancellationToken CarrierLost { get; } = carrierLost;
         public string TunnelToken { get; } = tunnelToken;
         public string? StoredServer { get; } = storedServer;
         public IReadOnlyList<VpnExitSample> Links { get; } = links;

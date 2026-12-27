@@ -36,6 +36,14 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null, VpnExitSc
     public bool CanMeasure(string connectionId) =>
         _clients.TryGetValue(connectionId, out var tunnel) && tunnel.Connected && tunnel.CanMeasure;
 
+    /// <summary>Cancelled when the carrier that <paramref name="connectionId"/> has now is gone, even if another takes its place.</summary>
+    internal CancellationToken CarrierLost(string connectionId) =>
+        _clients.TryGetValue(connectionId, out var tunnel) ? tunnel.Lost : new CancellationToken(canceled: true);
+
+    /// <summary>True while the carrier still keeps anything for stream <paramref name="stream"/>.</summary>
+    internal bool HoldsStream(string connectionId, int stream) =>
+        _clients.TryGetValue(connectionId, out var tunnel) && tunnel.HoldsStream(stream);
+
     /// <summary>True while the exit has said measurement tunnel <paramref name="measure"/> is open and not said it is closed.</summary>
     internal bool MeasurementTunnelIsOpen(string connectionId, int measure) =>
         _clients.TryGetValue(connectionId, out var tunnel) && tunnel.MeasureIsOpen(measure);
@@ -115,6 +123,7 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null, VpnExitSc
 
             if (_clients.TryUpdate(connectionId, created, existing))
             {
+                existing.FailPending();
                 return true;
             }
         }
@@ -158,6 +167,8 @@ internal sealed class VpnClientTunnel
     private WebSocket? _socket;
     private int _nextId;
     private int _live = 1;
+    // Never disposed: its token is read after the carrier has gone.
+    private readonly CancellationTokenSource _lost = new();
 
     // Measurement tunnels on the exit (protocol section 8). Their ids are separate from stream ids.
     private readonly ConcurrentDictionary<int, VpnMeasureLink> _measures = new();
@@ -184,6 +195,11 @@ internal sealed class VpnClientTunnel
             return socket is null || socket.State == WebSocketState.Open;
         }
     }
+
+    /// <summary>Cancelled by <see cref="FailPending"/>.</summary>
+    public CancellationToken Lost => _lost.Token;
+
+    public bool HoldsStream(int stream) => _links.ContainsKey(stream);
 
     public void Bind(WebSocket socket)
     {
@@ -213,12 +229,12 @@ internal sealed class VpnClientTunnel
         }
 
         var id = Interlocked.Increment(ref _nextId);
-        var link = NewLink(id, cancellationToken);
+        // Never cancelled, data included: cancelling a socket send would drop the carrier.
+        var link = NewLink(id, CancellationToken.None);
         _measureStreams[id] = measure;
         bool opened;
         try
         {
-            // The send is not cancelled: cancelling a socket send would drop the carrier.
             await SendTextAsync(new { t = "open", id, host, port, tunnel = measure }, CancellationToken.None)
                 .WaitAsync(wait, cancellationToken).ConfigureAwait(false);
             opened = await link.Opened.Task.WaitAsync(wait, cancellationToken).ConfigureAwait(false);
@@ -337,6 +353,8 @@ internal sealed class VpnClientTunnel
     {
         Volatile.Write(ref _live, 0);
         _bound.TrySetCanceled();
+        // Before the streams fail, so that what was waiting on them sees why.
+        _lost.Cancel();
         foreach (var link in _links.Values)
         {
             link.SignalOpen(false);
@@ -354,7 +372,7 @@ internal sealed class VpnClientTunnel
     {
         foreach (var (id, through) in _measureStreams)
         {
-            if (through == measure && _measureStreams.TryRemove(id, out _) && _links.TryGetValue(id, out var link))
+            if (through == measure && _measureStreams.TryRemove(id, out _) && _links.TryRemove(id, out var link))
             {
                 link.SignalOpen(false);
                 link.Complete();

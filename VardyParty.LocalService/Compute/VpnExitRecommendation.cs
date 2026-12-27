@@ -1,6 +1,9 @@
 namespace VardyParty.LocalService.Compute;
 
-/// <summary>What one server did with the sample: of <see cref="Tried"/> links, how many gave a playlist that could be read through it.</summary>
+/// <summary>
+/// What one server did with the sample: of <see cref="Tried"/> links, how many gave a playlist that could be read through it.
+/// <see cref="Tried"/> is 0 for a server that was not measured because no tunnel to it started.
+/// </summary>
 public sealed record VpnExitResult(VpnRelay Relay, int Readable, int Tried);
 
 /// <summary>Why a server is recommended.</summary>

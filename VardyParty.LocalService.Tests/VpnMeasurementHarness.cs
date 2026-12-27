@@ -565,6 +565,24 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
         };
     }
 
+    /// <summary>The exit device leaves and comes straight back under the same connection id.</summary>
+    public async Task<FakeExitDevice> ReconnectAsync()
+    {
+        await Exit.DropAsync();
+        await UntilAsync(() => !Hub.IsConnected(Connection));
+        var client = Factory.Server.CreateWebSocketClient();
+        client.ConfigureRequest = request =>
+        {
+            request.Headers["X-Vardy-Connection"] = Connection;
+            request.Headers[VpnSession.TunnelTokenHeader] = Token;
+            request.Headers[VpnMeasurementTunnel.FeaturesHeader] = VpnMeasurementTunnel.MeasureFeature;
+        };
+        var socket = await client.ConnectAsync(
+            new UriBuilder(Factory.Server.BaseAddress!) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri, CancellationToken.None);
+        await UntilAsync(() => Hub.IsConnected(Connection));
+        return new FakeExitDevice(socket, _ => null, new FakeTunnels(), []);
+    }
+
     public async Task<HttpResponseMessage> SendAsync(HttpMethod method, string? token)
     {
         using var request = new HttpRequestMessage(method, "/vpn/measure");

@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.Net.WebSockets;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.Loader;
+using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -47,6 +50,7 @@ public sealed class VpnExitMeasurementFaultTests
     }
 
     [Fact]
+    [Trait("Protocol", "SRV-MSR-05")]
     public async Task ABlockedHost_IsRefusedThroughEveryServer_NotOnlyTheCurrentOne()
     {
         // Arrange: a tracker host the live path's proxy never dials.
@@ -64,6 +68,7 @@ public sealed class VpnExitMeasurementFaultTests
     }
 
     [Fact]
+    [Trait("Protocol", "SRV-MSR-03")]
     public async Task WhenTheExitMovesDuringARun_NoFurtherTunnelIsOpened()
     {
         // Arrange: after the first tunnel the exit is on the server that would be tried next.
@@ -83,6 +88,7 @@ public sealed class VpnExitMeasurementFaultTests
     [Theory]
     [InlineData(3, VpnMeasurementStates.Done, true)]
     [InlineData(2, VpnMeasurementStates.Cancelled, false)]
+    [Trait("Protocol", "SRV-MSR-06")]
     public async Task ARunThatRunsOutOfTime_RecommendsFromWhatItFinished(int heldFrom, string state, bool recommends)
     {
         // Arrange: the resolver for the held server never answers. The current server is the first.
@@ -165,6 +171,101 @@ public sealed class VpnExitMeasurementFaultTests
 
         // Assert: the resolver never answers, so only the shutdown can have ended the run.
         Assert.Equal(VpnMeasurementStates.Cancelled, measurement.Status!.State);
+    }
+}
+
+/// <summary>What a carrier does with a measurement tunnel's streams, over a socket that records its sends.</summary>
+public sealed class VpnMeasurementCarrierTests
+{
+    // Unit
+    [Fact]
+    public async Task DataIntoAMeasurementTunnel_IsSentUncancellable_SoStoppingCannotDropTheCarrier()
+    {
+        // Arrange
+        var socket = new AnsweringSocket();
+        var carrier = new VpnClientTunnel { CanMeasure = true };
+        carrier.Bind(socket);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var receiving = carrier.ReceiveLoopAsync(stop.Token);
+        var (measure, _) = await carrier.OpenMeasureAsync("key", "192.0.2.9:51820", TimeSpan.FromSeconds(10), stop.Token);
+        var stream = await carrier.OpenThroughAsync(measure, "cdn.example.test", 443, TimeSpan.FromSeconds(10), stop.Token);
+
+        // Act
+        await stream.WriteAsync(new byte[] { 1, 2, 3 }, stop.Token);
+
+        // Assert
+        Assert.False(Assert.Single(socket.DataSends).CanBeCanceled);
+        socket.Close();
+        await receiving;
+    }
+
+    /// <summary>A carrier socket that answers <c>measure-open</c> and <c>open</c> itself.</summary>
+    private sealed class AnsweringSocket : WebSocket
+    {
+        private readonly Channel<byte[]?> _incoming = Channel.CreateUnbounded<byte[]?>();
+
+        public ConcurrentQueue<CancellationToken> DataSends { get; } = new();
+
+        public override WebSocketCloseStatus? CloseStatus => null;
+
+        public override string? CloseStatusDescription => null;
+
+        public override WebSocketState State => WebSocketState.Open;
+
+        public override string? SubProtocol => null;
+
+        public void Close() => _incoming.Writer.TryWrite(null);
+
+        public override Task SendAsync(
+            ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
+        {
+            if (messageType == WebSocketMessageType.Binary)
+            {
+                DataSends.Enqueue(cancellationToken);
+                return Task.CompletedTask;
+            }
+
+            using var frame = JsonDocument.Parse(buffer.AsMemory());
+            var id = frame.RootElement.GetProperty("id").GetInt32();
+            var answer = frame.RootElement.GetProperty("t").GetString() switch
+            {
+                "measure-open" => "measure-opened",
+                "open" => "opened",
+                _ => null
+            };
+            if (answer is not null)
+            {
+                _incoming.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(new { t = answer, id }));
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+        {
+            var next = await _incoming.Reader.ReadAsync(cancellationToken);
+            if (next is null)
+            {
+                return new WebSocketReceiveResult(0, WebSocketMessageType.Close, true);
+            }
+
+            next.CopyTo(buffer.AsSpan());
+            return new WebSocketReceiveResult(next.Length, WebSocketMessageType.Text, true);
+        }
+
+        public override void Abort()
+        {
+        }
+
+        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+
+        public override Task CloseOutputAsync(
+            WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public override void Dispose()
+        {
+        }
     }
 }
 

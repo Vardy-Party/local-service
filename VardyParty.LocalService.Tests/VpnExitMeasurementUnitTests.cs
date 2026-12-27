@@ -173,6 +173,7 @@ public sealed class VpnExitMeasurementUnitTests
     [InlineData(null, null, false)]
     [InlineData("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\n", "#EXTM3U\n", true)]
     [InlineData("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\n", null, false)]
+    [Trait("Protocol", "SRV-MSR-06")]
     public async Task APlaylistIsReadable_OnlyWhenItAndItsFirstVariantAreOne(string? first, string? variant, bool readable)
     {
         // Arrange
