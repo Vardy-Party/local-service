@@ -99,9 +99,10 @@ internal sealed class FakeInternet : IAsyncDisposable
                 _ = ServeAsync(client);
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException)
+        catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException
+                                       || (ex is InvalidOperationException && _stop.IsCancellationRequested))
         {
-            // closed
+            // closed: a listener stopped between two accepts says "not listening"
         }
     }
 

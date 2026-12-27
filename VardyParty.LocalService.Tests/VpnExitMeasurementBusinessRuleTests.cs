@@ -98,6 +98,7 @@ public sealed class VpnExitMeasurementBusinessRuleTests
         await harness.MeasureAsync();
 
         // Assert
+        Assert.Equal(VpnMeasurementStates.Done, harness.Measurement.Status!.State);
         Assert.Equal(serversTried, harness.Tunnels.Started.Count);
         Assert.Equal(1, harness.Tunnels.MostOpen);
     }
