@@ -19,6 +19,7 @@ internal sealed class VpnMeasureLink
     public const string Requested = "requested";
     public const string TimeLimit = "time-limit";
     public const string ClaimEnded = "claim-ended";
+    public const string LiveChanged = "live-changed";
     public const string TunnelExited = "tunnel-exited";
 
     private const string Unknown = "unknown";
@@ -61,7 +62,7 @@ internal sealed class VpnMeasureLink
     public static string FailureReason(string? sent) => sent is Busy or Playing or BadPeer or StartFailed or NotExit ? sent : Unknown;
 
     public static string ClosedReason(string? sent) =>
-        sent is Requested or Playing or TimeLimit or ClaimEnded or TunnelExited ? sent : Unknown;
+        sent is Requested or Playing or TimeLimit or ClaimEnded or LiveChanged or TunnelExited ? sent : Unknown;
 }
 
 /// <summary>

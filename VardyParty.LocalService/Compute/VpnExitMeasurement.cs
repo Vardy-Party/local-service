@@ -451,7 +451,7 @@ public sealed class VpnExitMeasurement(
         var reason = exitReason switch
         {
             VpnMeasureLink.Playing => VpnMeasurementReasons.PlaybackStarted,
-            VpnMeasureLink.ClaimEnded or VpnMeasureLink.NotExit => VpnMeasurementReasons.ExitChanged,
+            VpnMeasureLink.ClaimEnded or VpnMeasureLink.LiveChanged or VpnMeasureLink.NotExit => VpnMeasurementReasons.ExitChanged,
             _ => !run.CarrierLost.IsCancellationRequested && hub.IsConnected(run.ConnectionId) ? null : VpnMeasurementReasons.ExitChanged
         };
         if (reason is not null)

@@ -224,8 +224,9 @@ public sealed class VpnExitMeasurementBusinessRuleTests
     [Theory]
     [InlineData("playing", VpnMeasurementReasons.PlaybackStarted)]
     [InlineData("claim-ended", VpnMeasurementReasons.ExitChanged)]
+    [InlineData("live-changed", VpnMeasurementReasons.ExitChanged)]
     [Trait("Protocol", "SRV-MSR-02")]
-    public async Task ATunnelTheExitCloses_ForPlaybackOrTheClaim_EndsTheRun(string closed, string reason)
+    public async Task ATunnelTheExitCloses_ForPlaybackTheClaimOrTheLiveTunnel_EndsTheRun(string closed, string reason)
     {
         // Arrange: held while the first other server is being measured.
         await using var harness = await VpnMeasurementHarness.StartAsync();
@@ -315,6 +316,21 @@ public sealed class VpnExitMeasurementBusinessRuleTests
         Assert.True(harness.Hub.IsConnected(harness.Connection));
         Assert.Equal((VpnMeasurementStates.Cancelled, VpnMeasurementReasons.ExitChanged), (status.State, status.Reason));
         Assert.Equal([FictionalRelays.Near.Hostname], harness.Tunnels.Started.Select(relay => relay.Hostname));
+    }
+
+    [Fact]
+    [Trait("Protocol", "SRV-MSR-04")]
+    public void TheSlowestServer_IsMeasured_BeforeTheExitsTunnelLimit()
+    {
+        // Arrange: MeasureTunnelMaxLife of the protocol, and every link of a full sample taking all its time.
+        var exitLimit = TimeSpan.FromMinutes(6);
+        var turns = (int)Math.Ceiling(VpnExitSamples.MaxSites / (double)VpnExitMeasurement.ResolvesAtOnce);
+
+        // Act
+        var slowest = turns * VpnExitMeasurement.ResolveTimeout;
+
+        // Assert: with a minute to spare for starting and closing.
+        Assert.True(slowest + TimeSpan.FromMinutes(1) <= exitLimit, $"one server may take {slowest}");
     }
 
     [Fact]
