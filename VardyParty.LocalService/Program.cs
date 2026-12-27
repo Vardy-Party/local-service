@@ -240,6 +240,16 @@ builder.Services.AddSingleton<VpnExitScoreBoard>();
 builder.Services.AddSingleton<VpnTunnelHub>();
 builder.Services.AddSingleton<IVpnExitReachabilityProbe>(_ => new TcpVpnExitReachabilityProbe());
 builder.Services.AddHostedService<VpnClaimSweeper>();
+// Active measurement of VPN servers (local-service #94). The tunnel config holds the private key, so it goes beside the sealed profile.
+builder.Services.AddSingleton<VpnExitSamples>();
+builder.Services.AddSingleton<IVpnMeasurementTunnels>(sp => new WireproxyMeasurementTunnels(
+    builder.Configuration[WireproxyMeasurementTunnels.PathKey] is { Length: > 0 } wireproxy
+        ? wireproxy
+        : WireproxyMeasurementTunnels.DefaultExecutable(),
+    Path.GetDirectoryName(Path.GetFullPath(sp.GetRequiredService<VpnProfileStore>().FilePath))!));
+builder.Services.AddSingleton<IVpnSampleResolvers>(sp => new PluginSampleResolvers(builder.Configuration, sp.GetRequiredService<ILoggerFactory>()));
+builder.Services.AddSingleton<IVpnRelaySource, HttpVpnRelaySource>();
+builder.Services.AddSingleton<VpnExitMeasurement>();
 builder.Services.AddSingleton<IVpnSelfTestProbe, HttpVpnSelfTestProbe>();
 builder.Services.AddSingleton<VpnEgressGuard>();
 
@@ -512,6 +522,8 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
     var remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
     var correlationId = CorrelationId(httpContext.Request);
     var targetUrl = Uri.UnescapeDataString(url ?? "").Trim();
+    // Something is about to play: a running server measurement stops, and none starts while this request lasts.
+    using var playing = httpContext.RequestServices.GetRequiredService<VpnExitMeasurement>().Playback();
     var streamName = string.IsNullOrWhiteSpace(stream) ? null : stream.Trim();
     var scrapeContext = ScrapeHealthContextReader.TryRead(httpContext.Request, scrapeHealthAllowlist);
 
@@ -594,6 +606,11 @@ app.MapGet("/play/{*url}", async (string url, string? stream, HttpContext httpCo
             var statusCode = StrategyPlugins.StatusCodeOf(result);
             var resolved = !string.IsNullOrWhiteSpace(StrategyPlugins.Text(result, "Url"));
             exitResolved = resolved;
+            if (resolved)
+            {
+                httpContext.RequestServices.GetRequiredService<VpnExitSamples>().Record(targetUrl, streamName);
+            }
+
             requestLogger.LogInformation("[{CorrelationId}] /play response to {RemoteIp}: status {StatusCode} exit={ExitServer}",
                 correlationId, remoteIp, statusCode, playback.Server ?? "(none)");
             scrapeHealth.TryReport(
@@ -652,6 +669,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     var remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
     var correlationId = CorrelationId(httpContext.Request);
     var pageUrl = request.PageUrl?.Trim() ?? "";
+    using var playing = httpContext.RequestServices.GetRequiredService<VpnExitMeasurement>().Playback();
     var scrapeContext = ScrapeHealthContextReader.TryRead(httpContext.Request, scrapeHealthAllowlist);
     var streamName = string.IsNullOrWhiteSpace(request.Stream) ? null : request.Stream.Trim();
     var connectionId = ClientConnectionId(httpContext.Request);
@@ -889,8 +907,9 @@ app.MapGet("/vpn/profile", (VpnSession session, ILogger<Program> requestLogger) 
     return Results.Ok(new { conf, exitDevice = status.ExitDevice, serverLabel = status.ServerLabel });
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
-app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub, VpnExitScoreBoard exitScores, HttpContext httpContext) =>
+app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub, VpnExitScoreBoard exitScores, VpnExitMeasurement exitMeasurement, HttpContext httpContext) =>
 {
+    var measured = exitMeasurement.Status;
     var status = session.Status(includeToken: false);
     var egress = egressGuard.Last;
     var exitStage = session.ExitStage;
@@ -944,6 +963,35 @@ app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub
             resolved = score.Resolved,
             blockedHosts = score.BlockedHosts
         }),
+        // Additive: the latest active measurement of servers (local-service #94). `recommended` is advice only; nothing here
+        // changes the server in use.
+        measurement = measured is null ? null : new
+        {
+            state = measured.State,
+            reason = measured.Reason,
+            startedAtUtc = measured.StartedAtUtc,
+            finishedAtUtc = measured.FinishedAtUtc,
+            samples = measured.Samples,
+            current = measured.Current?.Hostname,
+            servers = measured.Results.Select(result => new
+            {
+                server = result.Relay.Hostname,
+                city = result.Relay.City,
+                country = result.Relay.Country,
+                readable = result.Readable,
+                tried = result.Tried
+            }),
+            recommended = measured.Recommendation is not { } advice ? null : new
+            {
+                server = advice.Relay.Hostname,
+                city = advice.Relay.City,
+                country = advice.Relay.Country,
+                endpoint = advice.Relay.Endpoint,
+                publicKey = advice.Relay.PublicKey,
+                change = advice.Change,
+                reason = advice.Reason
+            }
+        },
         egress = egress is null ? null : new
         {
             verified = egress.Verified && egress.Error is null,
@@ -956,6 +1004,32 @@ app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub
             checkedAtUtc = egress.CheckedAtUtc
         }
     });
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName);
+
+// Measure servers and recommend one (local-service #94). Only the exit owner (tunnel token) may ask, and asking says that
+// nothing is playing on this exit. It answers at once; the progress and the result are in GET /vpn.
+app.MapPost("/vpn/measure", (VpnExitMeasurement measurement, HttpContext httpContext) =>
+{
+    var refusal = measurement.TryStart(ClientConnectionId(httpContext.Request), PresentedTunnelToken(httpContext.Request));
+    if (refusal is null)
+    {
+        return Results.Accepted("/vpn", new { state = VpnMeasurementStates.Running });
+    }
+
+    var code = refusal == VpnMeasurementReasons.NotTheOwner ? StatusCodes.Status401Unauthorized : StatusCodes.Status409Conflict;
+    return Results.Json(new { error = refusal }, statusCode: code);
+}).RequireAuthorization(StreamViewerAuthorization.PolicyName);
+
+// The exit owner stops it: something is about to play that sends LocalService no request.
+app.MapDelete("/vpn/measure", (VpnExitMeasurement measurement, VpnSession session, HttpContext httpContext) =>
+{
+    if (!session.TunnelTokenMatches(PresentedTunnelToken(httpContext.Request)))
+    {
+        return Results.Json(new { error = VpnMeasurementReasons.NotTheOwner }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    measurement.Stop();
+    return Results.Ok(new { stopped = true });
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
 app.MapPost("/vpn/enable", (VpnEnableBody body, VpnSession session, HttpContext httpContext) =>

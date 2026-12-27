@@ -55,6 +55,23 @@ internal static class StrategyPlugins
         }
     }
 
+    /// <summary>Registers one plugin into a container of the caller's own; the assemblies are already loaded.</summary>
+    public static void RegisterOperation(IServiceCollection services, IConfiguration configuration, string operation)
+    {
+        if (Entry(operation)?.GetMethod("Register") is { } register)
+        {
+            Call(register, [services, configuration]);
+        }
+    }
+
+    public static async Task DisposeOperationAsync(IServiceProvider services, string operation)
+    {
+        if (Entry(operation)?.GetMethod("DisposeAsync") is { } method)
+        {
+            await InvokePending(Call(method, [services]));
+        }
+    }
+
     public static object? Find(IServiceProvider services, string operation)
     {
         foreach (var entry in Entries())

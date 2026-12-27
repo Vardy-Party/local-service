@@ -169,6 +169,18 @@ Applies to `POST /v2` and `GET /play`. The Client states what it wants with `X-V
 
 The 503 is returned before any plugin runs, so a refused request never starts Chrome. The success response does not say which route was used; a Client that wants VPN knows it was the exit because the alternative is a 503.
 
+### Measuring VPN servers (`/vpn/measure`)
+
+LocalService can try the server in use and about six near the viewer and recommend one (issue 94). It changes nothing itself.
+
+- `POST /vpn/measure`, with `X-Vardy-Connection` and `X-Vardy-Tunnel-Token`: only the exit owner may ask, and **asking says that nothing is playing on this exit**. `202` starts it. `401 {"error":"not-the-exit-owner"}`, else `409` with `already-running`, `playing` (a `/play` or `/v2` request is running), `exit-not-ready`, `no-tunnel-program`, `no-scraper`, `browser-installing` or `too-few-recent-links` (fewer than 4 sites resolved in the last 6 hours).
+- `DELETE /vpn/measure` (tunnel token) stops it. A Client must send it when playback starts. A `/play` or `/v2` request, or the claim changing, also stops it.
+- `GET /vpn` gains `measurement` (null until one has started): `state` (`running`, `done`, `cancelled`, `failed`), `reason`, `startedAtUtc`, `finishedAtUtc`, `samples`, `current`, `servers` (`server`, `city`, `country`, `readable`, `tried`) and `recommended` (`server`, `city`, `country`, `endpoint`, `publicKey`, `change`, `reason`: `better`, `current-good-enough` or `none-readable`).
+
+A link counts for a server only when it resolves **and** its playlist (and a master's first variant) can be read through that server; no segment is read here. `change` is true only when the current server reads under 70% of the best one's count. If every server reads under a quarter of the links, six more are tried. Only `/play` links are sampled.
+
+The current server is measured through the live exit, never through a second tunnel to it; which server that is comes from the provider's exit check, so only that provider's profiles can be measured. Each other server gets a tunnel of its own, one at a time, on the stored profile's key, run by `wireproxy` beside the service or at `Vpn:Measurement:WireproxyPath`. The installers do not ship `wireproxy` yet, so an installed service answers `no-tunnel-program`.
+
 ## Split of work
 
 ### Must run on the desktop (LocalService + Chrome)

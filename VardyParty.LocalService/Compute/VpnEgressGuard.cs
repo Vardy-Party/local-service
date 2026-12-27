@@ -102,6 +102,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     private DateTimeOffset _directOtherAtUtc;
     private bool _directOtherDefinitive;
 
+    /// <summary>This host's own country as the last direct read reported it, or null. No request is made for it.</summary>
+    public string? DirectCountryIso => _direct?.CountryIso;
+
     /// <summary>The latest check (any connection), for status and diagnose views.</summary>
     public VpnEgressCheck? Last { get; private set; }
 

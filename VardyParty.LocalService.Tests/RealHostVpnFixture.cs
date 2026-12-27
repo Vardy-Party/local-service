@@ -39,7 +39,9 @@ internal static class RealHostVpnFixture
         string connection,
         IVpnSelfTestProbe probe,
         IPluginHost? plugins = null,
-        string endpoint = GenericEndpoint)
+        string endpoint = GenericEndpoint,
+        Action<IServiceCollection>? services = null,
+        Action<string>? enabled = null)
     {
         var log = new ListLoggerProvider();
         var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
@@ -64,6 +66,10 @@ internal static class RealHostVpnFixture
                 services.RemoveAll<ILoggerProvider>();
                 services.AddSingleton<ILoggerProvider>(log);
             });
+            if (services is not null)
+            {
+                builder.ConfigureTestServices(services);
+            }
         });
         var client = factory.CreateClient();
         using var put = await client.PutAsJsonAsync("/vpn/profile", new { conf = SampleConf(endpoint) });
@@ -71,6 +77,7 @@ internal static class RealHostVpnFixture
         using var enable = await client.PostAsJsonAsync("/vpn/enable", new { listenHost = "192.168.55.20", listenPort = 48732 });
         Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
         var token = JsonDocument.Parse(await enable.Content.ReadAsStringAsync()).RootElement.GetProperty("tunnelToken").GetString()!;
+        enabled?.Invoke(token);
 
         var ws = factory.Server.CreateWebSocketClient();
         ws.ConfigureRequest = request =>
