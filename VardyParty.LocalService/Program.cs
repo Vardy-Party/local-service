@@ -250,6 +250,7 @@ builder.Services.AddSingleton<IVpnMeasurementTunnels>(sp => new WireproxyMeasure
 builder.Services.AddSingleton<IVpnSampleResolvers>(sp => new PluginSampleResolvers(builder.Configuration, sp.GetRequiredService<ILoggerFactory>()));
 builder.Services.AddSingleton<IVpnRelaySource, HttpVpnRelaySource>();
 builder.Services.AddSingleton<VpnExitMeasurement>();
+builder.Services.AddHostedService<VpnMeasurementLeftovers>();
 builder.Services.AddSingleton<IVpnSelfTestProbe, HttpVpnSelfTestProbe>();
 builder.Services.AddSingleton<VpnEgressGuard>();
 

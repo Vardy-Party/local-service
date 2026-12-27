@@ -124,7 +124,28 @@ internal sealed class FakeInternet : IAsyncDisposable
                 request.Append(Encoding.ASCII.GetString(buffer, 0, read));
             }
 
-            var address = request.ToString().Split(' ')[1];
+            var line = request.ToString().Split(' ');
+            var address = line[1];
+            if (line[0] == "CONNECT")
+            {
+                // As a tunnel's proxy is used: agree, then answer the request sent through it.
+                await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), _stop.Token);
+                request.Clear();
+                while (!request.ToString().Contains("\r\n\r\n"))
+                {
+                    var read = await stream.ReadAsync(buffer, _stop.Token);
+                    if (read == 0)
+                    {
+                        return;
+                    }
+
+                    request.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                }
+
+                var host = address.EndsWith(":80", StringComparison.Ordinal) ? address[..^3] : address;
+                address = "http://" + host + request.ToString().Split(' ')[1];
+            }
+
             Requested.Enqueue(address);
             await stream.WriteAsync(Response(_answer(address)), _stop.Token);
         }
@@ -158,6 +179,12 @@ internal sealed class FakeTunnels : IVpnMeasurementTunnels
 
     public HashSet<string> Failing { get; } = [];
 
+    /// <summary>Servers whose tunnel closes and then reports a fault.</summary>
+    public HashSet<string> FailingToClose { get; } = [];
+
+    /// <summary>Everything asked of any tunnel.</summary>
+    public ConcurrentQueue<string> Requested { get; } = new();
+
     public async Task<IVpnMeasurementTunnel> StartAsync(string conf, VpnRelay relay, CancellationToken cancellationToken)
     {
         await Task.Yield();
@@ -169,7 +196,12 @@ internal sealed class FakeTunnels : IVpnMeasurementTunnels
 
         var open = Interlocked.Increment(ref _open);
         InterlockedMax(ref _mostOpen, open);
-        return new Tunnel(this, new FakeInternet(address => Playlist(address, Readable.GetValueOrDefault(relay.Hostname))));
+        var internet = new FakeInternet(address =>
+        {
+            Requested.Enqueue(address);
+            return Playlist(address, Readable.GetValueOrDefault(relay.Hostname));
+        });
+        return new Tunnel(this, internet, FailingToClose.Contains(relay.Hostname));
     }
 
     /// <summary>Link n (from the address's <c>/link-n.m3u8</c>) is readable when n is below <paramref name="readable"/>.</summary>
@@ -188,7 +220,7 @@ internal sealed class FakeTunnels : IVpnMeasurementTunnels
         }
     }
 
-    private sealed class Tunnel(FakeTunnels owner, FakeInternet internet) : IVpnMeasurementTunnel
+    private sealed class Tunnel(FakeTunnels owner, FakeInternet internet, bool failsToClose) : IVpnMeasurementTunnel
     {
         public string ProxyUrl => internet.ProxyUrl;
 
@@ -196,6 +228,10 @@ internal sealed class FakeTunnels : IVpnMeasurementTunnels
         {
             Interlocked.Decrement(ref owner._open);
             await internet.DisposeAsync();
+            if (failsToClose)
+            {
+                throw new InvalidOperationException("fictional close fault");
+            }
         }
     }
 }
@@ -215,26 +251,58 @@ internal sealed class FakeResolvers : IVpnSampleResolvers
 
     public TaskCompletionSource Resolving { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary><see cref="Hold"/> applies only from this resolver on (the first is 1).</summary>
+    public int HoldFrom { get; set; } = 1;
+
+    public TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Run as each resolve starts, with its token.</summary>
+    public Action<CancellationToken>? OnResolve { get; set; }
+
+    public string PlaylistHost { get; set; } = "cdn.example.test";
+
+    private int _resolving;
+    private int _mostAtOnce;
+
+    public int MostAtOnce => Volatile.Read(ref _mostAtOnce);
+
     public bool Available(IServiceProvider services) => true;
 
     public IVpnSampleResolver Create(IServiceProvider services)
     {
         Interlocked.Increment(ref _created);
-        return new Resolver(this);
+        return new Resolver(this, Created);
     }
 
-    private sealed class Resolver(FakeResolvers owner) : IVpnSampleResolver
+    private sealed class Resolver(FakeResolvers owner, int number) : IVpnSampleResolver
     {
         public async Task<VpnResolvedStream?> ResolveAsync(VpnExitSample sample, string proxyUrl, CancellationToken cancellationToken)
         {
+            owner.OnResolve?.Invoke(cancellationToken);
             owner.Resolving.TrySetResult();
-            if (owner.Hold is { } hold)
+            var atOnce = Interlocked.Increment(ref owner._resolving);
+            int most;
+            while (atOnce > (most = owner.MostAtOnce) && Interlocked.CompareExchange(ref owner._mostAtOnce, atOnce, most) != most)
             {
-                await hold.Task.WaitAsync(cancellationToken);
             }
 
-            var number = new Uri(sample.Url).Host.Split('.')[0]["site".Length..];
-            return new VpnResolvedStream($"http://cdn.example.test/link-{number}.m3u8", new Dictionary<string, string>());
+            try
+            {
+                // Long enough for the other resolves of this server to be running too.
+                await Task.Delay(20, cancellationToken);
+                if (number >= owner.HoldFrom && owner.Hold is { } hold)
+                {
+                    owner.Held.TrySetResult();
+                    await hold.Task.WaitAsync(cancellationToken);
+                }
+
+                var link = new Uri(sample.Url).Host.Split('.')[0]["site".Length..];
+                return new VpnResolvedStream($"http://{owner.PlaylistHost}/link-{link}.m3u8", new Dictionary<string, string>());
+            }
+            finally
+            {
+                Interlocked.Decrement(ref owner._resolving);
+            }
         }
 
         public ValueTask DisposeAsync()
@@ -259,12 +327,15 @@ internal sealed class FakeRelaySource(string json) : IVpnRelaySource
 /// <summary>The host's own network is in country AA; through the exit it is <paramref name="exitHostname"/>.</summary>
 internal sealed class ExitProbe(string? exitHostname) : IVpnSelfTestProbe
 {
+    /// <summary>When set, the server the exit is on now.</summary>
+    public Func<string?>? Hostname { get; set; }
+
     public Task<VpnSelfTestProbeResult> ProbeAsync(Uri? proxyUrl, VpnEgressProbeMode mode, CancellationToken cancellationToken) =>
         Task.FromResult(proxyUrl is null
             ? new VpnSelfTestProbeResult(true, false, "198.51.100.7", null, null, "Land AA", null, Asn: "AS64500", CountryIso: "AA", AsnSource: "echo")
             : new VpnSelfTestProbeResult(
                 true, true, "203.0.113.50", null, null, "Exitland", null,
-                ExitHostname: exitHostname, Asn: "AS64501", CountryIso: "XL", AsnSource: "echo"));
+                ExitHostname: Hostname is null ? exitHostname : Hostname(), Asn: "AS64501", CountryIso: "XL", AsnSource: "echo"));
 }
 
 /// <summary>Plays the exit device: opens what it is asked and answers each request from <paramref name="answer"/>.</summary>
@@ -337,6 +408,7 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
     public required FakeTunnels Tunnels { get; init; }
     public required FakeResolvers Resolvers { get; init; }
     public required FakeRelaySource Relays { get; init; }
+    public required ExitProbe Probe { get; init; }
 
     public VpnExitMeasurement Measurement => Factory.Services.GetRequiredService<VpnExitMeasurement>();
 
@@ -354,9 +426,10 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
         var source = new FakeRelaySource(FictionalRelays.Json(relays ?? [FictionalRelays.Current, FictionalRelays.Near, FictionalRelays.Far]));
         var connection = "viewer-measure-" + Guid.NewGuid().ToString("N");
         var token = "";
+        var probe = new ExitProbe(exitHostname ?? FictionalRelays.Current.Hostname);
         var (factory, client, socket, log) = await RealHostVpnFixture.StartAsync(
             connection,
-            new ExitProbe(exitHostname ?? FictionalRelays.Current.Hostname),
+            probe,
             plugins,
             services: collection =>
             {
@@ -384,7 +457,8 @@ internal sealed class VpnMeasurementHarness : IAsyncDisposable
             Log = log,
             Tunnels = tunnels,
             Resolvers = resolvers,
-            Relays = source
+            Relays = source,
+            Probe = probe
         };
     }
 

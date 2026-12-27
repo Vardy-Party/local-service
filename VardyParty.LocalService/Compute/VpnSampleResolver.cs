@@ -23,9 +23,9 @@ public interface IVpnSampleResolvers
 }
 
 /// <summary>The <c>/play</c> plugin in a service container of its own, with its own browser and cache.</summary>
-internal sealed class PluginSampleResolvers(IConfiguration configuration, ILoggerFactory loggers) : IVpnSampleResolvers
+internal sealed class PluginSampleResolvers(IConfiguration configuration, ILoggerFactory loggers, string operation = "play") : IVpnSampleResolvers
 {
-    public bool Available(IServiceProvider services) => StrategyPlugins.Find(services, "play") is not null;
+    public bool Available(IServiceProvider services) => StrategyPlugins.Find(services, operation) is not null;
 
     public IVpnSampleResolver Create(IServiceProvider services)
     {
@@ -33,16 +33,16 @@ internal sealed class PluginSampleResolvers(IConfiguration configuration, ILogge
         collection.AddSingleton(loggers);
         collection.AddSingleton(typeof(ILogger<>), typeof(Logger<>));
         collection.AddSingleton(configuration);
-        StrategyPlugins.RegisterOperation(collection, configuration, "play");
-        return new Resolver(collection.BuildServiceProvider());
+        StrategyPlugins.RegisterOperation(collection, configuration, operation);
+        return new Resolver(collection.BuildServiceProvider(), operation);
     }
 
-    private sealed class Resolver(ServiceProvider provider) : IVpnSampleResolver
+    private sealed class Resolver(ServiceProvider provider, string operation) : IVpnSampleResolver
     {
         public async Task<VpnResolvedStream?> ResolveAsync(VpnExitSample sample, string proxyUrl, CancellationToken cancellationToken)
         {
             var result = await StrategyPlugins
-                .ResolveAsync(provider, "play", sample.Url, sample.Stream, null, proxyUrl, null, cancellationToken)
+                .ResolveAsync(provider, operation, sample.Url, sample.Stream, null, proxyUrl, null, cancellationToken)
                 .ConfigureAwait(false);
             var url = StrategyPlugins.Text(result, "Url");
             if (string.IsNullOrWhiteSpace(url))
@@ -56,8 +56,14 @@ internal sealed class PluginSampleResolvers(IConfiguration configuration, ILogge
 
         public async ValueTask DisposeAsync()
         {
-            await StrategyPlugins.DisposeOperationAsync(provider, "play").ConfigureAwait(false);
-            await provider.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await StrategyPlugins.DisposeOperationAsync(provider, operation).ConfigureAwait(false);
+            }
+            finally
+            {
+                await provider.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 }
