@@ -181,6 +181,9 @@ internal sealed class FakeTunnels
     /// <summary>What <c>measure-failed</c> says for a server, by host name.</summary>
     public ConcurrentDictionary<string, string> Failing { get; } = new();
 
+    /// <summary>What <c>measure-closed</c> says instead of an answer to <c>measure-open</c>, by host name.</summary>
+    public ConcurrentDictionary<string, string> ClosingWhileStarting { get; } = new();
+
     /// <summary>Servers whose <c>measure-open</c> is never answered.</summary>
     public HashSet<string> Silent { get; } = [];
 
@@ -414,6 +417,12 @@ internal sealed class FakeExitDevice : IAsyncDisposable
                 _tunnels.Started.Enqueue(relay);
                 if (_tunnels.Silent.Contains(relay.Hostname))
                 {
+                    return;
+                }
+
+                if (_tunnels.ClosingWhileStarting.TryGetValue(relay.Hostname, out var closed))
+                {
+                    await SendTextAsync(new { t = "measure-closed", id, reason = closed });
                     return;
                 }
 

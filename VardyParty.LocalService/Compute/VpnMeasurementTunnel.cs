@@ -44,7 +44,8 @@ internal sealed class VpnMeasureLink
 
     public void ClosedByExit(string reason)
     {
-        Answer.TrySetResult(StartFailed);
+        // Still starting: what ends a run must reach it. Anything else is a tunnel that did not start.
+        Answer.TrySetResult(reason is Playing or ClaimEnded or LiveChanged ? reason : StartFailed);
         Closed.TrySetResult(reason);
     }
 

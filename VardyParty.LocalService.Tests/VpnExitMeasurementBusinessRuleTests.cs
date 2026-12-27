@@ -246,6 +246,27 @@ public sealed class VpnExitMeasurementBusinessRuleTests
     }
 
     [Theory]
+    [InlineData("playing", VpnMeasurementReasons.PlaybackStarted)]
+    [InlineData("claim-ended", VpnMeasurementReasons.ExitChanged)]
+    [InlineData("live-changed", VpnMeasurementReasons.ExitChanged)]
+    [Trait("Protocol", "SRV-MSR-02")]
+    public async Task ATunnelTheExitClosesWhileStarting_ForPlaybackTheClaimOrTheLiveTunnel_EndsTheRun(string closed, string reason)
+    {
+        // Arrange
+        await using var harness = await VpnMeasurementHarness.StartAsync();
+        harness.Tunnels.ClosingWhileStarting[FictionalRelays.Near.Hostname] = closed;
+
+        // Act
+        await harness.MeasureAsync();
+
+        // Assert
+        var status = harness.Measurement.Status!;
+        Assert.Equal((VpnMeasurementStates.Cancelled, reason), (status.State, status.Reason));
+        Assert.Null(status.Recommendation);
+        Assert.Equal([FictionalRelays.Near.Hostname], harness.Tunnels.Started.Select(relay => relay.Hostname));
+    }
+
+    [Theory]
     [InlineData("tunnel-exited")]
     [InlineData("time-limit")]
     [Trait("Protocol", "SRV-MSR-05")]
