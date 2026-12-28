@@ -9,7 +9,8 @@ internal sealed class V2StreamOutcome
 {
     private const int NoPlaylistStatus = StatusCodes.Status502BadGateway;
 
-    private bool sentPlaylist;
+    /// <summary>True once a chip with a playlist URL has been seen.</summary>
+    public bool SentPlaylist { get; private set; }
 
     /// <summary>Status of the <c>error</c> line that ended the stream without any playlist, or null.</summary>
     public int? FailureStatus { get; private set; }
@@ -20,16 +21,16 @@ internal sealed class V2StreamOutcome
     /// </summary>
     public int ReportStatus(int responseStatus) =>
         FailureStatus
-        ?? (!sentPlaylist && responseStatus is >= 200 and < 300 ? NoPlaylistStatus : responseStatus);
+        ?? (!SentPlaylist && responseStatus is >= 200 and < 300 ? NoPlaylistStatus : responseStatus);
 
     public void Observe(object ev)
     {
         var type = StrategyPlugins.EventType(ev);
         if (type == "chip" && !string.IsNullOrWhiteSpace(StrategyPlugins.Text(ev, "Url")))
         {
-            sentPlaylist = true;
+            SentPlaylist = true;
         }
-        else if (type == "error" && !sentPlaylist)
+        else if (type == "error" && !SentPlaylist)
         {
             FailureStatus = StrategyPlugins.EventStatus(ev);
         }

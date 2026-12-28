@@ -19,13 +19,16 @@ public sealed class PopConnectProxy : IAsyncDisposable
     private readonly Task _acceptLoop;
     private readonly PopProxyStats? _stats;
     private readonly ILogger? _logger;
+    private readonly string? _exitServer;
 
     public PopConnectProxy(
         Func<string, int, CancellationToken, Task<Stream>> open,
         Func<string, int, CancellationToken, Task<Stream>>? openDirect = null,
         PopProxyStats? stats = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        string? exitServer = null)
     {
+        _exitServer = exitServer;
         _stats = stats;
         _logger = logger;
         _open = open ?? throw new ArgumentNullException(nameof(open));
@@ -129,8 +132,8 @@ public sealed class PopConnectProxy : IAsyncDisposable
             {
                 var counts = _stats?.Record(host, PopProxyOutcome.Failed);
                 _logger?.LogWarning(
-                    "[VpnProxy] open {Host}:{Port} failed through the exit ({Error}); host so far: {Counts}",
-                    host, port, ex.GetType().Name + ": " + ex.Message, counts?.ToString() ?? "n/a");
+                    "[VpnProxy] open {Host}:{Port} failed through the exit ({Error}); host so far: {Counts} exit={ExitServer}",
+                    host, port, ex.GetType().Name + ": " + ex.Message, counts?.ToString() ?? "n/a", _exitServer ?? "(none)");
                 await WriteAsciiAsync(socket, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").ConfigureAwait(false);
                 return;
             }
