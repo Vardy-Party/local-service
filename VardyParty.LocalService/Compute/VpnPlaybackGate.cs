@@ -13,7 +13,7 @@ internal static class VpnPlaybackGate
     /// <summary>503 body text: the Client wants VPN but this local-service has never stored a VPN profile.</summary>
     public const string NoProfileError = "no vpn profile on this local-service";
 
-    internal readonly record struct Decision(bool Offline, PopConnectProxy? Proxy, string? Error = null, string? Server = null)
+    internal readonly record struct Decision(bool Offline, PopConnectProxy? Proxy, string? Error = null)
     {
         public static Decision Direct { get; } = new(false, null);
 
@@ -33,12 +33,14 @@ internal static class VpnPlaybackGate
     /// that wants VPN is refused unless a live exit is ready for its connection: the stored state
     /// of this local-service never turns that into a direct route.
     /// </summary>
-    public static string? Refusal(VpnSession session, VpnTunnelHub hub, string? connectionId, bool clientWantsVpn = true) =>
-        clientWantsVpn ? RefusalFor(session.ExitState(), hub, connectionId) : null;
-
-    private static string? RefusalFor(VpnExitState state, VpnTunnelHub hub, string? connectionId)
+    public static string? Refusal(VpnSession session, VpnTunnelHub hub, string? connectionId, bool clientWantsVpn = true)
     {
-        return state switch
+        if (!clientWantsVpn)
+        {
+            return null;
+        }
+
+        return session.ExitState() switch
         {
             VpnExitState.Missing => NoProfileError,
             VpnExitState.Ready when !string.IsNullOrEmpty(connectionId) && hub.IsConnected(connectionId) => null,
@@ -56,12 +58,8 @@ internal static class VpnPlaybackGate
             return Decision.Direct;
         }
 
-        var state = session.ExitState(out var server);
-        if (RefusalFor(state, hub, connectionId) is { } error)
-        {
-            return Decision.Unavailable(error);
-        }
-
-        return new Decision(false, hub.CreateProxy(connectionId!, server), Server: server);
+        return Refusal(session, hub, connectionId, clientWantsVpn) is { } error
+            ? Decision.Unavailable(error)
+            : new Decision(false, hub.CreateProxy(connectionId!));
     }
 }
