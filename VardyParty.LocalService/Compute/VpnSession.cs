@@ -142,15 +142,11 @@ public sealed class VpnSession(
     /// The state of the stored profile and its exit, from one lock and one read of the store, so a
     /// decision built on it cannot mix two answers while a profile is written or deleted.
     /// </summary>
-    public VpnExitState ExitState() => ExitState(out _);
-
-    /// <summary><see cref="ExitState()"/> plus, from the same read, the profile's Endpoint: the VPN server the exit uses.</summary>
-    public VpnExitState ExitState(out string? serverLabel)
+    public VpnExitState ExitState()
     {
         lock (_gate)
         {
             var read = store.Read();
-            serverLabel = read.Profile?.ServerLabel;
             if (read.Unreadable)
             {
                 return VpnExitState.Unreadable;

@@ -10,7 +10,7 @@ namespace VardyParty.LocalService.Compute;
 /// The tunnel a watching client holds open. The local-service sends CONNECT
 /// along that tunnel. The client carries it to the exit device.
 /// </summary>
-public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null, VpnExitScoreBoard? exitScores = null)
+public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null)
 {
     private readonly ConcurrentDictionary<string, VpnClientTunnel> _clients = new(StringComparer.Ordinal);
 
@@ -94,32 +94,18 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null, VpnExitSc
         }
     }
 
-    /// <summary>A proxy through <paramref name="connectionId"/>'s tunnel. <paramref name="server"/> is the VPN server it leaves from, for scoring.</summary>
-    public PopConnectProxy CreateProxy(string connectionId, string? server = null)
+    public PopConnectProxy CreateProxy(string connectionId)
     {
         if (!_clients.TryGetValue(connectionId, out var tunnel) || !tunnel.Connected)
         {
             throw new InvalidOperationException("vpn exit is offline");
         }
 
-        async Task<Stream> Open(string host, int port, CancellationToken ct)
-        {
-            try
-            {
-                var stream = await tunnel.OpenAsync(host, port, ct).ConfigureAwait(false);
-                exitScores?.RecordOpen(server, host, opened: true);
-                return stream;
-            }
-            catch (VpnDialFailedException)
-            {
-                // Only a dial the exit says it made counts against the server. The exit also answers open-failed without dialling
-                // (backed off, at its relay cap, its own tunnel down), with no reason; a dropped tunnel has none either.
-                exitScores?.RecordOpen(server, host, opened: false);
-                throw;
-            }
-        }
-
-        return new PopConnectProxy(Open, Open, RelayStats, logger, server);
+        return new PopConnectProxy(
+            (host, port, ct) => tunnel.OpenAsync(host, port, ct),
+            (host, port, ct) => tunnel.OpenAsync(host, port, ct),
+            RelayStats,
+            logger);
     }
 
 }
@@ -175,10 +161,9 @@ internal sealed class VpnClientTunnel
             // or the tunnel dropped while waiting: say which, not "offline" for both.
             _links.TryRemove(id, out _);
             var why = link.OpenFailure is { } reason ? $": {reason}" : "";
-            var message = Connected
+            throw new IOException(Connected
                 ? $"vpn exit could not open {host}:{port}{why}"
-                : "vpn exit is offline";
-            throw link.DialReason is { } dialled ? new VpnDialFailedException(message, dialled) : new IOException(message);
+                : "vpn exit is offline");
         }
 
         return link.Stream;
@@ -257,7 +242,7 @@ internal sealed class VpnClientTunnel
         }
         else if (kind == "open-failed")
         {
-            link.SignalOpenFailed(RelayOpenFailure.Describe(frame), RelayOpenFailure.DialReason(frame));
+            link.SignalOpenFailed(RelayOpenFailure.Describe(frame));
             link.Complete();
         }
         else if (kind == "close")
