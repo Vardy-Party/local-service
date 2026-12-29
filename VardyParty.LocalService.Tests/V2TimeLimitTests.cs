@@ -625,8 +625,19 @@ public sealed class V2TimeLimitTests
 
     private static async IAsyncEnumerable<object> Watched(TaskCompletionSource cancelled, [EnumeratorCancellation] CancellationToken ct)
     {
-        using var registration = ct.Register(() => cancelled.TrySetResult());
-        await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        // Not a ct.Register held with `using`: the plugin can unwind, and unregister it, before the callback has run.
+        try
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+        finally
+        {
+            if (ct.IsCancellationRequested)
+            {
+                cancelled.TrySetResult();
+            }
+        }
+
         yield break;
     }
 
