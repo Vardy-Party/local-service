@@ -26,13 +26,16 @@ public sealed class V2TimeLimitTests
 
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
 
+    /// <summary>A limit a test runs into: roomy enough for a cold runner to reach the resolve first.</summary>
+    private static readonly TimeSpan Reached = TimeSpan.FromSeconds(2);
+
     // End to end: the limit
 
     [Fact]
     public async Task WhenThePageNeverFinishes_TheRequestEndsWith504AndATimeLimitLine()
     {
         // Arrange
-        using var host = new V2Host(Hang, limit: TimeSpan.FromMilliseconds(300));
+        using var host = new V2Host(Hang, limit: Reached);
 
         // Act
         using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
@@ -80,7 +83,7 @@ public sealed class V2TimeLimitTests
     public async Task WhenAStreamWasSentBeforeTheLimit_TheCallerKeepsIt_AndTheReportStaysOk()
     {
         // Arrange
-        using var host = new V2Host(ChipThenHang, limit: TimeSpan.FromSeconds(1));
+        using var host = new V2Host(ChipThenHang, limit: Reached);
 
         // Act
         using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
@@ -100,7 +103,7 @@ public sealed class V2TimeLimitTests
     {
         // Arrange
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var host = new V2Host(_ => Deaf(finish.Task), limit: TimeSpan.FromMilliseconds(300));
+        using var host = new V2Host(_ => Deaf(finish.Task), limit: Reached);
 
         // Act
         using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
@@ -134,11 +137,139 @@ public sealed class V2TimeLimitTests
         // Act
         await cancel.CancelAsync();
         response.Dispose();
+        // The holder keeps the permit until the server has ended the cancelled request, so it cannot win it late.
+        await host.RequestEndedAsync();
         holder?.Dispose();
 
         // Assert
         await host.GateFreeAsync();
         Assert.Equal(1, host.Gate.CurrentCount);
+        Assert.Equal(queued ? 0 : 1, host.Streams);
+    }
+
+    // End to end: review findings on the gate and on a plugin that ends quietly
+
+    [Fact]
+    public async Task WhenAProgressWriteFailsMidResolve_TheGateIsHeldUntilTheResolveEnds()
+    {
+        // Arrange
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = new V2Host(_ => Deaf(finish.Task), limit: TimeSpan.FromMinutes(5),
+            progressInterval: TimeSpan.FromMilliseconds(20), failProgressWrites: true);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request(progress: true)).WaitAsync(Patience);
+        var countWhileStillRunning = host.Gate.CurrentCount;
+        var lines = await LinesAsync(response);
+        finish.SetResult();
+
+        // Assert
+        Assert.Equal(500, lines[^1].GetProperty("statusCode").GetInt32());
+        Assert.Equal(0, countWhileStillRunning);
+        await host.GateFreeAsync();
+    }
+
+    [Fact]
+    public async Task WhenAProgressWriteFails_TheResolveIsCancelled()
+    {
+        // Arrange
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = new V2Host(ct => Watched(cancelled, ct), limit: TimeSpan.FromMinutes(5),
+            progressInterval: TimeSpan.FromMilliseconds(20), failProgressWrites: true);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request(progress: true)).WaitAsync(Patience);
+
+        // Assert
+        await cancelled.Task.WaitAsync(Patience);
+        await host.GateFreeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhenThePluginEndsQuietlyAtTheLimit_ItIsStillATimeLimit(bool chipFirst)
+    {
+        // Arrange
+        using var host = new V2Host(ct => Quiet(chipFirst, ct), limit: Reached);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+        var report = await host.Reports.ReadAsync();
+
+        // Assert
+        Assert.Equal(chipFirst ? HttpStatusCode.OK : HttpStatusCode.GatewayTimeout, response.StatusCode);
+        Assert.Equal(chipFirst ? ["chip", "error"] : ["error"], lines.Select(Type));
+        Assert.Equal("time-limit", lines[^1].GetProperty("reason").GetString());
+        Assert.Equal(chipFirst ? 200 : 504, report.GetProperty("httpStatus").GetInt32());
+    }
+
+    [Fact]
+    public async Task WhenCleanupOutlastsTheLimit_TheAnswerDoesNotWaitForIt()
+    {
+        // Arrange: the limit passes while the first line is being written, so the plugin is suspended at its yield.
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = new V2Host(_ => SlowToClose(closed.Task), limit: Reached, stallEventWrites: Reached * 1.5);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+        var countWhileStillClosing = host.Gate.CurrentCount;
+        closed.SetResult();
+
+        // Assert
+        Assert.Equal(["chip", "error"], lines.Select(Type));
+        Assert.Equal(0, countWhileStillClosing);
+        await host.GateFreeAsync();
+    }
+
+    [Fact]
+    public async Task AResolveThatHadLittleTimeIsNotReportedAsAFailure()
+    {
+        // Arrange
+        using var host = new V2Host(Hang, limit: Reached, minimumTryToReport: TimeSpan.FromMinutes(1));
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var reported = await host.Reports.AnyWithinAsync(TimeSpan.FromMilliseconds(500));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.GatewayTimeout, response.StatusCode);
+        Assert.False(reported);
+    }
+
+    [Theory]
+    [InlineData(V2Phase.CheckingVpn, V2RequestLimit.CheckingVpnError)]
+    [InlineData(V2Phase.Queued, V2RequestLimit.QueuedError)]
+    [InlineData(V2Phase.Resolving, V2RequestLimit.ResolvingError)]
+    public void TheErrorNamesWhatTheTimeWentOn(object phase, string expected)
+    {
+        // Arrange
+        var at = (V2Phase)phase;
+
+        // Act
+        var error = V2RequestLimit.ErrorFor(at);
+
+        // Assert
+        Assert.Equal(expected, error);
+    }
+
+    [Theory]
+    [InlineData(0, 10)]
+    [InlineData(4, 6)]
+    [InlineData(10, 0)]
+    [InlineData(25, 0)]
+    public void TheNextProgressLineIsTimedFromTheLastLine(int since, int expected)
+    {
+        // Arrange
+        var interval = TimeSpan.FromSeconds(10);
+
+        // Act
+        var until = V2RequestLimit.UntilNextLine(interval, TimeSpan.FromSeconds(since));
+
+        // Assert
+        Assert.Equal(TimeSpan.FromSeconds(expected), until);
     }
 
     // Business rules: which limit
@@ -251,7 +382,7 @@ public sealed class V2TimeLimitTests
     public async Task TheLimitAfterAProgressLine_IsAnErrorLine()
     {
         // Arrange
-        using var host = new V2Host(Hang, limit: TimeSpan.FromSeconds(1), progressInterval: TimeSpan.FromMilliseconds(20));
+        using var host = new V2Host(Hang, limit: Reached, progressInterval: TimeSpan.FromMilliseconds(20));
         using var response = await host.Client.SendAsync(Request(progress: true), HttpCompletionOption.ResponseHeadersRead).WaitAsync(Patience);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
 
@@ -292,7 +423,7 @@ public sealed class V2TimeLimitTests
 
         // Act
         var wait = V2RequestLimit.AwaitAsync(
-            work.Task, null, () => Task.CompletedTask, TimeSpan.FromMilliseconds(50), t => abandoned = t, limit.Token);
+            work.Task, () => null, () => Task.CompletedTask, TimeSpan.FromMilliseconds(50), t => abandoned = t, limit.Token);
 
         // Assert
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait.WaitAsync(Patience));
@@ -366,6 +497,36 @@ public sealed class V2TimeLimitTests
         }
     }
 
+    private static async IAsyncEnumerable<object> Watched(TaskCompletionSource cancelled, [EnumeratorCancellation] CancellationToken ct)
+    {
+        using var registration = ct.Register(() => cancelled.TrySetResult());
+        await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        yield break;
+    }
+
+    private static async IAsyncEnumerable<object> Quiet(bool chipFirst, [EnumeratorCancellation] CancellationToken ct)
+    {
+        if (chipFirst)
+        {
+            yield return new FakeEvent("chip", Url: Playlist);
+        }
+
+        await Task.WhenAny(Task.Delay(Timeout.InfiniteTimeSpan, ct));
+    }
+
+    private static async IAsyncEnumerable<object> SlowToClose(Task closed)
+    {
+        try
+        {
+            await Task.CompletedTask;
+            yield return new FakeEvent("chip", Url: Playlist);
+        }
+        finally
+        {
+            await closed;
+        }
+    }
+
     // Helpers
 
     private static string? Type(JsonElement line) => line.GetProperty("type").GetString();
@@ -421,12 +582,16 @@ public sealed class V2TimeLimitTests
         private readonly LocalServiceWebApplicationFactory _root = new();
         private readonly WebApplicationFactory<Program> _factory;
         private readonly ScriptedPlugins _plugins;
+        private readonly SemaphoreSlim _ended = new(0);
 
         public V2Host(
             Func<CancellationToken, IAsyncEnumerable<object>> stream,
             TimeSpan limit,
             TimeSpan? relayedLimit = null,
-            TimeSpan? progressInterval = null)
+            TimeSpan? progressInterval = null,
+            TimeSpan? minimumTryToReport = null,
+            bool failProgressWrites = false,
+            TimeSpan? stallEventWrites = null)
         {
             _plugins = new ScriptedPlugins(stream);
             var settings = new V2RequestSettings
@@ -435,6 +600,7 @@ public sealed class V2TimeLimitTests
                 RelayedLimit = relayedLimit ?? limit,
                 ProgressInterval = progressInterval ?? TimeSpan.FromMinutes(5),
                 UnwindGrace = TimeSpan.FromMilliseconds(100),
+                MinimumTryToReport = minimumTryToReport ?? TimeSpan.Zero,
                 Gate = Gate,
             };
             _factory = _root.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
@@ -443,7 +609,10 @@ public sealed class V2TimeLimitTests
                 services.AddSingleton<IPluginHost>(_plugins);
                 services.RemoveAll<V2RequestSettings>();
                 services.AddSingleton(settings);
-                services.AddSingleton<IStartupFilter>(new FromLoopback());
+                services.AddSingleton<IStartupFilter>(new FromLoopback(
+                    _ended,
+                    failProgressWrites ? "\"progress\"" : stallEventWrites is null ? null : "\"chip\"",
+                    stallEventWrites));
                 var readiness = new BrowserReadiness();
                 readiness.Set(BrowserState.Ready);
                 services.RemoveAll<BrowserReadiness>();
@@ -461,6 +630,9 @@ public sealed class V2TimeLimitTests
 
         public int Streams => _plugins.Streams;
 
+        public async Task RequestEndedAsync() =>
+            Assert.True(await _ended.WaitAsync(Patience), "the server did not end the request");
+
         /// <summary>Waits until the permit is back, and leaves it there.</summary>
         public async Task GateFreeAsync()
         {
@@ -476,18 +648,72 @@ public sealed class V2TimeLimitTests
         }
     }
 
-    /// <summary>The test server has no remote address; the relay header is only accepted from loopback.</summary>
-    private sealed class FromLoopback : IStartupFilter
+    /// <summary>
+    /// The test server has no remote address; the relay header is only accepted from loopback. Also says when a request has
+    /// ended on the server, and can make the write of one kind of line fail, as a dropped caller would, or stall.
+    /// </summary>
+    private sealed class FromLoopback(SemaphoreSlim ended, string? marker, TimeSpan? stall) : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
         {
-            app.Use((context, rest) =>
+            app.Use(async (context, rest) =>
             {
                 context.Connection.RemoteIpAddress = IPAddress.Loopback;
-                return rest(context);
+                if (marker is not null)
+                {
+                    context.Response.Body = new TroubledBody(context.Response.Body, marker, stall);
+                }
+
+                try
+                {
+                    await rest(context);
+                }
+                finally
+                {
+                    ended.Release();
+                }
             });
             next(app);
         };
+    }
+
+    private sealed class TroubledBody(Stream inner, string marker, TimeSpan? stall) : Stream
+    {
+        private int _failed;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (System.Text.Encoding.UTF8.GetString(buffer.Span).Contains(marker, StringComparison.Ordinal))
+            {
+                if (stall is { } wait)
+                {
+                    await Task.Delay(wait, cancellationToken);
+                }
+                else if (Interlocked.Exchange(ref _failed, 1) == 0)
+                {
+                    // Once: a real dropped caller cancels the request, so nothing later would be written for it.
+                    throw new IOException("fictional dropped caller");
+                }
+            }
+
+            await inner.WriteAsync(buffer, cancellationToken);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class ScriptedPlugins(Func<CancellationToken, IAsyncEnumerable<object>> stream) : IPluginHost

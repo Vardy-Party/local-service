@@ -679,12 +679,14 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     using var deadline = new CancellationTokenSource(limit);
     using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
     var started = Stopwatch.GetTimestamp();
-    var resolving = false;
+    var phase = V2Phase.Queued;
+    var resolvingSince = 0L;
+    var lineWritten = started;
     bool TimedOut() => deadline.IsCancellationRequested && !ct.IsCancellationRequested && !lifetime.ApplicationStopping.IsCancellationRequested;
 
     async Task<IResult> EndAtLimitAsync()
     {
-        var error = resolving ? V2RequestLimit.ResolvingError : V2RequestLimit.QueuedError;
+        var error = V2RequestLimit.ErrorFor(phase);
         requestLogger.LogWarning("[{CorrelationId}] /v2 for {RemoteIp} ended after {Seconds}s: {Error}",
             correlationId, remoteIp, (int)Stopwatch.GetElapsedTime(started).TotalSeconds, error);
         if (!httpContext.Response.HasStarted)
@@ -707,6 +709,11 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         return Results.Empty;
     }
 
+    if (vpnProxy is not null)
+    {
+        phase = V2Phase.CheckingVpn;
+    }
+
     try
     {
         if (await VpnEgressStep.VerifyOrEndAsync(
@@ -721,6 +728,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         // The step has already disposed the proxy.
         return await EndAtLimitAsync();
     }
+
+    phase = V2Phase.Queued;
 
     if (vpnProxy is not null)
     {
@@ -749,15 +758,18 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         var line = JsonSerializer.Serialize(new
         {
             type = "progress",
-            phase = resolving ? "resolving" : "queued",
+            phase = phase == V2Phase.Resolving ? "resolving" : "queued",
             elapsedSeconds = (int)Stopwatch.GetElapsedTime(started).TotalSeconds
         });
         await httpContext.Response.WriteAsync(line + "\n", ct);
         await httpContext.Response.Body.FlushAsync(ct);
+        lineWritten = Stopwatch.GetTimestamp();
     }
 
     Task<T> Waited<T>(Task<T> work, Action<Task> abandon) => V2RequestLimit.AwaitAsync(
-        work, progressInterval, WriteProgressAsync, settings.UnwindGrace, abandon, limited.Token);
+        work,
+        () => V2RequestLimit.UntilNextLine(progressInterval, Stopwatch.GetElapsedTime(lineWritten)),
+        WriteProgressAsync, settings.UnwindGrace, abandon, limited.Token);
 
     // The gate, the plugin lookup and request scope, the stop/client-abort decision (RequestCancellation) and the cleanup are one shared helper
     // (V2ChromeWaitGate.RunGatedAsync over RouteGuard), so a throw anywhere after the verified egress still closes the proxy (local-service #55).
@@ -799,7 +811,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
 
             return await underGate(async lease =>
             {
-            resolving = true;
+            phase = V2Phase.Resolving;
+            resolvingSince = Stopwatch.GetTimestamp();
             if (!httpContext.Response.HasStarted)
             {
                 httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
@@ -830,17 +843,26 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     TaskScheduler.Default).Unwrap());
             }
 
+            // The move in flight. A progress write can throw while the plugin is still working on it.
+            Task<bool>? move = null;
+            var finished = false;
             try
             {
                 while (true)
                 {
-                    limited.Token.ThrowIfCancellationRequested();
-                    if (!await Waited(events.MoveNextAsync().AsTask(), Abandon))
+                    if (!finished)
+                    {
+                        limited.Token.ThrowIfCancellationRequested();
+                    }
+
+                    move = events.MoveNextAsync().AsTask();
+                    if (!await Waited(move, Abandon))
                     {
                         break;
                     }
 
                     var ev = events.Current;
+                    finished = StrategyPlugins.EventType(ev) is "done" or "error";
                     // A progress line has already sent the status; the event's own stays in its line.
                     if (!wrote && !httpContext.Response.HasStarted)
                     {
@@ -854,13 +876,40 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
 
                     await httpContext.Response.WriteAsync(JsonSerializer.Serialize(ev, jsonOptions) + "\n", ct);
                     await httpContext.Response.Body.FlushAsync(ct);
+                    lineWritten = Stopwatch.GetTimestamp();
+                }
+
+                // A plugin may end quietly when cancelled: that is the limit, not the end of the page.
+                if (!finished)
+                {
+                    limited.Token.ThrowIfCancellationRequested();
                 }
             }
             finally
             {
+                // A running iterator cannot be disposed: cancel it, and hold the gate until it ends.
+                if (!abandoned && move is { IsCompleted: false })
+                {
+                    await limited.CancelAsync();
+                    if (!await V2RequestLimit.EndsWithinAsync(move, settings.UnwindGrace, limited.Token))
+                    {
+                        Abandon(move);
+                    }
+                }
+
                 if (!abandoned)
                 {
-                    await events.DisposeAsync();
+                    // The plugin's cleanup is bounded by the limit too.
+                    var disposing = events.DisposeAsync().AsTask();
+                    if (await V2RequestLimit.EndsWithinAsync(disposing, settings.UnwindGrace, limited.Token))
+                    {
+                        await disposing;
+                    }
+                    else
+                    {
+                        requestLogger.LogWarning("[{CorrelationId}] /v2 cleanup is still running; the next request waits until it ends", correlationId);
+                        lease.HoldUntil(disposing);
+                    }
                 }
             }
 
@@ -902,10 +951,11 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         {
             if (TimedOut())
             {
-                // A request that never left the queue never tried the page, so there is nothing to report about it.
-                if (resolving && !request.ListOnly)
+                // A failure is reported only where the page was really tried: not from the queue, nor after a late start.
+                var streamedOk = outcome.ReportStatus(StatusCodes.Status200OK) == StatusCodes.Status200OK;
+                if (phase == V2Phase.Resolving && !request.ListOnly
+                    && (streamedOk || Stopwatch.GetElapsedTime(resolvingSince) >= settings.MinimumTryToReport))
                 {
-                    var streamedOk = outcome.ReportStatus(StatusCodes.Status200OK) == StatusCodes.Status200OK;
                     scrapeHealth.TryReport(
                         scrapeContext,
                         pageUrl,

@@ -143,7 +143,13 @@ Every `POST /v2` ends within a limit, counted from the moment the service starts
 | Request | Limit | Why |
 | --- | --- | --- |
 | From a Client on the LAN (with or without VPN) | 300 s | The Client gives up after 330 s; this leaves it time to receive the reason |
-| Relayed for a paired phone (`X-Vardy-Pop-Proxy`) | 600 s | The phone path waits longer in Chrome (570 s for eight chips); the relay's own HTTP client waits 630 s |
+| Relayed for a paired phone (`X-Vardy-Pop-Proxy`) | 600 s | The phone path waits longer in Chrome (570 s for eight chips) |
+
+What the callers' own waits mean for these:
+
+- The paired phone gives up on the **first chip** after 420 s, so a relayed request with no chip by then never reads the 600 s reason.
+- The relay's 630 s `HttpClient` timeout only bounds the wait for the response headers (it streams the body).
+- A VPN request gets the longer phone-path Chrome waits (360 s for the first chip) but the 300 s limit, so the limit can cut it.
 
 At the limit the last line is:
 
@@ -151,11 +157,11 @@ At the limit the last line is:
 {"type":"error","statusCode":504,"error":"v2 time limit reached before the page was finished","reason":"time-limit","correlationId":"..."}
 ```
 
-`error` is `v2 time limit reached while waiting for another request to finish` when the request never left the queue. The HTTP status is also 504 if nothing had been sent yet. It is not a verdict on the page: chips already sent stay usable, and "no streams" stays a 404. A queued request is not reported to scrape health.
+`error` is `v2 time limit reached while waiting for another request to finish` when the request never left the queue, and `v2 time limit reached while checking the VPN exit` when the VPN check used up the limit. The HTTP status is also 504 if nothing had been sent yet. It is not a verdict on the page: chips already sent stay usable, and "no streams" stays a 404. Scrape health gets no failure for a queued request, nor for one that had less than 60 s of resolving.
 
-A cancelled resolve gets 5 s to close its browser. One that takes longer is answered anyway, and keeps the one-resolve gate until it really ends.
+A cancelled resolve, or its cleanup, gets 5 s to close its browser. One that takes longer is answered anyway, and keeps the one-resolve gate until it really ends.
 
-**Progress lines are opt-in.** Send `X-Vardy-V2-Progress: 1` and the stream carries a line after each 10 s without one, while queued or resolving:
+**Progress lines are opt-in.** Send `X-Vardy-V2-Progress: 1` and the stream carries a progress line whenever 10 s pass without any line, while queued or resolving:
 
 ```json
 {"type":"progress","phase":"queued","elapsedSeconds":10}
