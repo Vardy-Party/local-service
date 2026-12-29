@@ -159,7 +159,7 @@ At the limit the last line is:
 
 `error` is `v2 time limit reached while waiting for another request to finish` when the request never left the queue, and `v2 time limit reached while checking the VPN exit` when the VPN check used up the limit. The HTTP status is also 504 if nothing had been sent yet. It is not a verdict on the page: chips already sent stay usable, and "no streams" stays a 404. Scrape health gets no failure for a queued request, nor for one that had less than 60 s of resolving before the limit.
 
-A stream that has sent its last line (`done`, `error`, or the `chips` list of a `listOnly` request) has answered: if the limit passes while the plugin is still closing, no `time-limit` line follows and the report is the usual one.
+A stream that has sent its last line (`done`, `error`, or the `chips` list of a `listOnly` request) has answered. Whatever happens while the plugin is still closing (the limit passes, the cleanup fails, the caller leaves), no other line follows, progress lines included, and the report is the usual one. A service stop still ends the request as a failure.
 
 A cancelled resolve, or its cleanup, gets 5 s to close its browser. One that takes longer is answered anyway, and keeps the one-resolve gate until it really ends.
 

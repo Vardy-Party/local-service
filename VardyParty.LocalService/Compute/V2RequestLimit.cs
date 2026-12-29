@@ -81,6 +81,14 @@ internal static class V2RequestLimit
         type is "done" or "error" || (listOnly && type == "chips");
 
     /// <summary>
+    /// Whether a failure is only the cleanup's, to be logged and left out of the answer: the last line has been written, so
+    /// neither the limit, a caller that left, nor the plugin itself can change it. A cancellation from a service stop still wins,
+    /// so the Client sees the stop as a failure.
+    /// </summary>
+    public static bool IsCleanupOnly(Exception failure, bool lastLineWritten, bool serviceStopping) =>
+        lastLineWritten && !(serviceStopping && failure is OperationCanceledException);
+
+    /// <summary>
     /// Whether a resolve cut at <paramref name="limit"/> had <paramref name="minimum"/> to work in. Counted up to the limit, not
     /// to when the failure is handled, which can be an unwind later.
     /// </summary>

@@ -335,6 +335,25 @@ public sealed class V2TimeLimitTests
     }
 
     [Theory]
+    [InlineData(false, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, false, true)]
+    [InlineData(true, false, true, true)]
+    [InlineData(true, true, true, false)]
+    public void OnceTheLastLineIsOut_OnlyAStopOutranksTheAnswer(bool written, bool cancelled, bool stopping, bool expected)
+    {
+        // Arrange
+        Exception failure = cancelled ? new OperationCanceledException() : new InvalidOperationException("fictional cleanup failure");
+
+        // Act
+        var cleanupOnly = V2RequestLimit.IsCleanupOnly(failure, written, stopping);
+
+        // Assert
+        Assert.Equal(expected, cleanupOnly);
+    }
+
+    [Theory]
     [InlineData(0, true)]
     [InlineData(240, true)]
     [InlineData(241, false)]
@@ -489,7 +508,8 @@ public sealed class V2TimeLimitTests
     public async Task ACleanupCancelledByTheLimitAfterDone_AddsNoTimeLimitLine()
     {
         // Arrange
-        using var host = new V2Host(ct => new CancelledOnDispose(ct), limit: Reached);
+        using var host = new V2Host(
+            ct => new OwnCleanup(async () => await Task.Delay(Timeout.InfiniteTimeSpan, ct)), limit: Reached);
 
         // Act
         using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
@@ -499,6 +519,93 @@ public sealed class V2TimeLimitTests
         // Assert
         Assert.Equal(["done"], lines.Select(Type));
         Assert.Equal(502, report.GetProperty("httpStatus").GetInt32());
+        await host.GateFreeAsync();
+    }
+
+    // End to end: nothing that happens to the cleanup changes an answer already written
+
+    [Theory]
+    [InlineData("done", false)]
+    [InlineData("done", true)]
+    [InlineData("error", false)]
+    [InlineData("error", true)]
+    public async Task ACleanupThatFailsAfterTheLastLine_AddsNoLine(string last, bool atTheLimit)
+    {
+        // Arrange
+        using var host = new V2Host(ct => LastThenFail(last, atTheLimit, ct), limit: atTheLimit ? Reached : TimeSpan.FromMinutes(5));
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+        var report = await host.Reports.ReadAsync();
+
+        // Assert
+        Assert.Equal(last == "done" ? ["chip", "done"] : ["error"], lines.Select(Type));
+        Assert.Equal(last == "done" ? 200 : 404, report.GetProperty("httpStatus").GetInt32());
+        await host.GateFreeAsync();
+    }
+
+    [Fact]
+    public async Task ADisposeThatFailsAfterDone_AddsNoLine()
+    {
+        // Arrange
+        using var host = new V2Host(
+            _ => new OwnCleanup(() => throw new InvalidOperationException("fictional cleanup failure")), limit: TimeSpan.FromMinutes(5));
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+
+        // Assert
+        Assert.Equal(["done"], lines.Select(Type));
+        await host.GateFreeAsync();
+    }
+
+    [Fact]
+    public async Task ACleanupStillRunningAfterDone_GetsNoProgressLines()
+    {
+        // Arrange
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = new V2Host(_ => DoneThenClose(closing, finish.Task, CancellationToken.None),
+            limit: TimeSpan.FromMinutes(5), progressInterval: TimeSpan.FromMilliseconds(20));
+        var request = host.Client.SendAsync(Request(progress: true));
+
+        // Act
+        await closing.Task.WaitAsync(Patience);
+        await Task.Delay(TimeSpan.FromMilliseconds(300));
+        finish.SetResult();
+        using var response = await request.WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+
+        // Assert
+        Assert.Equal("done", Type(lines[^1]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACallerThatLeavesAfterDone_IsStillReportedOk(bool deaf)
+    {
+        // Arrange
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = new V2Host(ct => DoneThenClose(closing, deaf ? finish.Task : null, ct), limit: TimeSpan.FromMinutes(5));
+        using var cancel = new CancellationTokenSource();
+        var response = await host.Client.SendAsync(Request(), HttpCompletionOption.ResponseHeadersRead, cancel.Token).WaitAsync(Patience);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
+        await ReadUntilAsync(reader, line => Type(line) == "done");
+        await closing.Task.WaitAsync(Patience);
+
+        // Act
+        await cancel.CancelAsync();
+        response.Dispose();
+        var report = await host.Reports.ReadAsync();
+        finish.SetResult();
+
+        // Assert
+        Assert.Equal("ok", report.GetProperty("status").GetString());
+        Assert.Equal(200, report.GetProperty("httpStatus").GetInt32());
         await host.GateFreeAsync();
     }
 
@@ -688,8 +795,39 @@ public sealed class V2TimeLimitTests
         await (deafUntil ?? Task.Delay(Timeout.InfiniteTimeSpan, ct));
     }
 
+    /// <summary>The last line of a page, then a cleanup that fails with something other than a cancellation.</summary>
+    private static async IAsyncEnumerable<object> LastThenFail(string last, bool atTheLimit, [EnumeratorCancellation] CancellationToken ct)
+    {
+        if (last == "done")
+        {
+            yield return new FakeEvent("chip", Url: Playlist);
+            yield return new FakeEvent("done");
+        }
+        else
+        {
+            yield return new FakeEvent("error", 404, "no chips");
+        }
+
+        if (atTheLimit)
+        {
+            await Task.WhenAny(Task.Delay(Timeout.InfiniteTimeSpan, ct));
+        }
+
+        throw new InvalidOperationException("fictional cleanup failure");
+    }
+
+    /// <summary>A whole answer, then a cleanup that says it has started and takes until cancelled, or until told.</summary>
+    private static async IAsyncEnumerable<object> DoneThenClose(
+        TaskCompletionSource closing, Task? deafUntil, [EnumeratorCancellation] CancellationToken ct)
+    {
+        yield return new FakeEvent("chip", Url: Playlist);
+        yield return new FakeEvent("done");
+        closing.TrySetResult();
+        await (deafUntil ?? Task.Delay(Timeout.InfiniteTimeSpan, ct));
+    }
+
     /// <summary>A stream that is not a compiler iterator: its cleanup is its own, after the end of the stream.</summary>
-    private sealed class CancelledOnDispose(CancellationToken ct) : IAsyncEnumerable<object>, IAsyncEnumerator<object>
+    private sealed class OwnCleanup(Func<ValueTask> cleanup) : IAsyncEnumerable<object>, IAsyncEnumerator<object>
     {
         private int _moves;
 
@@ -699,7 +837,7 @@ public sealed class V2TimeLimitTests
 
         public ValueTask<bool> MoveNextAsync() => ValueTask.FromResult(_moves++ == 0);
 
-        public async ValueTask DisposeAsync() => await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        public ValueTask DisposeAsync() => cleanup();
     }
 
     // Helpers

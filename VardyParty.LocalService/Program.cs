@@ -738,6 +738,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     }
 
     var wrote = false;
+    // Set once the last line is out: from then on only the plugin's cleanup is left (local-service #101).
+    var answered = false;
     var jsonOptions = new JsonSerializerOptions
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -768,7 +770,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
 
     Task<T> Waited<T>(Task<T> work, Action<Task> abandon) => V2RequestLimit.AwaitAsync(
         work,
-        () => V2RequestLimit.UntilNextLine(progressInterval, Stopwatch.GetElapsedTime(lineWritten)),
+        () => V2RequestLimit.UntilNextLine(answered ? null : progressInterval, Stopwatch.GetElapsedTime(lineWritten)),
         WriteProgressAsync, settings.UnwindGrace, abandon, limited.Token);
 
     // The gate, the plugin lookup and request scope, the stop/client-abort decision (RequestCancellation) and the cleanup are one shared helper
@@ -846,9 +848,17 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
             // The move in flight. A progress write can throw while the plugin is still working on it.
             Task<bool>? move = null;
             var finished = false;
-            // The limit cutting what follows the last line takes nothing from the answer: no time-limit line, and the
-            // report is the usual one (local-service #101).
-            bool CutAfterTheAnswer() => finished && TimedOut();
+            // A failure after the last line adds no line, and the report is the usual one, for a caller that left too.
+            bool CleanupOnly(Exception failure)
+            {
+                if (!V2RequestLimit.IsCleanupOnly(failure, answered, lifetime.ApplicationStopping.IsCancellationRequested))
+                {
+                    return false;
+                }
+
+                requestLogger.LogDebug(failure, "[{CorrelationId}] /v2 cleanup after the last line failed", correlationId);
+                return true;
+            }
             try
             {
                 while (true)
@@ -866,7 +876,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                             break;
                         }
                     }
-                    catch (OperationCanceledException) when (CutAfterTheAnswer())
+                    catch (Exception failure) when (CleanupOnly(failure))
                     {
                         break;
                     }
@@ -887,6 +897,7 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     await httpContext.Response.WriteAsync(JsonSerializer.Serialize(ev, jsonOptions) + "\n", ct);
                     await httpContext.Response.Body.FlushAsync(ct);
                     lineWritten = Stopwatch.GetTimestamp();
+                    answered |= finished;
                 }
 
                 // A plugin may end quietly when cancelled: that is the limit, not the end of the page.
@@ -910,15 +921,19 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 if (!abandoned)
                 {
                     // The plugin's cleanup is bounded by the limit too.
-                    var disposing = events.DisposeAsync().AsTask();
+                    // Through an async method, so that a DisposeAsync that throws at once fails the task too.
+                    async Task DisposeEventsAsync() => await events.DisposeAsync();
+                    var disposing = DisposeEventsAsync();
                     if (await V2RequestLimit.EndsWithinAsync(disposing, settings.UnwindGrace, limited.Token))
                     {
                         try
                         {
                             await disposing;
                         }
-                        catch (OperationCanceledException) when (CutAfterTheAnswer())
+                        catch (Exception failure) when (CleanupOnly(failure))
                         {
+                            // Only a stream that is not a compiler iterator can get here: StrategyPlugins wraps the
+                            // plugin's in one, whose cleanup has run inside the last MoveNextAsync.
                         }
                     }
                     else
