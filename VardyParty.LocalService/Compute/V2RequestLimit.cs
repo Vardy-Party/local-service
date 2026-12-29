@@ -73,6 +73,28 @@ internal static class V2RequestLimit
         : sinceLastLine >= every ? TimeSpan.Zero
         : every - sinceLastLine;
 
+    /// <summary>
+    /// True for the line after which the caller has its whole answer: <c>done</c>, <c>error</c>, and for a list-only request
+    /// the <c>chips</c> list, which no <c>done</c> follows (local-service #101).
+    /// </summary>
+    public static bool IsLastLine(string? type, bool listOnly) =>
+        type is "done" or "error" || (listOnly && type == "chips");
+
+    /// <summary>
+    /// Whether a failure is only the cleanup's, to be logged and left out of the answer: the last line has been written, so
+    /// neither the limit, a caller that left, nor the plugin itself can change it. A cancellation from a service stop still wins,
+    /// so the Client sees the stop as a failure.
+    /// </summary>
+    public static bool IsCleanupOnly(Exception failure, bool lastLineWritten, bool serviceStopping) =>
+        lastLineWritten && !(serviceStopping && failure is OperationCanceledException);
+
+    /// <summary>
+    /// Whether a resolve cut at <paramref name="limit"/> had <paramref name="minimum"/> to work in. Counted up to the limit, not
+    /// to when the failure is handled, which can be an unwind later.
+    /// </summary>
+    public static bool TriedLongEnough(TimeSpan limit, TimeSpan resolvingFrom, TimeSpan minimum) =>
+        limit - resolvingFrom >= minimum;
+
     public static bool WantsProgress(HttpRequest request) =>
         request.Headers[ProgressHeader].ToString().Trim() == "1";
 
