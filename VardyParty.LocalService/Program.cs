@@ -846,6 +846,9 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
             // The move in flight. A progress write can throw while the plugin is still working on it.
             Task<bool>? move = null;
             var finished = false;
+            // The limit cutting what follows the last line takes nothing from the answer: no time-limit line, and the
+            // report is the usual one (local-service #101).
+            bool CutAfterTheAnswer() => finished && TimedOut();
             try
             {
                 while (true)
@@ -856,13 +859,20 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     }
 
                     move = events.MoveNextAsync().AsTask();
-                    if (!await Waited(move, Abandon))
+                    try
+                    {
+                        if (!await Waited(move, Abandon))
+                        {
+                            break;
+                        }
+                    }
+                    catch (OperationCanceledException) when (CutAfterTheAnswer())
                     {
                         break;
                     }
 
                     var ev = events.Current;
-                    finished = StrategyPlugins.EventType(ev) is "done" or "error";
+                    finished = V2RequestLimit.IsLastLine(StrategyPlugins.EventType(ev), request.ListOnly);
                     // A progress line has already sent the status; the event's own stays in its line.
                     if (!wrote && !httpContext.Response.HasStarted)
                     {
@@ -903,7 +913,13 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     var disposing = events.DisposeAsync().AsTask();
                     if (await V2RequestLimit.EndsWithinAsync(disposing, settings.UnwindGrace, limited.Token))
                     {
-                        await disposing;
+                        try
+                        {
+                            await disposing;
+                        }
+                        catch (OperationCanceledException) when (CutAfterTheAnswer())
+                        {
+                        }
                     }
                     else
                     {
@@ -954,7 +970,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 // A failure is reported only where the page was really tried: not from the queue, nor after a late start.
                 var streamedOk = outcome.ReportStatus(StatusCodes.Status200OK) == StatusCodes.Status200OK;
                 if (phase == V2Phase.Resolving && !request.ListOnly
-                    && (streamedOk || Stopwatch.GetElapsedTime(resolvingSince) >= settings.MinimumTryToReport))
+                    && (streamedOk || V2RequestLimit.TriedLongEnough(
+                        limit, Stopwatch.GetElapsedTime(started, resolvingSince), settings.MinimumTryToReport)))
                 {
                     scrapeHealth.TryReport(
                         scrapeContext,

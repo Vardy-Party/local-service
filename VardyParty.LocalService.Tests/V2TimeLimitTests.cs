@@ -312,6 +312,46 @@ public sealed class V2TimeLimitTests
         Assert.Same(V2ChromeWaitGate.OneResolve, settings.Gate);
     }
 
+    // Business rules: what is a whole answer, and what counts as tried
+
+    [Theory]
+    [InlineData("done", false, true)]
+    [InlineData("error", false, true)]
+    [InlineData("chips", true, true)]
+    [InlineData("chips", false, false)]
+    [InlineData("chip", false, false)]
+    [InlineData("chip", true, false)]
+    [InlineData(null, false, false)]
+    public void OnlyTheLastLineOfAnAnswerEndsIt(string? type, bool listOnly, bool expected)
+    {
+        // Arrange
+        var line = type;
+
+        // Act
+        var last = V2RequestLimit.IsLastLine(line, listOnly);
+
+        // Assert
+        Assert.Equal(expected, last);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(240, true)]
+    [InlineData(241, false)]
+    [InlineData(299, false)]
+    public void AResolveIsTriedUpToTheLimit(int resolvingFromSeconds, bool expected)
+    {
+        // Arrange
+        var settings = new V2RequestSettings();
+
+        // Act
+        var tried = V2RequestLimit.TriedLongEnough(
+            settings.DirectLimit, TimeSpan.FromSeconds(resolvingFromSeconds), settings.MinimumTryToReport);
+
+        // Assert
+        Assert.Equal(expected, tried);
+    }
+
     // End to end: progress lines
 
     [Fact]
@@ -392,6 +432,92 @@ public sealed class V2TimeLimitTests
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("time-limit", error.GetProperty("reason").GetString());
+    }
+
+    // End to end: a stream that had already ended when the limit passed (local-service #101)
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AListOnlyResolveStillClosingAtTheLimit_IsACompleteList(bool quiet)
+    {
+        // Arrange
+        using var host = new V2Host(ct => ListThenClose(quiet, ct), limit: Reached);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request(listOnly: true)).WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(["chips"], lines.Select(Type));
+        await host.GateFreeAsync();
+    }
+
+    [Theory]
+    [InlineData("done", false, 200)]
+    [InlineData("done", true, 200)]
+    [InlineData("error", false, 404)]
+    [InlineData("error", true, 404)]
+    public async Task AFinishedStreamStillClosingAtTheLimit_GetsNoTimeLimitLine(string last, bool deaf, int expected)
+    {
+        // Arrange
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = new V2Host(ct => LastThenClose(last, deaf ? finish.Task : null, ct), limit: Reached);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+        var report = await host.Reports.ReadAsync();
+        var countAtTheAnswer = host.Gate.CurrentCount;
+        finish.SetResult();
+
+        // Assert
+        Assert.Equal(last == "done" ? ["chip", "done"] : ["error"], lines.Select(Type));
+        Assert.Equal(expected, report.GetProperty("httpStatus").GetInt32());
+        Assert.Equal(last == "done" ? "ok" : "failed", report.GetProperty("status").GetString());
+        Assert.Equal(last == "done" ? null : "v2 stream failed", ErrorOf(report));
+        if (deaf)
+        {
+            Assert.Equal(0, countAtTheAnswer);
+        }
+
+        await host.GateFreeAsync();
+    }
+
+    [Fact]
+    public async Task ACleanupCancelledByTheLimitAfterDone_AddsNoTimeLimitLine()
+    {
+        // Arrange
+        using var host = new V2Host(ct => new CancelledOnDispose(ct), limit: Reached);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var lines = await LinesAsync(response);
+        var report = await host.Reports.ReadAsync();
+
+        // Assert
+        Assert.Equal(["done"], lines.Select(Type));
+        Assert.Equal(502, report.GetProperty("httpStatus").GetInt32());
+        await host.GateFreeAsync();
+    }
+
+    [Fact]
+    public async Task TimeSpentClosingAfterTheLimit_IsNotTimeTried()
+    {
+        // Arrange: tried for at most the 2s limit; the failure is only handled after the 2s unwind that follows it.
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = new V2Host(_ => Deaf(finish.Task), limit: Reached,
+            minimumTryToReport: Reached * 1.5, unwindGrace: Reached);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        var reported = await host.Reports.AnyWithinAsync(TimeSpan.FromMilliseconds(500));
+        finish.SetResult();
+
+        // Assert
+        Assert.Equal(HttpStatusCode.GatewayTimeout, response.StatusCode);
+        Assert.False(reported);
     }
 
     // Unit
@@ -527,9 +653,50 @@ public sealed class V2TimeLimitTests
         }
     }
 
+    /// <summary>A list-only resolve: the whole list, then a browser still closing when the limit passes.</summary>
+    private static async IAsyncEnumerable<object> ListThenClose(bool quiet, [EnumeratorCancellation] CancellationToken ct)
+    {
+        yield return new FakeEvent("chips");
+        var closing = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        await (quiet ? Task.WhenAny(closing) : closing);
+    }
+
+    /// <summary>The last line of a page, then a cleanup that is cancelled at the limit, or ignores it until told.</summary>
+    private static async IAsyncEnumerable<object> LastThenClose(string last, Task? deafUntil, [EnumeratorCancellation] CancellationToken ct)
+    {
+        if (last == "done")
+        {
+            yield return new FakeEvent("chip", Url: Playlist);
+            yield return new FakeEvent("done");
+        }
+        else
+        {
+            yield return new FakeEvent("error", 404, "no chips");
+        }
+
+        await (deafUntil ?? Task.Delay(Timeout.InfiniteTimeSpan, ct));
+    }
+
+    /// <summary>A stream that is not a compiler iterator: its cleanup is its own, after the end of the stream.</summary>
+    private sealed class CancelledOnDispose(CancellationToken ct) : IAsyncEnumerable<object>, IAsyncEnumerator<object>
+    {
+        private int _moves;
+
+        public object Current { get; } = new FakeEvent("done");
+
+        public IAsyncEnumerator<object> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
+
+        public ValueTask<bool> MoveNextAsync() => ValueTask.FromResult(_moves++ == 0);
+
+        public async ValueTask DisposeAsync() => await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+    }
+
     // Helpers
 
     private static string? Type(JsonElement line) => line.GetProperty("type").GetString();
+
+    private static string? ErrorOf(JsonElement report) =>
+        report.TryGetProperty("error", out var error) ? error.GetString() : null;
 
     private static JsonElement Parse(string line)
     {
@@ -558,9 +725,9 @@ public sealed class V2TimeLimitTests
         }
     }
 
-    private static HttpRequestMessage Request(bool progress = false)
+    private static HttpRequestMessage Request(bool progress = false, bool listOnly = false)
     {
-        var request = new HttpRequestMessage(HttpMethod.Post, "/v2") { Content = JsonContent.Create(new { pageUrl = "https://pages.example.test/match" }) };
+        var request = new HttpRequestMessage(HttpMethod.Post, "/v2") { Content = JsonContent.Create(new { pageUrl = "https://pages.example.test/match", listOnly }) };
         request.Headers.TryAddWithoutValidation("X-Vardy-Vpn", "0");
         request.Headers.TryAddWithoutValidation("Authorization", "Bearer fictional-token");
         request.Headers.TryAddWithoutValidation(ScrapeHealthHeaders.ApiBaseUrl, "https://api.example.test");
@@ -591,7 +758,8 @@ public sealed class V2TimeLimitTests
             TimeSpan? progressInterval = null,
             TimeSpan? minimumTryToReport = null,
             bool failProgressWrites = false,
-            TimeSpan? stallEventWrites = null)
+            TimeSpan? stallEventWrites = null,
+            TimeSpan? unwindGrace = null)
         {
             _plugins = new ScriptedPlugins(stream);
             var settings = new V2RequestSettings
@@ -599,7 +767,7 @@ public sealed class V2TimeLimitTests
                 DirectLimit = limit,
                 RelayedLimit = relayedLimit ?? limit,
                 ProgressInterval = progressInterval ?? TimeSpan.FromMinutes(5),
-                UnwindGrace = TimeSpan.FromMilliseconds(100),
+                UnwindGrace = unwindGrace ?? TimeSpan.FromMilliseconds(100),
                 MinimumTryToReport = minimumTryToReport ?? TimeSpan.Zero,
                 Gate = Gate,
             };
