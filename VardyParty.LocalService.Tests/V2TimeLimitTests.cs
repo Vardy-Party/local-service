@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using VardyParty.LocalService.Compute;
 using VardyParty.LocalService.ScrapeHealth;
 using Xunit;
@@ -561,6 +562,55 @@ public sealed class V2TimeLimitTests
         await host.GateFreeAsync();
     }
 
+    // End to end: what the log says about a cleanup that failed (local-service #103)
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACleanupThatFailsAfterTheLastLine_IsAWarning(bool inDispose)
+    {
+        // Arrange
+        var log = new ListLoggerProvider();
+        using var host = new V2Host(
+            ct => inDispose
+                ? new OwnCleanup(() => throw new InvalidOperationException("fictional cleanup failure"))
+                : LastThenFail("done", false, ct),
+            limit: TimeSpan.FromMinutes(5), log: log);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        await LinesAsync(response);
+        await host.GateFreeAsync();
+
+        // Assert
+        var line = Assert.Single(log.Snapshot(), IsCleanupFailure);
+        Assert.Equal(LogLevel.Warning, line.Level);
+        Assert.IsType<InvalidOperationException>(line.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACleanupCancelledAfterTheLastLine_IsOnlyADebugLine(bool inDispose)
+    {
+        // Arrange
+        var log = new ListLoggerProvider();
+        using var host = new V2Host(
+            ct => inDispose
+                ? new OwnCleanup(async () => await Task.Delay(Timeout.InfiniteTimeSpan, ct))
+                : LastThenClose("done", null, ct),
+            limit: Reached, log: log);
+
+        // Act
+        using var response = await host.Client.SendAsync(Request()).WaitAsync(Patience);
+        await LinesAsync(response);
+        await host.GateFreeAsync();
+
+        // Assert
+        var line = Assert.Single(log.Snapshot(), IsCleanupFailure);
+        Assert.Equal(LogLevel.Debug, line.Level);
+    }
+
     [Fact]
     public async Task ACleanupStillRunningAfterDone_GetsNoProgressLines()
     {
@@ -844,6 +894,9 @@ public sealed class V2TimeLimitTests
 
     private static string? Type(JsonElement line) => line.GetProperty("type").GetString();
 
+    private static bool IsCleanupFailure(LogLine line) =>
+        line.Message.Contains("cleanup after the last line failed", StringComparison.Ordinal);
+
     private static string? ErrorOf(JsonElement report) =>
         report.TryGetProperty("error", out var error) ? error.GetString() : null;
 
@@ -908,7 +961,8 @@ public sealed class V2TimeLimitTests
             TimeSpan? minimumTryToReport = null,
             bool failProgressWrites = false,
             TimeSpan? stallEventWrites = null,
-            TimeSpan? unwindGrace = null)
+            TimeSpan? unwindGrace = null,
+            ListLoggerProvider? log = null)
         {
             _plugins = new ScriptedPlugins(stream);
             var settings = new V2RequestSettings
@@ -935,6 +989,10 @@ public sealed class V2TimeLimitTests
                 services.RemoveAll<BrowserReadiness>();
                 services.AddSingleton(readiness);
                 services.AddHttpClient<ScrapeHealthReporter>().ConfigurePrimaryHttpMessageHandler(() => Reports);
+                if (log is not null)
+                {
+                    services.AddLogging(l => l.AddProvider(log).AddFilter<ListLoggerProvider>(null, LogLevel.Debug));
+                }
             }));
             Client = _factory.CreateClient();
         }
