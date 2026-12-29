@@ -856,7 +856,9 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     return false;
                 }
 
-                requestLogger.LogDebug(failure, "[{CorrelationId}] /v2 cleanup after the last line failed", correlationId);
+                // A cancellation is the usual end of a cleanup; anything else may have left a browser running (local-service #103).
+                requestLogger.Log(failure is OperationCanceledException ? LogLevel.Debug : LogLevel.Warning,
+                    failure, "[{CorrelationId}] /v2 cleanup after the last line failed", correlationId);
                 return true;
             }
             try
