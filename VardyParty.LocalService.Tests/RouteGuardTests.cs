@@ -393,7 +393,7 @@ public sealed class RouteGuardTests
         // Act
         var result = await V2ChromeWaitGate.RunGatedAsync(
             gate, new DefaultHttpContext(), new FakeLifetime(), CancellationToken.None, new ListLoggerProvider().CreateLogger("t"), "c1", "203.0.113.9",
-            async underGate => await underGate(() => throw new InvalidOperationException("resolve fault")),
+            async underGate => await underGate(_ => throw new InvalidOperationException("resolve fault")),
             Failure,
             () => proxy.DisposeAsync());
 

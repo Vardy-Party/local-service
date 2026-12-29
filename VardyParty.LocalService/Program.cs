@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -288,6 +289,8 @@ builder.Services.AddLocalServiceAuth(builder.Environment, builder.Configuration,
 
 // The plugin calls /play and /v2 make after a verified egress, behind a seam so a test can make them throw (local-service #55).
 Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.TryAddSingleton<IPluginHost, ReflectionPluginHost>(builder.Services);
+// The /v2 time limits, behind the same kind of seam so a test can shorten them (local-service #99).
+Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.TryAddSingleton(builder.Services, new V2RequestSettings());
 
 if (!skipLanHost)
 {
@@ -668,12 +671,65 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     }
 
     dohTemplate = PlayDns.SuppressWhenPopProxy(dohTemplate, popProxy);
-    if (await VpnEgressStep.VerifyOrEndAsync(
-            vpnProxy, () => VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy!, connectionId!, ct),
-            httpContext, lifetime, ct, requestLogger, new VpnEgressStep.Request("/v2", correlationId, remoteIp)) is { } egressEnded)
+
+    // Everything from here on, the VPN check and the queue included, ends within one limit (local-service #99). Read from the
+    // relay's header, not from popProxy after the VPN block: a VPN request is a LAN Client with the LAN limit.
+    var settings = httpContext.RequestServices.GetRequiredService<V2RequestSettings>();
+    var limit = popProxy is null ? settings.DirectLimit : settings.RelayedLimit;
+    using var deadline = new CancellationTokenSource(limit);
+    using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+    var started = Stopwatch.GetTimestamp();
+    var phase = V2Phase.Queued;
+    var resolvingSince = 0L;
+    var lineWritten = started;
+    bool TimedOut() => deadline.IsCancellationRequested && !ct.IsCancellationRequested && !lifetime.ApplicationStopping.IsCancellationRequested;
+
+    async Task<IResult> EndAtLimitAsync()
     {
-        return egressEnded;
+        var error = V2RequestLimit.ErrorFor(phase);
+        requestLogger.LogWarning("[{CorrelationId}] /v2 for {RemoteIp} ended after {Seconds}s: {Error}",
+            correlationId, remoteIp, (int)Stopwatch.GetElapsedTime(started).TotalSeconds, error);
+        if (!httpContext.Response.HasStarted)
+        {
+            httpContext.Response.StatusCode = V2RequestLimit.StatusCode;
+            httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
+        }
+
+        try
+        {
+            var line = JsonSerializer.Serialize(new { type = "error", statusCode = V2RequestLimit.StatusCode, error, reason = V2RequestLimit.Reason, correlationId });
+            await httpContext.Response.WriteAsync(line + "\n", ct);
+            await httpContext.Response.Body.FlushAsync(ct);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            // the caller already left
+        }
+
+        return Results.Empty;
     }
+
+    if (vpnProxy is not null)
+    {
+        phase = V2Phase.CheckingVpn;
+    }
+
+    try
+    {
+        if (await VpnEgressStep.VerifyOrEndAsync(
+                vpnProxy, () => VerifyVpnEgressAsync(httpContext, vpnSession, vpnProxy!, connectionId!, limited.Token),
+                httpContext, lifetime, ct, requestLogger, new VpnEgressStep.Request("/v2", correlationId, remoteIp)) is { } egressEnded)
+        {
+            return egressEnded;
+        }
+    }
+    catch (OperationCanceledException) when (TimedOut())
+    {
+        // The step has already disposed the proxy.
+        return await EndAtLimitAsync();
+    }
+
+    phase = V2Phase.Queued;
 
     if (vpnProxy is not null)
     {
@@ -687,10 +743,38 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
+    var outcome = new V2StreamOutcome();
+    TimeSpan? progressInterval = V2RequestLimit.WantsProgress(httpContext.Request) ? settings.ProgressInterval : null;
+
+    async Task WriteProgressAsync()
+    {
+        if (!httpContext.Response.HasStarted)
+        {
+            httpContext.Response.StatusCode = StatusCodes.Status200OK;
+            httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
+            httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+        }
+
+        var line = JsonSerializer.Serialize(new
+        {
+            type = "progress",
+            phase = phase == V2Phase.Resolving ? "resolving" : "queued",
+            elapsedSeconds = (int)Stopwatch.GetElapsedTime(started).TotalSeconds
+        });
+        await httpContext.Response.WriteAsync(line + "\n", ct);
+        await httpContext.Response.Body.FlushAsync(ct);
+        lineWritten = Stopwatch.GetTimestamp();
+    }
+
+    Task<T> Waited<T>(Task<T> work, Action<Task> abandon) => V2RequestLimit.AwaitAsync(
+        work,
+        () => V2RequestLimit.UntilNextLine(progressInterval, Stopwatch.GetElapsedTime(lineWritten)),
+        WriteProgressAsync, settings.UnwindGrace, abandon, limited.Token);
+
     // The gate, the plugin lookup and request scope, the stop/client-abort decision (RequestCancellation) and the cleanup are one shared helper
     // (V2ChromeWaitGate.RunGatedAsync over RouteGuard), so a throw anywhere after the verified egress still closes the proxy (local-service #55).
     return await V2ChromeWaitGate.RunGatedAsync(
-        V2ChromeWaitGate.OneResolve, httpContext, lifetime, ct, requestLogger, correlationId, remoteIp,
+        settings.Gate, httpContext, lifetime, ct, requestLogger, correlationId, remoteIp,
         async underGate =>
         {
             // The lookup and the request scope run before the one-resolve gate is taken (as before #55), so a missing plugin or a
@@ -725,42 +809,130 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     (int)PhonePathBudget.SegmentWait.TotalSeconds);
             }
 
-            return await underGate(async () =>
+            return await underGate(async lease =>
             {
-            httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
-            httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()
-                ?.DisableBuffering();
-            var outcome = new V2StreamOutcome();
-            await foreach (var ev in plugins.StreamAsync(httpContext.RequestServices, "v2", pageUrl, request.Stream, request.ListOnly, request.StreamResults, ct))
+            phase = V2Phase.Resolving;
+            resolvingSince = Stopwatch.GetTimestamp();
+            if (!httpContext.Response.HasStarted)
             {
-                if (!wrote)
-                {
-                    httpContext.Response.StatusCode = StrategyPlugins.EventType(ev) == "error" && StrategyPlugins.EventStatus(ev) is int status
-                        ? status
-                        : StatusCodes.Status200OK;
-                    wrote = true;
-                }
-
-                outcome.Observe(ev);
-
-                await httpContext.Response.WriteAsync(JsonSerializer.Serialize(ev, jsonOptions) + "\n", ct);
-                await httpContext.Response.Body.FlushAsync(ct);
+                httpContext.Response.ContentType = V2NdjsonRelay.ContentType;
+                httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()
+                    ?.DisableBuffering();
             }
 
+            var events = plugins.StreamAsync(httpContext.RequestServices, "v2", pageUrl, request.Stream, request.ListOnly, request.StreamResults, limited.Token)
+                .GetAsyncEnumerator(limited.Token);
+            var abandoned = false;
+            void Abandon(Task move)
+            {
+                abandoned = true;
+                requestLogger.LogWarning("[{CorrelationId}] /v2 resolve did not stop when cancelled; the next request waits until it does", correlationId);
+                lease.HoldUntil(move.ContinueWith(
+                    async ended =>
+                    {
+                        _ = ended.Exception;
+                        try
+                        {
+                            await events.DisposeAsync();
+                        }
+                        catch (Exception disposeFailure)
+                        {
+                            requestLogger.LogDebug(disposeFailure, "[{CorrelationId}] /v2 abandoned resolve ended with an error", correlationId);
+                        }
+                    },
+                    TaskScheduler.Default).Unwrap());
+            }
+
+            // The move in flight. A progress write can throw while the plugin is still working on it.
+            Task<bool>? move = null;
+            var finished = false;
+            try
+            {
+                while (true)
+                {
+                    if (!finished)
+                    {
+                        limited.Token.ThrowIfCancellationRequested();
+                    }
+
+                    move = events.MoveNextAsync().AsTask();
+                    if (!await Waited(move, Abandon))
+                    {
+                        break;
+                    }
+
+                    var ev = events.Current;
+                    finished = StrategyPlugins.EventType(ev) is "done" or "error";
+                    // A progress line has already sent the status; the event's own stays in its line.
+                    if (!wrote && !httpContext.Response.HasStarted)
+                    {
+                        httpContext.Response.StatusCode = StrategyPlugins.EventType(ev) == "error" && StrategyPlugins.EventStatus(ev) is int status
+                            ? status
+                            : StatusCodes.Status200OK;
+                    }
+
+                    wrote = true;
+                    outcome.Observe(ev);
+
+                    await httpContext.Response.WriteAsync(JsonSerializer.Serialize(ev, jsonOptions) + "\n", ct);
+                    await httpContext.Response.Body.FlushAsync(ct);
+                    lineWritten = Stopwatch.GetTimestamp();
+                }
+
+                // A plugin may end quietly when cancelled: that is the limit, not the end of the page.
+                if (!finished)
+                {
+                    limited.Token.ThrowIfCancellationRequested();
+                }
+            }
+            finally
+            {
+                // A running iterator cannot be disposed: cancel it, and hold the gate until it ends.
+                if (!abandoned && move is { IsCompleted: false })
+                {
+                    await limited.CancelAsync();
+                    if (!await V2RequestLimit.EndsWithinAsync(move, settings.UnwindGrace, limited.Token))
+                    {
+                        Abandon(move);
+                    }
+                }
+
+                if (!abandoned)
+                {
+                    // The plugin's cleanup is bounded by the limit too.
+                    var disposing = events.DisposeAsync().AsTask();
+                    if (await V2RequestLimit.EndsWithinAsync(disposing, settings.UnwindGrace, limited.Token))
+                    {
+                        await disposing;
+                    }
+                    else
+                    {
+                        requestLogger.LogWarning("[{CorrelationId}] /v2 cleanup is still running; the next request waits until it ends", correlationId);
+                        lease.HoldUntil(disposing);
+                    }
+                }
+            }
+
+            var resultStatus = httpContext.Response.StatusCode;
             if (!wrote)
             {
-                httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+                resultStatus = StatusCodes.Status404NotFound;
+                if (!httpContext.Response.HasStarted)
+                {
+                    httpContext.Response.StatusCode = resultStatus;
+                }
+
                 await httpContext.Response.WriteAsync(
                     JsonSerializer.Serialize(new { type = "error", statusCode = 404, error = "M3U8 not captured from MP page." }, jsonOptions) + "\n",
                     ct);
             }
 
             requestLogger.LogInformation("[{CorrelationId}] /v2 streamed to {RemoteIp}: status {StatusCode}",
-                correlationId, remoteIp, httpContext.Response.StatusCode);
+                correlationId, remoteIp, resultStatus);
             if (!request.ListOnly)
             {
                 // The response status went out with the first line; a later failure is only in the stream (local-service #85, #87).
-                var outcomeStatus = outcome.ReportStatus(httpContext.Response.StatusCode);
+                var outcomeStatus = outcome.ReportStatus(resultStatus);
                 var streamedOk = outcomeStatus is >= 200 and < 300;
                 scrapeHealth.TryReport(
                     scrapeContext,
@@ -777,6 +949,27 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
         },
         async ex =>
         {
+            if (TimedOut())
+            {
+                // A failure is reported only where the page was really tried: not from the queue, nor after a late start.
+                var streamedOk = outcome.ReportStatus(StatusCodes.Status200OK) == StatusCodes.Status200OK;
+                if (phase == V2Phase.Resolving && !request.ListOnly
+                    && (streamedOk || Stopwatch.GetElapsedTime(resolvingSince) >= settings.MinimumTryToReport))
+                {
+                    scrapeHealth.TryReport(
+                        scrapeContext,
+                        pageUrl,
+                        streamName,
+                        StrategyPlugins.StrategyId("v2"),
+                        ok: streamedOk,
+                        error: streamedOk ? null : "v2 time limit reached",
+                        httpStatus: streamedOk ? StatusCodes.Status200OK : outcome.FailureStatus ?? V2RequestLimit.StatusCode,
+                        durationMs: null);
+                }
+
+                return await EndAtLimitAsync();
+            }
+
             requestLogger.LogError(ex,
                 "[{CorrelationId}] /v2 failed for {RemoteIp} targeting {TargetUrl}",
                 correlationId,
@@ -796,9 +989,12 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                     durationMs: null);
             }
 
-            return await V2StreamResponse.CompleteFailureAsync(httpContext, wrote, jsonOptions, ct, correlationId);
+            // Progress lines start the response too: the failure then has to be a line.
+            return await V2StreamResponse.CompleteFailureAsync(httpContext, wrote || httpContext.Response.HasStarted, jsonOptions, ct, correlationId);
         },
-        () => vpnProxy is null ? ValueTask.CompletedTask : vpnProxy.DisposeAsync());
+        () => vpnProxy is null ? ValueTask.CompletedTask : vpnProxy.DisposeAsync(),
+        queueToken: limited.Token,
+        whileQueued: entering => Waited(entering, static _ => { }));
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
 
 app.MapPut("/vpn/profile", async (VpnProfileBody body, VpnSession session, ILogger<Program> requestLogger) =>

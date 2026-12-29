@@ -42,7 +42,7 @@ internal static class V2ChromeWaitGate
         Func<ValueTask> cleanup) =>
         RunGatedAsync(
             gate, http, lifetime, cancellationToken, logger, correlationId, remoteIp,
-            underGate => underGate(body),
+            underGate => underGate(_ => body()),
             onFailure,
             cleanup);
 
@@ -59,28 +59,59 @@ internal static class V2ChromeWaitGate
         ILogger logger,
         string correlationId,
         string remoteIp,
-        Func<Func<Func<Task<IResult>>, Task<IResult>>, Task<IResult>> prepare,
+        Func<Func<Func<IResolveLease, Task<IResult>>, Task<IResult>>, Task<IResult>> prepare,
         Func<Exception, Task<IResult>> onFailure,
-        Func<ValueTask> cleanup)
+        Func<ValueTask> cleanup,
+        CancellationToken? queueToken = null,
+        Func<Task<IDisposable>, Task<IDisposable>>? whileQueued = null)
     {
         return await RouteGuard.RunAsync(
             "/v2", http, lifetime, cancellationToken, logger, correlationId, remoteIp,
             () => prepare(async underGate =>
             {
-                using var lease = await EnterResolveAsync(gate, cancellationToken).ConfigureAwait(false);
-                return await underGate().ConfigureAwait(false);
+                var entering = EnterResolveAsync(gate, queueToken ?? cancellationToken);
+                IDisposable entered;
+                try
+                {
+                    entered = await (whileQueued is null ? entering : whileQueued(entering)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // A permit won after the wait was given up on (a progress write that failed) goes straight back.
+                    _ = entering.ContinueWith(
+                        static t => { if (t.IsCompletedSuccessfully) t.Result.Dispose(); },
+                        CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    throw;
+                }
+
+                using var lease = (IResolveLease)entered;
+                return await underGate(lease).ConfigureAwait(false);
             }),
             onFailure,
             cleanup).ConfigureAwait(false);
     }
 
-    private sealed class ResolveLease(SemaphoreSlim gate) : IDisposable
+    private sealed class ResolveLease(SemaphoreSlim gate) : IResolveLease
     {
         private int _disposed;
+        private Task? _holdUntil;
+
+        public void HoldUntil(Task work) => _holdUntil = work;
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            if (_holdUntil is { IsCompleted: false } work)
+            {
+                _ = work.ContinueWith(
+                    _ => gate.Release(),
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            else
             {
                 gate.Release();
             }
@@ -109,6 +140,12 @@ internal static class V2ChromeWaitGate
             ProxyServer = defaults.ProxyServer
         };
     }
+}
+
+/// <summary>The one-resolve permit. Disposing gives it back, once <see cref="HoldUntil"/>'s work has ended if one was set.</summary>
+internal interface IResolveLease : IDisposable
+{
+    void HoldUntil(Task work);
 }
 
 internal sealed class ChromeLaunchDefaults

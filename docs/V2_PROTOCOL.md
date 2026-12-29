@@ -132,8 +132,42 @@ The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-res
 | 422 | No browser found, or the explicit `Chrome:ExecutablePath` / `CHROME` file does not exist |
 | 500 | Unexpected exception |
 | 503 | VPN is wanted and no live exit can carry the request (see below), or v2 is disabled on this host |
+| 504 | `/v2` reached its time limit (see below) |
 
 `GET /play` uses the same Auth0 gate. `GET /health` remains anonymous for discovery.
+
+### Time limit and progress
+
+Every `POST /v2` ends within a limit, counted from the moment the service starts handling it, so the VPN check and the wait behind another request are included.
+
+| Request | Limit | Why |
+| --- | --- | --- |
+| From a Client on the LAN (with or without VPN) | 300 s | The Client gives up after 330 s; this leaves it time to receive the reason |
+| Relayed for a paired phone (`X-Vardy-Pop-Proxy`) | 600 s | The phone path waits longer in Chrome (570 s for eight chips) |
+
+What the callers' own waits mean for these:
+
+- The paired phone gives up on the **first chip** after 420 s, so a relayed request with no chip by then never reads the 600 s reason.
+- The relay's 630 s `HttpClient` timeout only bounds the wait for the response headers (it streams the body).
+- A VPN request gets the longer phone-path Chrome waits (360 s for the first chip) but the 300 s limit, so the limit can cut it.
+
+At the limit the last line is:
+
+```json
+{"type":"error","statusCode":504,"error":"v2 time limit reached before the page was finished","reason":"time-limit","correlationId":"..."}
+```
+
+`error` is `v2 time limit reached while waiting for another request to finish` when the request never left the queue, and `v2 time limit reached while checking the VPN exit` when the VPN check used up the limit. The HTTP status is also 504 if nothing had been sent yet. It is not a verdict on the page: chips already sent stay usable, and "no streams" stays a 404. Scrape health gets no failure for a queued request, nor for one that had less than 60 s of resolving.
+
+A cancelled resolve, or its cleanup, gets 5 s to close its browser. One that takes longer is answered anyway, and keeps the one-resolve gate until it really ends.
+
+**Progress lines are opt-in.** Send `X-Vardy-V2-Progress: 1` and the stream carries a progress line whenever 10 s pass without any line, while queued or resolving:
+
+```json
+{"type":"progress","phase":"queued","elapsedSeconds":10}
+```
+
+`phase` is `queued` or `resolving`. A caller that asks must be ready for the HTTP status to be 200 once the first progress line is out: a later failure is only in the `error` line's `statusCode`. Without the header there are no progress lines and the status behaves as before. No progress line is sent during the VPN check.
 
 ### VPN: fail closed when the Client wants it
 
