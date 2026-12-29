@@ -132,8 +132,36 @@ The compute host forwards each NDJSON line as an `rpc-part` frame, then `rpc-res
 | 422 | No browser found, or the explicit `Chrome:ExecutablePath` / `CHROME` file does not exist |
 | 500 | Unexpected exception |
 | 503 | VPN is wanted and no live exit can carry the request (see below), or v2 is disabled on this host |
+| 504 | `/v2` reached its time limit (see below) |
 
 `GET /play` uses the same Auth0 gate. `GET /health` remains anonymous for discovery.
+
+### Time limit and progress
+
+Every `POST /v2` ends within a limit, counted from the moment the service starts handling it, so the VPN check and the wait behind another request are included.
+
+| Request | Limit | Why |
+| --- | --- | --- |
+| From a Client on the LAN (with or without VPN) | 300 s | The Client gives up after 330 s; this leaves it time to receive the reason |
+| Relayed for a paired phone (`X-Vardy-Pop-Proxy`) | 600 s | The phone path waits longer in Chrome (570 s for eight chips); the relay's own HTTP client waits 630 s |
+
+At the limit the last line is:
+
+```json
+{"type":"error","statusCode":504,"error":"v2 time limit reached before the page was finished","reason":"time-limit","correlationId":"..."}
+```
+
+`error` is `v2 time limit reached while waiting for another request to finish` when the request never left the queue. The HTTP status is also 504 if nothing had been sent yet. It is not a verdict on the page: chips already sent stay usable, and "no streams" stays a 404. A queued request is not reported to scrape health.
+
+A cancelled resolve gets 5 s to close its browser. One that takes longer is answered anyway, and keeps the one-resolve gate until it really ends.
+
+**Progress lines are opt-in.** Send `X-Vardy-V2-Progress: 1` and the stream carries a line after each 10 s without one, while queued or resolving:
+
+```json
+{"type":"progress","phase":"queued","elapsedSeconds":10}
+```
+
+`phase` is `queued` or `resolving`. A caller that asks must be ready for the HTTP status to be 200 once the first progress line is out: a later failure is only in the `error` line's `statusCode`. Without the header there are no progress lines and the status behaves as before. No progress line is sent during the VPN check.
 
 ### VPN: fail closed when the Client wants it
 
