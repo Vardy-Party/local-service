@@ -508,7 +508,7 @@ When a bumped `<Version>` lands on `main`, CI runs and **Publish runtime NuGets*
 > **Caution:** Do not put the bracketed skip-ci token in PR titles, PR bodies, or squash/merge commit messages. If that token appears in any commit message on a push, GitHub skips **all** Actions for the push.
 
 
-`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.2 targets `net11.0` and `netstandard2.1`. The public local-service repository does not push that package; the workflow only pushes when it runs as `Vardy-Party/M3U8-resolver`.
+`VardyParty.LocalService.Client` keeps its own NuGet version and publishes separately when Client files change on `main` (see CI). It is not coupled to LocalService release numbering. CI pushes with `--skip-duplicate`, so **bump `<Version>` in `VardyParty.LocalService.Client.csproj` whenever the package contents change** (including its target frameworks); otherwise the push is silently skipped and the feed keeps the old build. 0.5.3 targets `net11.0` and `netstandard2.1`. The public local-service repository does not push that package; the workflow only pushes when it runs as `Vardy-Party/M3U8-resolver`.
 
 **One-time setup**
 
