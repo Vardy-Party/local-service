@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>VardyParty.LocalService.PlayClientProbe</RootNamespace>
-      <V1ScrapeVersion Condition="'$(V1ScrapeVersion)' == ''">0.1.21</V1ScrapeVersion>
+      <V1ScrapeVersion Condition="'$(V1ScrapeVersion)' == ''">0.2.0</V1ScrapeVersion>
   </PropertyGroup>
 
   <ItemGroup>

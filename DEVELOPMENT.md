@@ -84,6 +84,16 @@ Or invoke `dotnet` directly:
 dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj --no-launch-profile
 ```
 
+##### With the scraper plugins
+
+The commands above build the host only, which answers `/play` and `/v2` with "plugin not registered". To build it with its plugins, put a [Strategies](https://github.com/Vardy-Party/Strategies) checkout in a folder named exactly `Strategies` next to this one and run, on Windows or Linux, from this repository's root:
+
+```bash
+dotnet build VardyParty.LocalService -c Release -p:WithPlugins=true
+```
+
+This builds the plugins named in [packaging/plugins.json](packaging/plugins.json) and copies their assemblies next to the host, so `./scripts/run-from-source.sh --configuration Release --no-build` (or `pwsh ./scripts/run-from-source.ps1 -Configuration Release -NoBuild`) then runs with them. For a checkout elsewhere add `-p:PluginsRepo=<path>`. The plugins are built from whatever that checkout has checked out, at its versions, not at the pins in `plugins.json`.
+
 ##### Source run for a LAN test with a VPN-on client
 
 A source run is not the installed service account, so a Client with Use VPN on is refused (`/play refused ...: VPN is wanted (no vpn profile on this local-service)`, `VPN profile refused: local-service is not running as its service account`, which is an HTTP 403 on the `/vpn` profile calls) and an Android TV then shows "VPN is on but has no exit". The fix is `Vpn__DevUserProfile=true`, which switches to a separate developer profile store (details below). It is for source runs only and never for the installed service. The full env set for a LAN test:
