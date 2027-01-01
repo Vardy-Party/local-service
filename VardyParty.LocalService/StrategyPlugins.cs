@@ -72,7 +72,7 @@ internal static class StrategyPlugins
         return null;
     }
 
-    public static IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy)
+    public static IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy, bool phonePath)
     {
         foreach (var entry in Entries())
         {
@@ -99,11 +99,11 @@ internal static class StrategyPlugins
                 services,
                 dnsOverHttps,
                 proxy,
-                proxy is null ? null : PhonePathBudget.ChipWait,
-                proxy is null ? null : PhonePathBudget.PlaylistWait,
-                proxy is null ? null : PhonePathBudget.SegmentWait,
-                proxy is null ? null : PhonePathBudget.WarmPlaylistWait,
-                proxy is null ? null : PhonePathBudget.WarmSegmentWait
+                phonePath ? PhonePathBudget.ChipWait : null,
+                phonePath ? PhonePathBudget.PlaylistWait : null,
+                phonePath ? PhonePathBudget.SegmentWait : null,
+                phonePath ? PhonePathBudget.WarmPlaylistWait : null,
+                phonePath ? PhonePathBudget.WarmSegmentWait : null
             };
             return Call(begin, args) as IDisposable ?? EmptyBegin.Instance;
         }
