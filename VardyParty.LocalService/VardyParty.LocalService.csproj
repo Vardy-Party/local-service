@@ -39,10 +39,10 @@
   <Target Name="BuildLocalPlugins" AfterTargets="Build" Condition="'$(WithPlugins)' == 'true'">
     <PropertyGroup>
       <_PluginManifest>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../packaging/plugins.json'))</_PluginManifest>
-      <_PluginIds>$([System.Text.RegularExpressions.Regex]::Replace('$(_PluginManifest)', '[^{]*\{\s*"id"\s*:\s*"([^"]+)"[^}]*\}[^{]*', '$1%3B'))</_PluginIds>
+      <_PluginIds>$([System.Text.RegularExpressions.Regex]::Replace('$(_PluginManifest)', '[^{]*\{\s*"id"\s*:\s*"([^"]+)"[^}]*\}[^{]*', '$1;'))</_PluginIds>
     </PropertyGroup>
     <ItemGroup>
-      <_LocalPlugin Include="$(_PluginIds)" />
+      <_LocalPlugin Include="$([MSBuild]::Unescape($(_PluginIds)))" />
     </ItemGroup>
     <Error Condition="!Exists('$(PluginsRepo)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj')" Text="Plugins checkout '$(PluginsRepo)' has no %(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj. Put a Strategies checkout next to this one, or pass -p:PluginsRepo=&lt;path&gt;." />
     <Exec Command="dotnet build &quot;$(PluginsRepo)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj&quot; -c $(Configuration) -o &quot;$(LocalPluginsObjDir)/%(_LocalPlugin.Identity)&quot; --nologo" />

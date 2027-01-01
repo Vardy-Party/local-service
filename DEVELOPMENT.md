@@ -92,7 +92,7 @@ The commands above build the host only, which answers `/play` and `/v2` with "pl
 dotnet build VardyParty.LocalService -c Release -p:WithPlugins=true
 ```
 
-This builds the plugins named in [packaging/plugins.json](packaging/plugins.json) and copies their assemblies next to the host, so `./scripts/run-from-source.sh --configuration Release --no-build` (or `pwsh ./scripts/run-from-source.ps1 -Configuration Release -NoBuild`) then runs with them. For a checkout elsewhere add `-p:PluginsRepo=<path>`. The plugins are built from whatever that checkout has checked out, at its versions, not at the pins in `plugins.json`.
+This builds the plugins named in [packaging/plugins.json](packaging/plugins.json) and copies their assemblies next to the host, so `./scripts/run-from-source.sh --configuration Release --no-build` (or `pwsh ./scripts/run-from-source.ps1 -Configuration Release -NoBuild`) then runs with them. For a checkout elsewhere add `-p:PluginsRepo=<full path>`. The plugins are built from whatever that checkout has checked out, at its versions, not at the pins in `plugins.json`.
 
 ##### Source run for a LAN test with a VPN-on client
 
