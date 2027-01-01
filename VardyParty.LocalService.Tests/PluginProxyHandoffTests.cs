@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -30,6 +31,11 @@ public sealed class PluginProxyHandoffTests
         /// <summary>The proxy argument of every call that takes one, in order.</summary>
         public IReadOnlyList<string?> Proxies { get { lock (_calls) return [.. _proxies]; } }
 
+        private readonly List<bool> _phonePaths = [];
+
+        /// <summary>Whether each <c>Begin</c> asked for the paired phone's longer waits.</summary>
+        public IReadOnlyList<bool> PhonePaths { get { lock (_calls) return [.. _phonePaths]; } }
+
         private void Record(string call)
         {
             lock (_calls) _calls.Add(call);
@@ -50,9 +56,10 @@ public sealed class PluginProxyHandoffTests
             return new object();
         }
 
-        public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy)
+        public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy, bool phonePath)
         {
             Record("Begin " + operation, proxy);
+            lock (_calls) _phonePaths.Add(phonePath);
             return new MemoryStream();
         }
 
@@ -127,6 +134,71 @@ public sealed class PluginProxyHandoffTests
         var proxy = Assert.Single(plugins.Proxies);
         Assert.NotNull(proxy);
         Assert.Equal(probe.ProxyUrl, new Uri(proxy));
+    }
+
+    // Local-service #109: a page the VPN exit cannot load held the one-resolve gate for the paired phone's minutes-long waits.
+    [Fact]
+    public async Task VpnWanted_WithAReadyExit_DoesNotGiveThePageThePairedPhonesWaits()
+    {
+        // Arrange
+        var connection = "viewer-waits-" + Guid.NewGuid().ToString("N");
+        var plugins = new RecordingPlugins();
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, new RouteGuardTests.VerifiedProbe(), plugins);
+        await using var _ = factory;
+        using var __ = socket;
+        using var request = Request("/v2", connection, "1");
+
+        // Act
+        using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+        await response.Content.ReadAsStringAsync();
+
+        // Assert
+        Assert.NotNull(Assert.Single(plugins.Proxies));
+        Assert.False(Assert.Single(plugins.PhonePaths));
+    }
+
+    [Fact]
+    public async Task RelayedForAPairedPhone_GivesThePageThePairedPhonesWaits()
+    {
+        // Arrange
+        var plugins = new RecordingPlugins();
+        await using var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton<IStartupFilter>(new FromLoopback());
+            services.RemoveAll<IPluginHost>();
+            services.AddSingleton<IPluginHost>(plugins);
+            var readiness = new BrowserReadiness();
+            readiness.Set(BrowserState.Ready);
+            services.RemoveAll<BrowserReadiness>();
+            services.AddSingleton(readiness);
+            services.RemoveAll<ILoggerProvider>();
+            services.AddSingleton<ILoggerProvider>(new ListLoggerProvider());
+        }));
+        using var client = factory.CreateClient();
+        using var request = Request("/v2", "viewer-relayed-" + Guid.NewGuid().ToString("N"), "0");
+        request.Headers.TryAddWithoutValidation(PopProxyHeader.Name, "http://127.0.0.1:1");
+
+        // Act
+        using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+        await response.Content.ReadAsStringAsync();
+
+        // Assert
+        Assert.Equal("http://127.0.0.1:1", Assert.Single(plugins.Proxies)?.TrimEnd('/'));
+        Assert.True(Assert.Single(plugins.PhonePaths));
+    }
+
+    /// <summary>The test server has no remote address; the relay header is only accepted from loopback.</summary>
+    private sealed class FromLoopback : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use((context, rest) =>
+            {
+                context.Connection.RemoteIpAddress = IPAddress.Loopback;
+                return rest(context);
+            });
+            next(app);
+        };
     }
 
     [Theory]

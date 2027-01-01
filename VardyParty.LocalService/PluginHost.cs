@@ -8,7 +8,7 @@ internal interface IPluginHost
 {
     object? Find(IServiceProvider services, string operation);
 
-    IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy);
+    IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy, bool phonePath);
 
     Task<object> ResolveAsync(
         IServiceProvider services, string operation, string targetUrl, string? stream, string? dnsOverHttps, string? proxy, string? connectionId,
@@ -23,8 +23,8 @@ internal sealed class ReflectionPluginHost : IPluginHost
 {
     public object? Find(IServiceProvider services, string operation) => StrategyPlugins.Find(services, operation);
 
-    public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy) =>
-        StrategyPlugins.Begin(services, operation, dnsOverHttps, proxy);
+    public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy, bool phonePath) =>
+        StrategyPlugins.Begin(services, operation, dnsOverHttps, proxy, phonePath);
 
     public Task<object> ResolveAsync(
         IServiceProvider services, string operation, string targetUrl, string? stream, string? dnsOverHttps, string? proxy, string? connectionId,

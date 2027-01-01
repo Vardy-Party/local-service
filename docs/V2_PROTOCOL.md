@@ -149,7 +149,7 @@ What the callers' own waits mean for these:
 
 - The paired phone gives up on the **first chip** after 420 s, so a relayed request with no chip by then never reads the 600 s reason.
 - The relay's 630 s `HttpClient` timeout only bounds the wait for the response headers (it streams the body).
-- A VPN request gets the longer phone-path Chrome waits (360 s for the first chip) but the 300 s limit, so the limit can cut it.
+- A VPN request gets the plugin's own Chrome waits, as a direct request does, not the phone-path ones. A page whose chips take longer than that through the exit is given up, so that it does not hold the queue.
 
 At the limit the last line is:
 
