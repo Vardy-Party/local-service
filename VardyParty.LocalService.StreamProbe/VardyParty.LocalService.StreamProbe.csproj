@@ -15,8 +15,8 @@
     <OutputType Condition="'$(ProbeEnabled)' != 'true'">Library</OutputType>
     <!-- Defaults match packaging/plugins.json; override on the command line to probe other builds,
          e.g. -p:V1ScrapeVersion=0.1.24-local.1 -->
-    <V1ScrapeVersion Condition="'$(V1ScrapeVersion)' == ''">0.1.21</V1ScrapeVersion>
-    <V2ScrapeVersion Condition="'$(V2ScrapeVersion)' == ''">0.1.30</V2ScrapeVersion>
+    <V1ScrapeVersion Condition="'$(V1ScrapeVersion)' == ''">0.2.0</V1ScrapeVersion>
+    <V2ScrapeVersion Condition="'$(V2ScrapeVersion)' == ''">0.2.3</V2ScrapeVersion>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(ProbeEnabled)' != 'true'">
@@ -24,7 +24,6 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(ProbeEnabled)' == 'true'">
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
     <PackageReference Include="VardyParty.LocalService.V1.Scrape" Version="$(V1ScrapeVersion)" />
     <PackageReference Include="VardyParty.LocalService.V2.Scrape" Version="$(V2ScrapeVersion)" />

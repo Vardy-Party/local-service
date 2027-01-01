@@ -29,4 +29,24 @@
     <InternalsVisibleTo Include="VardyParty.LocalService.Tests" />
   </ItemGroup>
 
+  <!-- A source build with -p:WithPlugins=true builds the plugins named in packaging/plugins.json from a plugins (Strategies) checkout and
+       puts their assemblies next to the host, as a release does. The host still has no reference to them. See DEVELOPMENT.md. -->
+  <PropertyGroup>
+    <PluginsRepo Condition="'$(PluginsRepo)' == ''">$(MSBuildThisFileDirectory)../../Strategies</PluginsRepo>
+    <LocalPluginsObjDir Condition="'$(LocalPluginsObjDir)' == ''">$(MSBuildThisFileDirectory)obj/local-plugins</LocalPluginsObjDir>
+  </PropertyGroup>
+
+  <Target Name="BuildLocalPlugins" AfterTargets="Build" Condition="'$(WithPlugins)' == 'true'">
+    <PropertyGroup>
+      <_PluginManifest>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../packaging/plugins.json'))</_PluginManifest>
+      <_PluginIds>$([System.Text.RegularExpressions.Regex]::Replace('$(_PluginManifest)', '[^{]*\{\s*"id"\s*:\s*"([^"]+)"[^}]*\}[^{]*', '$1;'))</_PluginIds>
+    </PropertyGroup>
+    <ItemGroup>
+      <_LocalPlugin Include="$([MSBuild]::Unescape($(_PluginIds)))" />
+    </ItemGroup>
+    <Error Condition="!Exists('$(PluginsRepo)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj')" Text="Plugins checkout '$(PluginsRepo)' has no %(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj. Put a Strategies checkout next to this one, or pass -p:PluginsRepo=&lt;path&gt;." />
+    <Exec Command="dotnet build &quot;$(PluginsRepo)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj&quot; -c $(Configuration) -f net11.0 -o &quot;$(LocalPluginsObjDir)/%(_LocalPlugin.Identity)&quot; --nologo" />
+    <Copy SourceFiles="$(LocalPluginsObjDir)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).dll" DestinationFolder="$(OutDir)" />
+  </Target>
+
 </Project>
