@@ -22,7 +22,7 @@ public sealed class StrategyPluginContractTests
         StrategyPlugins.Register(services, provider.GetRequiredService<IConfiguration>());
         Assert.True(StrategyPluginFixtureSink.RegisterCount >= 1);
 
-        using (StrategyPlugins.Begin(provider, "fixture", "https://dns.example/dns-query", "socks5://phone"))
+        using (StrategyPlugins.Begin(provider, "fixture", "https://dns.example/dns-query", "socks5://phone", phonePath: true))
         {
         }
 
@@ -45,6 +45,20 @@ public sealed class StrategyPluginContractTests
 
         Assert.Equal(["playlist"], events.Cast<string>());
         Assert.Contains("https://example.test/match", StrategyPluginFixtureSink.StreamPages);
+    }
+
+    [Fact]
+    public void Begin_WithAProxyThatIsNotThePairedPhone_HandsTheProxyAndLeavesThePluginsOwnWaits()
+    {
+        // Arrange
+        var provider = FixtureProvider();
+
+        // Act
+        using var scope = StrategyPlugins.Begin(provider, "fixture", null, "http://127.0.0.1:9", phonePath: false);
+
+        // Assert
+        Assert.Equal("http://127.0.0.1:9", StrategyPluginFixtureSink.BeginArgs![2]);
+        Assert.All(StrategyPluginFixtureSink.BeginArgs.Skip(3), Assert.Null);
     }
 
     [Fact]
@@ -219,7 +233,7 @@ public sealed class StrategyPluginContractTests
                     StrategyPlugins.Find(provider, "fixture");
                     break;
                 case "Begin":
-                    StrategyPlugins.Begin(provider, "fixture", null, null).Dispose();
+                    StrategyPlugins.Begin(provider, "fixture", null, null, phonePath: false).Dispose();
                     break;
                 case "ApplyDnsAsync":
                     await StrategyPlugins.ApplyDnsAsync(provider, "https://dns.example/dns-query");
@@ -318,7 +332,7 @@ public sealed class StrategyPluginContractTests
         LoadFixture(operation: "fixture-short", beginParameterCount: 3);
         var provider = new ServiceCollection().BuildServiceProvider();
         var error = Assert.Throws<InvalidOperationException>(() =>
-            StrategyPlugins.Begin(provider, "fixture-short", null, null));
+            StrategyPlugins.Begin(provider, "fixture-short", null, null, phonePath: false));
         Assert.Contains("Begin must be Begin(", error.Message, StringComparison.Ordinal);
     }
 

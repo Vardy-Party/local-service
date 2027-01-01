@@ -297,7 +297,7 @@ public sealed class RouteGuardTests
             IServiceProvider services, string operation, string pageUrl, string? stream, bool listOnly, bool streamResults,
             CancellationToken cancellationToken) => throw new InvalidOperationException("not reached");
 
-        public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy)
+        public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy, bool phonePath)
         {
             BeginCalls++;
             return throwInBegin ? throw new InvalidOperationException("plugin contract fault in Begin") : new NoScope();

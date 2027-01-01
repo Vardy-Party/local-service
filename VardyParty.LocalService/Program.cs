@@ -675,6 +675,9 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
     // Everything from here on, the VPN check and the queue included, ends within one limit (local-service #99). Read from the
     // relay's header, not from popProxy after the VPN block: a VPN request is a LAN Client with the LAN limit.
     var settings = httpContext.RequestServices.GetRequiredService<V2RequestSettings>();
+    // Also read here: the VPN exit's proxy takes popProxy over below, and it must not bring the paired phone's waits with it
+    // (local-service #109): a page the exit cannot load would hold the one-resolve gate for minutes.
+    var phonePath = popProxy is not null;
     var limit = popProxy is null ? settings.DirectLimit : settings.RelayedLimit;
     using var deadline = new CancellationTokenSource(limit);
     using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
@@ -800,8 +803,8 @@ app.MapPost("/v2", async (HostV2Request request, HttpContext httpContext, Scrape
                 PlayDns.PopFlag(popProxy),
                 connectionId ?? "(none)");
 
-            using var requestScope = plugins.Begin(httpContext.RequestServices, "v2", dohTemplate, popProxy);
-            if (popProxy is not null)
+            using var requestScope = plugins.Begin(httpContext.RequestServices, "v2", dohTemplate, popProxy, phonePath);
+            if (phonePath)
             {
                 requestLogger.LogInformation(
                     "[{CorrelationId}] /v2 using the paired phone network; waiting {ChipSeconds}s for chips, {PlaylistSeconds}s for a playlist, {SegmentSeconds}s for segments",

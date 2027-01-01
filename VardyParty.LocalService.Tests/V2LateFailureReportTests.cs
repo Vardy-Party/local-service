@@ -250,7 +250,7 @@ public sealed class V2LateFailureReportTests
     {
         public object? Find(IServiceProvider services, string operation) => new object();
 
-        public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy) => new MemoryStream();
+        public IDisposable Begin(IServiceProvider services, string operation, string? dnsOverHttps, string? proxy, bool phonePath) => new MemoryStream();
 
         public Task<object> ResolveAsync(
             IServiceProvider services, string operation, string targetUrl, string? stream, string? dnsOverHttps, string? proxy, string? connectionId,
