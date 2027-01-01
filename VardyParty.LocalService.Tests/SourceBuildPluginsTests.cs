@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -28,6 +29,10 @@ public sealed class SourceBuildPluginsTests : IDisposable
         Assert.Equal(
             ids.Select(id => id + ".dll").Order(StringComparer.Ordinal),
             Directory.GetFiles(output, "*.dll").Select(f => Path.GetFileName(f)).Order(StringComparer.Ordinal));
+        // The TargetFrameworkAttribute's text: the build a release ships, not the netstandard2.1 one.
+        Assert.All(
+            Directory.GetFiles(output, "*.dll"),
+            dll => Assert.Contains(".NETCoreApp,Version=v11.0", Encoding.UTF8.GetString(File.ReadAllBytes(dll))));
     }
 
     [Fact]
@@ -83,10 +88,17 @@ public sealed class SourceBuildPluginsTests : IDisposable
         foreach (var id in ids)
         {
             var folder = Directory.CreateDirectory(Path.Combine(checkout, id)).FullName;
+            // As in the real checkout, the plugins that are not scrapers also target netstandard2.1. That build is made to fail
+            // here, so building it at all is seen every time and not only when it happens to finish last.
+            var frameworks = id.EndsWith(".Scrape", StringComparison.Ordinal)
+                ? "<TargetFramework>net11.0</TargetFramework>"
+                : "<TargetFrameworks>net11.0;netstandard2.1</TargetFrameworks>";
             File.WriteAllText(
                 Path.Combine(folder, id + ".csproj"),
-                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>");
-            File.WriteAllText(Path.Combine(folder, "Marker.cs"), "public sealed class Marker { }");
+                $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>{frameworks}</PropertyGroup></Project>");
+            File.WriteAllText(
+                Path.Combine(folder, "Marker.cs"),
+                "#if !NET11_0\n#error only the net11.0 build belongs next to the host\n#endif\npublic sealed class Marker { }\n");
         }
 
         return checkout;

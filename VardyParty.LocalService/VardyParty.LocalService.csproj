@@ -45,7 +45,7 @@
       <_LocalPlugin Include="$([MSBuild]::Unescape($(_PluginIds)))" />
     </ItemGroup>
     <Error Condition="!Exists('$(PluginsRepo)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj')" Text="Plugins checkout '$(PluginsRepo)' has no %(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj. Put a Strategies checkout next to this one, or pass -p:PluginsRepo=&lt;path&gt;." />
-    <Exec Command="dotnet build &quot;$(PluginsRepo)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj&quot; -c $(Configuration) -o &quot;$(LocalPluginsObjDir)/%(_LocalPlugin.Identity)&quot; --nologo" />
+    <Exec Command="dotnet build &quot;$(PluginsRepo)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).csproj&quot; -c $(Configuration) -f net11.0 -o &quot;$(LocalPluginsObjDir)/%(_LocalPlugin.Identity)&quot; --nologo" />
     <Copy SourceFiles="$(LocalPluginsObjDir)/%(_LocalPlugin.Identity)/%(_LocalPlugin.Identity).dll" DestinationFolder="$(OutDir)" />
   </Target>
 
