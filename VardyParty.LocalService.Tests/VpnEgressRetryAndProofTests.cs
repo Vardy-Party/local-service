@@ -413,17 +413,19 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
         probe.HostHangs = true;
         probe.Exit = exitShows;
         clock.Now += VpnEgressGuard.DirectTtl + TimeSpan.FromMinutes(1);
+        probe.ExitAsked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var running = guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
 
-        // Act
-        clock.Expire(VpnEgressGuard.DirectRefreshBudget);
+        // Act — the exit is asked while the host read still hangs; the host read ends with the check.
+        clock.Expire(VpnEgressGuard.HostHeadStart);
+        await probe.ExitAsked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        clock.Expire(VpnEgressGuard.CheckBudget);
         var check = await running.WaitAsync(TimeSpan.FromSeconds(10));
 
         // Assert
         Assert.Equal(refusal, check.Reason);
         Assert.Equal(refusal is null, check.Verified);
         Assert.Null(check.HeldAge);
-        Assert.True(clock.Has(VpnEgressGuard.CheckBudget - VpnEgressGuard.DirectRefreshBudget));
     }
 
     [Fact]
@@ -431,16 +433,91 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
     {
         // Arrange
         var clock = new BudgetClock();
-        var probe = new ScriptedProbe { HostHangs = true };
+        var probe = new ScriptedProbe { HostHangs = true, ExitAsked = new(TaskCreationOptions.RunContinuationsAsynchronously) };
         var running = Guard(probe, clock).VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
 
         // Act
-        clock.Expire(VpnEgressGuard.DirectFirstBudget);
+        clock.Expire(VpnEgressGuard.HostHeadStart);
+        await probe.ExitAsked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        clock.Expire(VpnEgressGuard.CheckBudget);
         var check = await running.WaitAsync(TimeSpan.FromSeconds(10));
 
         // Assert
         Assert.Equal(1, probe.ExitReads);
         Assert.Equal(VpnEgressGuard.BaselineUnavailableReason, check.Reason);
+    }
+
+    // Business rule: a check site that never answers does not cost the host its address
+
+    [Fact]
+    public async Task TheFirstHostSiteHanging_AndTheOtherFamilyHanging_PlayIsStillVerified()
+    {
+        // Arrange — real tries against a site that accepts and never answers; the other family takes all of its own time.
+        var (app, url) = await StartAsync(map =>
+        {
+            map.MapGet("/hang", async (HttpContext http) => await Task.Delay(Timeout.Infinite, http.RequestAborted));
+            map.MapGet("/host", () => Results.Content(HostBody, "application/json"));
+        });
+        await using var _ = app;
+        var direct = new HttpVpnSelfTestProbe(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Vpn:SelfTestProbeUrl"] = url + "/hang",
+            ["Vpn:SelfTestFallbackProbeUrl"] = url + "/host",
+        }).Build());
+
+        // Act
+        var check = await Guard(new SlowFamilyProbe(direct))
+            .VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(40));
+
+        // Assert
+        Assert.True(check.Verified, check.Error);
+    }
+
+    // Unit: the size of the tries
+
+    [Fact]
+    public async Task TheHostsTries_LeaveRoomForTheOtherFamilyRead()
+    {
+        // Arrange
+        var clock = new JumpingClock();
+
+        // Act
+        await HttpVpnSelfTestProbe.AskSitesAsync(
+            [SiteA, SiteB], HttpVpnSelfTestProbe.GenericRounds, HttpVpnSelfTestProbe.HostProbeTimeout, clock,
+            (_, timeout, _) =>
+            {
+                clock.Elapsed += timeout;
+                return Task.FromResult(NoAnswer("timed out"));
+            },
+            CancellationToken.None);
+
+        // Assert
+        Assert.True(clock.Elapsed + HttpVpnSelfTestProbe.FamilyProbeTimeout < VpnEgressGuard.CheckBudget, clock.Elapsed.ToString());
+    }
+
+    [Theory]
+    [InlineData(2, HttpVpnSelfTestProbe.GenericRounds, 8)]
+    [InlineData(1, HttpVpnSelfTestProbe.ProviderTries, 16)]
+    public async Task ASlowTunnelsFirstAnswer_HasALongTry(int sites, int rounds, int seconds)
+    {
+        // Arrange — an answer that needs this long, on the first site.
+        var needed = TimeSpan.FromSeconds(seconds);
+        var tries = 0;
+
+        // Act
+        var result = await HttpVpnSelfTestProbe.AskSitesAsync(
+            new[] { SiteA, SiteB }.Take(sites).ToArray(), rounds, VpnEgressGuard.CheckBudget, new JumpingClock(),
+            (_, timeout, _) =>
+            {
+                tries++;
+                return Task.FromResult(timeout >= needed ? new VpnSelfTestProbeResult(true, true, ExitIp, null, null, null, null) : NoAnswer("timed out"));
+            },
+            CancellationToken.None);
+
+        // Assert
+        Assert.True(result.Ok);
+        Assert.Equal(1, tries);
     }
 
     // Business rule: an address seen through the one exit counts for every connection
@@ -904,6 +981,8 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
 
         public string? ExitNetwork { get; set; } = "AS64501";
 
+        public TaskCompletionSource? ExitAsked { get; set; }
+
         public int ExitReads { get; private set; }
 
         public string Exit { get; set; } = ExitIp;
@@ -923,6 +1002,7 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
 
             ExitReads++;
             cancellationToken.ThrowIfCancellationRequested();
+            ExitAsked?.TrySetResult();
             if (Hang)
             {
                 await Task.Delay(Timeout.Infinite, cancellationToken);
@@ -962,6 +1042,21 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
                 "not-a-provider-exit" => provider ? pass with { Ok = false } : pass,
                 _ => pass,
             });
+        }
+    }
+
+    /// <summary>The given probe for the host's read, a passing exit, and an other-family read that uses all of its time.</summary>
+    private sealed class SlowFamilyProbe(IVpnSelfTestProbe host) : IVpnSelfTestProbe
+    {
+        public Task<VpnSelfTestProbeResult> ProbeAsync(Uri? proxyUrl, VpnEgressProbeMode mode, CancellationToken cancellationToken) =>
+            proxyUrl is null
+                ? host.ProbeAsync(null, mode, cancellationToken)
+                : Task.FromResult(new VpnSelfTestProbeResult(true, true, ExitIp, null, null, "Exitland", null, Asn: "AS64501", CountryIso: "XL"));
+
+        public async Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken)
+        {
+            await Task.Delay(HttpVpnSelfTestProbe.FamilyProbeTimeout, cancellationToken);
+            return NoAnswer("timed out");
         }
     }
 

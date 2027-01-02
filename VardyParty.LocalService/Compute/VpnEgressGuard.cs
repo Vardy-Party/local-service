@@ -105,11 +105,10 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     public static readonly TimeSpan HoldLimit = TimeSpan.FromMinutes(15);
 
     /// <summary>
-    /// The longest the host's own address may be read for while an earlier value can be reused, and while none can. The rest of
-    /// <see cref="CheckBudget"/> is the exit's: a slow host-side read never stops the exit being asked.
+    /// How long the host's own address is read before the exit reads start beside it. Both sides end at <see cref="CheckBudget"/>,
+    /// so a slow host-side read never stops the exit being asked, and is not cut short for it either.
     /// </summary>
-    internal static readonly TimeSpan DirectRefreshBudget = TimeSpan.FromSeconds(5);
-    internal static readonly TimeSpan DirectFirstBudget = TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan HostHeadStart = TimeSpan.FromSeconds(3);
 
     /// <summary>The longest one check may take, all its lookups and their retries included. The Client waits 25 s for a self-test.</summary>
     public static readonly TimeSpan CheckBudget = TimeSpan.FromSeconds(20);
@@ -378,27 +377,21 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
     private async Task<VpnEgressCheck> CheckCoreAsync(string proxyUrl, string? exitDevice, VpnEgressProbeMode mode, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        // The host's own address has a bounded share of the time, and the exit what is left: never less than its own share.
-        var started = _time.GetTimestamp();
-        var directBudget = _direct is { Ok: true } && now - _directAtUtc < DirectMaxAge ? DirectRefreshBudget : DirectFirstBudget;
-        DirectBaseline direct;
-        using (var hostLimit = new CancellationTokenSource(directBudget, _time))
-        using (var hostToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLimit.Token))
+        using var budget = new CancellationTokenSource(CheckBudget, _time);
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
+        var proxy = new Uri(proxyUrl);
+
+        async Task<DirectBaseline> HostAsync()
         {
             try
             {
-                direct = await DirectAsync(now, hostToken.Token).ConfigureAwait(false);
+                return await DirectAsync(now, bounded.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (hostLimit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
-                direct = ReusableDirect(now);
+                return ReusableDirect(now);
             }
         }
-
-        var left = CheckBudget - _time.GetElapsedTime(started);
-        using var budget = new CancellationTokenSource(left > CheckBudget - directBudget ? left : CheckBudget - directBudget, _time);
-        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
-        var proxy = new Uri(proxyUrl);
 
         async Task<VpnSelfTestProbeResult> ExitAsync(VpnEgressProbeMode asked)
         {
@@ -412,10 +405,18 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             }
         }
 
+        // The host first, as it is usually known or read at once. A read that takes longer goes on while the exit is asked.
+        var hostRead = HostAsync();
+        if (!hostRead.IsCompleted)
+        {
+            await Task.WhenAny(hostRead, Task.Delay(HostHeadStart, _time, bounded.Token)).ConfigureAwait(false);
+        }
+
         // Side by side, so that a lookup which is slow or unanswered does not take the other's time.
         var genericRead = ExitAsync(VpnEgressProbeMode.Generic);
         var providerRead = mode == VpnEgressProbeMode.ProviderExitAssert ? ExitAsync(VpnEgressProbeMode.ProviderExitAssert) : null;
-        await Task.WhenAll(genericRead, providerRead ?? genericRead).ConfigureAwait(false);
+        await Task.WhenAll(hostRead, genericRead, providerRead ?? genericRead).ConfigureAwait(false);
+        var direct = await hostRead.ConfigureAwait(false);
         var generic = await genericRead.ConfigureAwait(false);
         var provider = providerRead is null ? null : await providerRead.ConfigureAwait(false);
         return Judge(

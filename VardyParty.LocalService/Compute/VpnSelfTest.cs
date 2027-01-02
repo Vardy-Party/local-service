@@ -365,6 +365,13 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration, TimeProvi
     internal static readonly TimeSpan FamilyProbeConnectTimeout = TimeSpan.FromSeconds(4);
     internal static readonly TimeSpan FamilyProbeTimeout = TimeSpan.FromSeconds(8);
     internal static readonly TimeSpan ProxiedProbeTimeout = TimeSpan.FromSeconds(20);
+    /// <summary>
+    /// The host's own read through the generic sites: what leaves room, inside one check's 20 s, for the read of the other IP family
+    /// that follows it (<see cref="FamilyProbeTimeout"/>).
+    /// </summary>
+    internal static readonly TimeSpan HostProbeTimeout = TimeSpan.FromSeconds(11);
+    /// <summary>The part of the time the first round of tries shares, so that a slow answer still gets a long try.</summary>
+    internal const double FirstRoundShare = 0.8;
 
     /// <summary>One direct connection that dials only addresses of <paramref name="family"/> (TLS and the Host header stay those of the echo host).</summary>
     private static SocketsHttpHandler FamilyHandler(System.Net.Sockets.AddressFamily family) => new()
@@ -408,15 +415,15 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration, TimeProvi
         AskSitesAsync(
             ResolveProbeUris(mode, family),
             family is not null ? 1 : mode == VpnEgressProbeMode.ProviderExitAssert ? ProviderTries : GenericRounds,
-            family is null ? ProxiedProbeTimeout : FamilyProbeTimeout,
+            family is not null ? FamilyProbeTimeout : proxyUrl is null ? HostProbeTimeout : ProxiedProbeTimeout,
             _time,
             (site, timeout, token) => ProbeSiteAsync(site, proxyUrl, mode, family, timeout, token),
             cancellationToken);
 
     /// <summary>
     /// The order and the time limit of the tries, apart from the HTTP. A site that showed an address has answered: nothing more is
-    /// asked, so a refusal is never replaced. Each try gets an equal share of the time that is left, so a quick failure leaves its
-    /// time to the later ones. When none answers, the first site's failure is returned; it says the host has no address in a family
+    /// asked, so a refusal is never replaced. The first round's tries share <see cref="FirstRoundShare"/>
+    /// of the time and the retries what is left, so a quick failure leaves its time to the later ones. When none answers, the first site's failure is returned; it says the host has no address in a family
     /// only when every try said so, so that a site which is merely down, or has no address in that family, proves nothing.
     /// </summary>
     internal static async Task<VpnSelfTestProbeResult> AskSitesAsync(
@@ -446,7 +453,9 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration, TimeProvi
                     return first with { NoAddressInFamily = noAddress };
                 }
 
-                var result = await ask(sites[index], left / triesLeft, cancellationToken).ConfigureAwait(false);
+                var firstRound = budget * FirstRoundShare - time.GetElapsedTime(started);
+                var timeout = round == 0 && rounds > 1 && firstRound > TimeSpan.Zero ? firstRound / (sites.Count - index) : left / triesLeft;
+                var result = await ask(sites[index], timeout, cancellationToken).ConfigureAwait(false);
                 if (Answered(result))
                 {
                     return index == 0 ? result : result with { FromFallbackSite = true };
