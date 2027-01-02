@@ -1133,10 +1133,11 @@ app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub
             error = egress.Error,
             reason = egress.Reason,
             checkedAtUtc = egress.CheckedAtUtc,
-            // Additive: "verified", "not-checked" or "refused", and when the current exit last passed.
+            // Additive: "verified", "held", "not-checked" or "refused", and when the current exit last passed.
             verdict = egressState!.Verdict switch
             {
                 VpnEgressVerdict.Verified => "verified",
+                VpnEgressVerdict.Held => "held",
                 VpnEgressVerdict.Refused => "refused",
                 _ => "not-checked"
             },
@@ -1264,6 +1265,8 @@ app.MapPost("/vpn/self-test", async (
         city = report.City,
         region = report.Region,
         country = report.Country,
+        // Additive: set only when ok rests on an earlier pass because the check got no answer.
+        held = report.HeldAgeSeconds is { } heldAge ? new { ageSeconds = heldAge } : null,
         hops = report.Hops.Select(h => new { id = h.Id, ok = h.Ok, detail = h.Detail, reason = h.Reason })
     }, statusCode: VpnSelfTest.StatusCodeFor(report));
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);

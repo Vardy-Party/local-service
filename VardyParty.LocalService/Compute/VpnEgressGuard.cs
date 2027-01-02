@@ -21,27 +21,24 @@ public sealed record VpnEgressCheck(
     string? AsnSource = null,
     string? Reason = null,
     string? City = null,
-    string? Region = null);
+    string? Region = null,
+    TimeSpan? HeldAge = null);
 
 /// <summary>
 /// What a check says about the exit. <see cref="Refused"/> takes an answer that shows the exit is wrong; everything else that did
-/// not pass is <see cref="NotChecked"/>. Play is allowed only on <see cref="Verified"/>.
+/// not pass is <see cref="NotChecked"/>. <see cref="Held"/> is a check that got no answer while an earlier pass for the same exit
+/// stands. Play is allowed on <see cref="Verified"/> and <see cref="Held"/> only.
 /// </summary>
 public enum VpnEgressVerdict
 {
     Verified,
+    Held,
     NotChecked,
     Refused
 }
 
 /// <summary>The latest check as GET /vpn reports it, with when the current exit last passed.</summary>
 public sealed record VpnEgressState(VpnEgressCheck Check, VpnEgressVerdict Verdict, DateTimeOffset? ProvenAtUtc);
-
-/// <summary>
-/// The self-test's answer. <see cref="EarlierPassAge"/> is set when the check just run got no usable answer and
-/// <see cref="Check"/> is the pass /play would use instead of checking.
-/// </summary>
-public sealed record VpnEgressAnswer(VpnEgressCheck Check, TimeSpan? EarlierPassAge = null);
 
 /// <summary>
 /// Proof that VPN page tests egress through the VPN: before a play session uses the VPN proxy,
@@ -72,6 +69,11 @@ public sealed record VpnEgressAnswer(VpnEgressCheck Check, TimeSpan? EarlierPass
 /// (<see cref="VpnExitIdentity"/>). A refusal is not cached and drops every proof, so the next play request is the recovery check.
 /// /play and the self-test record and read the same proofs (local-service #116).
 /// </para>
+/// <para>
+/// The one loosening (local-service #118): when a check ends <c>egress-unverified</c> or <c>egress-provider-unavailable</c>, a pass
+/// for this same exit that is no older than <see cref="HoldLimit"/> is held and play is allowed on it. An address that was seen
+/// must be the proven one. A refusal drops every proof, so nothing is held after one. A held pass does not renew its own age.
+/// </para>
 /// </summary>
 public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGuard> logger, TimeProvider? time = null)
 {
@@ -93,6 +95,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     public const string NotProviderExitReason = "egress-not-a-provider-exit";
 
     public static readonly TimeSpan VerifiedTtl = TimeSpan.FromMinutes(5);
+
+    /// <summary>How old a pass may be and still allow play while the check sites do not answer.</summary>
+    public static readonly TimeSpan HoldLimit = TimeSpan.FromMinutes(15);
 
     /// <summary>The longest one check may take, all its lookups and their retries included. The Client waits 25 s for a self-test.</summary>
     public static readonly TimeSpan CheckBudget = TimeSpan.FromSeconds(20);
@@ -134,7 +139,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
     public static VpnEgressVerdict VerdictOf(VpnEgressCheck check) =>
         check.Verified
-            ? VpnEgressVerdict.Verified
+            ? check.HeldAge is null ? VpnEgressVerdict.Verified : VpnEgressVerdict.Held
             : check.Reason is SameAddressReason or SameNetworkReason or NotProviderExitReason
                 ? VpnEgressVerdict.Refused
                 : VpnEgressVerdict.NotChecked;
@@ -151,11 +156,25 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return null;
         }
 
+        if (check.HeldAge is not null && _time.GetUtcNow() - check.CheckedAtUtc > HoldLimit)
+        {
+            check = check with
+            {
+                Verified = false,
+                HeldAge = null,
+                Reason = UnverifiedReason,
+                Error = UnverifiedReason + ": the held pass is older than " + (int)HoldLimit.TotalMinutes + " minutes",
+            };
+        }
+
         var proven = _proven;
         return new VpnEgressState(check, VerdictOf(check), proven is not null && proven.Exit?.Exit == currentExit ? proven.Check.CheckedAtUtc : null);
     }
 
-    /// <summary>The verdict /play and /v2 act on: a proof younger than <see cref="VerifiedTtl"/> for this exit, otherwise a check.</summary>
+    /// <summary>
+    /// The verdict /play and /v2 act on: a proof younger than <see cref="VerifiedTtl"/> for this exit, otherwise a check, which may
+    /// hold an earlier pass (<see cref="HoldLimit"/>).
+    /// </summary>
     /// <param name="exit">Reads which exit is live now. A proof is used and kept only while it answers the same.</param>
     public async Task<VpnEgressCheck> VerifyAsync(
         string connectionId,
@@ -187,10 +206,10 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     }
 
     /// <summary>
-    /// The self-test: always checks, and records the result as /play would. A pass is kept and a refusal drops the proofs. When the
-    /// check got no usable answer while /play would still use an earlier proof for this exit, that proof is the answer.
+    /// The self-test: always checks, records the result and answers as /play would. When its check got no usable answer while /play
+    /// would still use a proof for this exit without checking, that proof is reported as held.
     /// </summary>
-    public async Task<VpnEgressAnswer> SelfTestAsync(
+    public async Task<VpnEgressCheck> SelfTestAsync(
         string connectionId,
         string proxyUrl,
         string? exitDevice,
@@ -202,20 +221,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         try
         {
             var check = await CheckAndRecordAsync(connectionId, proxyUrl, exitDevice, mode, exit, cancellationToken).ConfigureAwait(false);
-            var now = _time.GetUtcNow();
-            if (check.Verified || !TryGetFreshProof(connectionId, exitDevice, now, exit, out var proof))
-            {
-                return new VpnEgressAnswer(check);
-            }
-
-            var age = now - proof.CheckedAtUtc;
-            Last = proof;
-            _lastExit = _verified[connectionId].Exit?.Exit;
-            logger.LogInformation(
-                "VPN egress for connection {Connection}: the check got no usable answer; /play still uses the pass from {Age}s ago",
-                connectionId,
-                (int)age.TotalSeconds);
-            return new VpnEgressAnswer(proof, age);
+            return !check.Verified && TryGetFreshProof(connectionId, exitDevice, _time.GetUtcNow(), exit, out var proof)
+                ? Hold(connectionId, proof, check)
+                : check;
         }
         finally
         {
@@ -223,6 +231,22 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         }
     }
 
+    /// <summary>Reports the pass <paramref name="proof"/> as held in place of <paramref name="unanswered"/>. Called with the gate held.</summary>
+    private VpnEgressCheck Hold(string connectionId, VpnEgressCheck proof, VpnEgressCheck unanswered)
+    {
+        var age = _time.GetUtcNow() - proof.CheckedAtUtc;
+        var held = proof with { HeldAge = age };
+        Last = held;
+        _lastExit = _verified[connectionId].Exit?.Exit;
+        logger.LogWarning(
+            "VPN EGRESS HELD for connection {Connection} via exit device {ExitDevice}: the check got no usable answer ({Error}). Play is allowed on the pass from {Age}s ago (limit {Limit} minutes)",
+            connectionId,
+            proof.ExitDevice ?? "(unknown)",
+            unanswered.Error,
+            (int)age.TotalSeconds,
+            (int)HoldLimit.TotalMinutes);
+        return held;
+    }
     /// <summary>Runs one check and applies it to the proofs. Called with the gate held.</summary>
     private async Task<VpnEgressCheck> CheckAndRecordAsync(
         string connectionId,
@@ -278,6 +302,14 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         {
             // An answer, and not the proven address: the proof is not about what is seen now.
             _verified.TryRemove(connectionId, out _);
+        }
+
+        // Only an unanswered lookup is held over, and only for an exit that stayed the same while it was checked.
+        if (before == after
+            && check.Reason is UnverifiedReason or ProviderUnavailableReason
+            && TryGetProof(connectionId, exitDevice, HoldLimit, _time.GetUtcNow(), exit, out var standing))
+        {
+            return Hold(connectionId, standing, check);
         }
 
         logger.LogError(
@@ -363,7 +395,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     /// <summary>Forget a connection's proof (its tunnel went away or changed exit).</summary>
     public void Forget(string connectionId) => _verified.TryRemove(connectionId, out _);
 
-    private bool TryGetFreshProof(string connectionId, string? exitDevice, DateTimeOffset now, Func<VpnExitIdentity?>? exit, out VpnEgressCheck proof)
+    /// <summary>A proof young enough to be used without checking.</summary>
+    private bool TryGetFreshProof(string connectionId, string? exitDevice, DateTimeOffset now, Func<VpnExitIdentity?>? exit, out VpnEgressCheck proof) =>
+        TryGetProof(connectionId, exitDevice, VerifiedTtl, now, exit, out proof) && now - proof.CheckedAtUtc < VerifiedTtl;
+
+    /// <summary>The connection's proof for the current exit, no older than <paramref name="limit"/>. One for another exit is dropped.</summary>
+    private bool TryGetProof(string connectionId, string? exitDevice, TimeSpan limit, DateTimeOffset now, Func<VpnExitIdentity?>? exit, out VpnEgressCheck proof)
     {
         proof = null!;
         if (!_verified.TryGetValue(connectionId, out var held))
@@ -377,7 +414,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return false;
         }
 
-        if (now - held.Check.CheckedAtUtc >= VerifiedTtl || !string.Equals(held.Check.ExitDevice, exitDevice, StringComparison.Ordinal))
+        if (now - held.Check.CheckedAtUtc > limit || !string.Equals(held.Check.ExitDevice, exitDevice, StringComparison.Ordinal))
         {
             return false;
         }

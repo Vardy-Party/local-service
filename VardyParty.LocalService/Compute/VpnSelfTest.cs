@@ -23,7 +23,9 @@ public sealed record VpnSelfTestReport(
     string? City,
     string? Region,
     string? Country,
-    IReadOnlyList<VpnSelfTestHop> Hops);
+    IReadOnlyList<VpnSelfTestHop> Hops,
+    /// <summary>Age of the earlier pass this answer rests on, when the check just run got no usable answer; otherwise null.</summary>
+    int? HeldAgeSeconds = null);
 
 /// <summary>
 /// Which public check to run for <c>egress.probe</c>. Provider-specific checks
@@ -185,10 +187,9 @@ public static class VpnSelfTest
 
             // One answer with /play and /v2: this check is recorded as theirs is, and answers as they would.
             var exitDevice = session.Status(includeToken: false).ExitDevice;
-            var answer = await guard.SelfTestAsync(
+            var check = await guard.SelfTestAsync(
                     connectionId, proxy.ProxyUrl, exitDevice, probeMode, cancellationToken, () => session.ExitIdentity(connectionId))
                 .ConfigureAwait(false);
-            var check = answer.Check;
             if (!check.Verified)
             {
                 hops.Add(new VpnSelfTestHop(HopEgressProbe, false, EgressHopDetail(check), check.Reason));
@@ -196,9 +197,10 @@ public static class VpnSelfTest
             }
 
             var detail = FormatLocation(check);
-            if (answer.EarlierPassAge is { } age)
+            var heldAge = check.HeldAge is { } age ? (int?)age.TotalSeconds : null;
+            if (heldAge is not null)
             {
-                detail += "; verified " + (int)age.TotalSeconds + " s ago, the check just now got no usable answer";
+                detail += "; held: verified " + heldAge + " s ago, the check just now got no usable answer";
             }
 
             hops.Add(Pass(HopEgressProbe, detail));
@@ -211,7 +213,8 @@ public static class VpnSelfTest
                 check.City,
                 check.Region,
                 check.Country,
-                hops);
+                hops,
+                heldAge);
         }
         finally
         {

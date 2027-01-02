@@ -39,7 +39,8 @@ internal static class RealHostVpnFixture
         string connection,
         IVpnSelfTestProbe probe,
         IPluginHost? plugins = null,
-        string endpoint = GenericEndpoint)
+        string endpoint = GenericEndpoint,
+        TimeProvider? clock = null)
     {
         var log = new ListLoggerProvider();
         var factory = new LocalServiceWebApplicationFactory().WithWebHostBuilder(builder =>
@@ -54,6 +55,11 @@ internal static class RealHostVpnFixture
                 {
                     services.RemoveAll<IPluginHost>();
                     services.AddSingleton(plugins);
+                }
+
+                if (clock is not null)
+                {
+                    services.AddSingleton(clock);
                 }
 
                 var readiness = new BrowserReadiness();

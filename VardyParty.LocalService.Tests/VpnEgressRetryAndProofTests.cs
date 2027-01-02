@@ -13,7 +13,7 @@ namespace VardyParty.LocalService.Tests;
 
 /// <summary>
 /// local-service #116: one unanswered lookup must not refuse play. The check is retried inside one time limit, a proof belongs to
-/// one exit, and /play and the self-test answer alike. An earlier pass is NOT held beyond the proof's ordinary lifetime.
+/// one exit, and /play and the self-test answer alike.
 /// </summary>
 public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
 {
@@ -290,7 +290,7 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task AnUnansweredSelfTest_LeavesThePass_AndAnswersAsPlayDoes()
+    public async Task AnUnansweredSelfTest_LeavesThePass_AndReportsItHeld_WhilePlayStillUsesIt()
     {
         // Arrange
         var clock = new ManualClock();
@@ -305,14 +305,80 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
         var play = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
 
         // Assert
-        Assert.True(selfTest.Check.Verified);
-        Assert.Equal(TimeSpan.FromMinutes(2), selfTest.EarlierPassAge);
+        Assert.True(selfTest.Verified);
+        Assert.Equal(TimeSpan.FromMinutes(2), selfTest.HeldAge);
         Assert.True(play.Verified);
-        Assert.Equal(VpnEgressVerdict.Verified, guard.State(null)!.Verdict);
+        Assert.Equal(VpnEgressVerdict.Held, guard.State(null)!.Verdict);
+    }
+
+    // Unit: which codes are held
+
+    [Theory]
+    [InlineData("unanswered", VpnEgressProbeMode.Generic, true)]
+    [InlineData("provider-unanswered", VpnEgressProbeMode.ProviderExitAssert, true)]
+    [InlineData("generic-unanswered", VpnEgressProbeMode.ProviderExitAssert, false)]
+    [InlineData("baseline", VpnEgressProbeMode.Generic, false)]
+    [InlineData("other-address", VpnEgressProbeMode.ProviderExitAssert, false)]
+    [InlineData("not-public", VpnEgressProbeMode.Generic, false)]
+    [InlineData("host-address", VpnEgressProbeMode.Generic, false)]
+    [InlineData("host-network", VpnEgressProbeMode.Generic, false)]
+    [InlineData("not-a-provider-exit", VpnEgressProbeMode.ProviderExitAssert, false)]
+    public async Task AfterTheProofsLifetime_OnlyAnUnansweredLookupIsHeld(string failure, VpnEgressProbeMode mode, bool held)
+    {
+        // Arrange
+        var clock = new ManualClock();
+        var probe = new HoldProbe();
+        var guard = Guard(probe, clock);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", mode, CancellationToken.None);
+        probe.Failure = failure;
+        if (failure == "baseline")
+        {
+            // The host's address cannot be read again: it is reused for a while (renewing the proof), and then too old.
+            clock.Now += VpnEgressGuard.DirectMaxAge - TimeSpan.FromMinutes(1);
+            await guard.VerifyAsync("conn-1", Proxy, "TV", mode, CancellationToken.None);
+        }
+
+        clock.Now += VpnEgressGuard.VerifiedTtl;
+
+        // Act
+        var check = await guard.VerifyAsync("conn-1", Proxy, "TV", mode, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(held, check.Verified);
+        Assert.Equal(held, VpnEgressGuard.VerdictOf(check) == VpnEgressVerdict.Held);
+    }
+
+    // Business rules: expiry
+
+    [Theory]
+    [InlineData(15 * 60, true)]
+    [InlineData((15 * 60) + 1, false)]
+    public async Task APassIsHeldForFifteenMinutes_FromTheLastRealPass(int secondsLater, bool allowed)
+    {
+        // Arrange — a held answer on the way does not renew the pass.
+        var clock = new ManualClock();
+        var probe = new ScriptedProbe();
+        var guard = Guard(probe, clock);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        probe.ExitDown = true;
+        clock.Now += TimeSpan.FromMinutes(10);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        clock.Now = DateTimeOffset.UnixEpoch + TimeSpan.FromSeconds(secondsLater);
+
+        // Act
+        var selfTest = await guard.SelfTestAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        var play = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(allowed, selfTest.Verified);
+        Assert.Equal(allowed, play.Verified);
+        var state = guard.State(null)!;
+        Assert.Equal(allowed ? VpnEgressVerdict.Held : VpnEgressVerdict.NotChecked, state.Verdict);
+        Assert.Equal(DateTimeOffset.UnixEpoch, state.ProvenAtUtc);
     }
 
     [Fact]
-    public async Task APassIsNotHeld_BeyondTheLifetimeOfAProof()
+    public async Task AHeldStatus_IsNotReportedAfterTheLimit_WithoutANewCheck()
     {
         // Arrange
         var clock = new ManualClock();
@@ -320,20 +386,54 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
         var guard = Guard(probe, clock);
         await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
         probe.ExitDown = true;
-        clock.Now += VpnEgressGuard.VerifiedTtl;
+        clock.Now += TimeSpan.FromMinutes(10);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
 
         // Act
-        var selfTest = await guard.SelfTestAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
-        var play = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        clock.Now += TimeSpan.FromMinutes(10);
+        var state = guard.State(null)!;
 
         // Assert
-        Assert.False(selfTest.Check.Verified);
-        Assert.False(play.Verified);
-        var state = guard.State(null)!;
         Assert.Equal(VpnEgressVerdict.NotChecked, state.Verdict);
-        Assert.Equal(DateTimeOffset.UnixEpoch, state.ProvenAtUtc);
+        Assert.False(state.Check.Verified);
     }
 
+    // Business rule: exit change
+
+    [Theory]
+    [InlineData("server-key")]
+    [InlineData("endpoint")]
+    [InlineData("claim")]
+    [InlineData("owner-tunnel")]
+    [InlineData("tunnel")]
+    public async Task APassIsNeverHeldForAChangedExit(string changed)
+    {
+        // Arrange
+        var clock = new ManualClock();
+        var identity = new VpnExitIdentity("key", "192.0.2.10:51820", 1, 10, 20);
+        var now = identity;
+        var probe = new ScriptedProbe();
+        var guard = Guard(probe, clock);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None, () => now);
+        probe.ExitDown = true;
+        clock.Now += TimeSpan.FromMinutes(6);
+        now = changed switch
+        {
+            "server-key" => identity with { ServerKey = "other" },
+            "endpoint" => identity with { Endpoint = "192.0.2.11:51820" },
+            "claim" => identity with { Claim = 2 },
+            "owner-tunnel" => identity with { OwnerTunnel = 11 },
+            _ => identity with { Tunnel = 21 },
+        };
+
+        // Act
+        var check = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None, () => now);
+
+        // Assert
+        Assert.False(check.Verified);
+    }
+
+    // Business rule: refusal
     [Fact]
     public async Task ARefusal_DropsEveryConnectionsPass_AndIsNeverHeldOver()
     {
@@ -423,14 +523,96 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, testUp.Status);
         Assert.Equal(HttpStatusCode.OK, testUnanswered.Status);
         Assert.Contains("got no usable answer", testUnanswered.Body);
+        Assert.Equal(0, JsonDocument.Parse(testUnanswered.Body).RootElement.GetProperty("held").GetProperty("ageSeconds").GetInt32() / 60);
+        Assert.Equal(JsonValueKind.Null, JsonDocument.Parse(testUp.Body).RootElement.GetProperty("held").ValueKind);
         Assert.Equal(HttpStatusCode.InternalServerError, playUnanswered.Status);
-        Assert.Equal("verified", Egress(statusUnanswered.Body).GetProperty("verdict").GetString());
+        Assert.Equal("held", Egress(statusUnanswered.Body).GetProperty("verdict").GetString());
         Assert.NotEqual(JsonValueKind.Null, Egress(statusUnanswered.Body).GetProperty("provenAtUtc").ValueKind);
         Assert.Equal(HttpStatusCode.BadGateway, testRefused.Status);
         Assert.Contains(VpnEgressGuard.SameAddressReason, testRefused.Body);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, playAfterRefusal.Status);
         Assert.Equal("not-checked", Egress(statusAfter.Body).GetProperty("verdict").GetString());
         Assert.Equal(JsonValueKind.Null, Egress(statusAfter.Body).GetProperty("provenAtUtc").ValueKind);
+    }
+
+    [Fact]
+    public async Task ThroughTheHost_AHeldPassExpires_EndsWithTheExit_AndNeverFollowsARefusal()
+    {
+        // Arrange
+        var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
+        var exit = "up";
+        var (app, url) = await StartAsync(map =>
+        {
+            map.MapGet("/host", () => Results.Content(HostBody, "application/json"));
+            map.MapGet("/exit", () => exit switch
+            {
+                "down" => Results.StatusCode(503),
+                "host" => Results.Content(HostBody, "application/json"),
+                _ => Results.Content(ExitBody, "application/json"),
+            });
+        });
+        await using var _ = app;
+        var connection = "held-" + Guid.NewGuid().ToString("N");
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(
+            connection, new SplitProbe(ProbeFor(url + "/host"), ProbeFor(url + "/exit"), new Uri(_tunnel.ProxyUrl)), clock: clock);
+        await using var host = factory;
+        using var tunnel = socket;
+        var session = (VpnSession)factory.Services.GetService(typeof(VpnSession))!;
+        var token = session.Status(includeToken: true).TunnelToken!;
+
+        async Task<(HttpStatusCode Status, string Body)> SendAsync(HttpMethod method, string path, object? body = null)
+        {
+            using var content = body is null ? null : System.Net.Http.Json.JsonContent.Create(body);
+            using var request = RealHostVpnFixture.Request(method, path, connection, content);
+            request.Headers.TryAddWithoutValidation(VpnSession.TunnelTokenHeader, token);
+            using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+            return (response.StatusCode, await response.Content.ReadAsStringAsync());
+        }
+
+        const string Play = "/play/https%3A%2F%2Fexample.test%2Fpage";
+
+        // Act — expiry
+        var passed = await SendAsync(HttpMethod.Post, "/vpn/self-test");
+        exit = "down";
+        clock.Now += TimeSpan.FromMinutes(6);
+        var playHeld = await SendAsync(HttpMethod.Get, Play);
+        var testHeld = await SendAsync(HttpMethod.Post, "/vpn/self-test");
+        var statusHeld = await SendAsync(HttpMethod.Get, "/vpn");
+        clock.Now += TimeSpan.FromMinutes(10);
+        var playExpired = await SendAsync(HttpMethod.Get, Play);
+        var testExpired = await SendAsync(HttpMethod.Post, "/vpn/self-test");
+
+        // Act — exit change: a new claim on the same profile
+        exit = "up";
+        await SendAsync(HttpMethod.Post, "/vpn/self-test");
+        var rotated = await SendAsync(HttpMethod.Post, "/vpn/enable", new { listenHost = "192.168.55.21", listenPort = 48733 });
+        await SendAsync(HttpMethod.Post, "/vpn/ready", new { ready = true });
+        exit = "down";
+        clock.Now += TimeSpan.FromMinutes(6);
+        var playChanged = await SendAsync(HttpMethod.Get, Play);
+
+        // Act — refusal
+        exit = "up";
+        await SendAsync(HttpMethod.Post, "/vpn/self-test");
+        exit = "host";
+        clock.Now += TimeSpan.FromMinutes(6);
+        var playRefused = await SendAsync(HttpMethod.Get, Play);
+        exit = "down";
+        var playAfterRefusal = await SendAsync(HttpMethod.Get, Play);
+
+        // Assert — a play that passes the egress check ends at the missing plugin (500); a refused one is a 503.
+        Assert.Equal(HttpStatusCode.OK, passed.Status);
+        Assert.Equal(HttpStatusCode.InternalServerError, playHeld.Status);
+        Assert.Equal(HttpStatusCode.OK, testHeld.Status);
+        Assert.Equal(360, JsonDocument.Parse(testHeld.Body).RootElement.GetProperty("held").GetProperty("ageSeconds").GetInt32());
+        Assert.Equal("held", Egress(statusHeld.Body).GetProperty("verdict").GetString());
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, playExpired.Status);
+        Assert.Equal(HttpStatusCode.BadGateway, testExpired.Status);
+        Assert.Equal(HttpStatusCode.OK, rotated.Status);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, playChanged.Status);
+        Assert.Contains(VpnEgressGuard.UnverifiedReason, playChanged.Body);
+        Assert.Contains(VpnEgressGuard.SameAddressReason, playRefused.Body);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, playAfterRefusal.Status);
     }
 
     [Fact]
@@ -512,6 +694,37 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
             return ExitDown
                 ? NoAnswer("no answer")
                 : new VpnSelfTestProbeResult(true, true, Exit, null, null, "Exitland", null, Asn: "AS64501", CountryIso: "XL");
+        }
+    }
+
+    /// <summary>Passes until <see cref="Failure"/> names what goes wrong.</summary>
+    private sealed class HoldProbe : IVpnSelfTestProbe
+    {
+        public string? Failure { get; set; }
+
+        public Task<VpnSelfTestProbeResult> ProbeAsync(Uri? proxyUrl, VpnEgressProbeMode mode, CancellationToken cancellationToken)
+        {
+            if (proxyUrl is null)
+            {
+                return Task.FromResult(Failure == "baseline"
+                    ? NoAnswer("no answer")
+                    : new VpnSelfTestProbeResult(true, false, HostIp, null, null, "Hostland", null, Asn: "AS64500", CountryIso: "HL"));
+            }
+
+            var pass = new VpnSelfTestProbeResult(true, true, ExitIp, null, null, "Exitland", null, Asn: "AS64501", CountryIso: "XL");
+            var provider = mode == VpnEgressProbeMode.ProviderExitAssert;
+            return Task.FromResult(Failure switch
+            {
+                "unanswered" => NoAnswer("no answer"),
+                "provider-unanswered" => provider ? NoAnswer("no answer") : pass,
+                "generic-unanswered" => provider ? pass : NoAnswer("no answer"),
+                "other-address" => provider ? NoAnswer("no answer") : pass with { Ip = "203.0.113.77" },
+                "not-public" => pass with { Ip = "10.0.0.9" },
+                "host-address" => pass with { Ip = HostIp },
+                "host-network" => pass with { Asn = "AS64500", CountryIso = "HL" },
+                "not-a-provider-exit" => provider ? pass with { Ok = false } : pass,
+                _ => pass,
+            });
         }
     }
 
