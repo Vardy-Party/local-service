@@ -24,6 +24,10 @@ public sealed class VpnTunnelHub(ILogger<VpnTunnelHub>? logger = null)
     public bool? CarrierConnected(string? connectionId) =>
         connectionId is null ? null : IsConnected(connectionId);
 
+    /// <summary>Which socket <paramref name="connectionId"/> is carried on now: a new one after every reconnect. Null when not connected.</summary>
+    public long? TunnelId(string connectionId) =>
+        _clients.TryGetValue(connectionId, out var tunnel) && tunnel.Connected ? tunnel.Serial : null;
+
     public bool HasOpenTunnel() => _clients.Values.Any(tunnel => tunnel.Connected);
 
     /// <summary>
@@ -118,6 +122,9 @@ internal sealed class VpnClientTunnel
     private WebSocket? _socket;
     private int _nextId;
     private int _live = 1;
+    private static long _serials;
+
+    public long Serial { get; } = Interlocked.Increment(ref _serials);
 
     /// <summary>
     /// True once this tunnel is the map entry. A socket is optional until <see cref="Bind"/>.

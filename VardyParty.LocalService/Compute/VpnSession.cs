@@ -35,6 +35,16 @@ public enum VpnExitState
 }
 
 /// <summary>
+/// Which exit a check went through: the profile's server key and endpoint, the claim on it, the exit owner's tunnel socket and the
+/// asking connection's. A proof belongs to one of these and is dropped when any part changes (local-service #116).
+/// </summary>
+public sealed record VpnExitIdentity(string ServerKey, string Endpoint, long Claim, long? OwnerTunnel, long? Tunnel)
+{
+    /// <summary>The exit alone, whichever connection asks.</summary>
+    public VpnExitIdentity Exit => this with { Tunnel = null };
+}
+
+/// <summary>
 /// The VPN state clients poll. <see cref="ReleaseReason"/> and <see cref="ReleasedAtUtc"/>
 /// are additive and defaulted (old clients ignore them): they are set only while the
 /// claim was last ended by LocalService itself (see <see cref="VpnReleaseReasons"/>),
@@ -117,6 +127,7 @@ public sealed class VpnSession(
     private readonly object _gate = new();
     private bool _exitReady;
     private string? _ownerConnectionId;
+    private long _claim; // a new number wherever a claim begins or ends
 
     // Per-claim state; reset by EndClaimUnlocked wherever a claim begins or ends.
     private bool _claimOwnerSeen;
@@ -258,6 +269,36 @@ public sealed class VpnSession(
                 _releasedAtUtc,
                 enabled && stored!.OwnerKeepsKey,
                 enabled ? stored!.ExitCertSha256 : null);
+        }
+    }
+
+    /// <summary>
+    /// The live exit as <paramref name="connectionId"/> reaches it, or (with null) the exit alone. Null when there is no live exit,
+    /// or the named connection holds no tunnel socket.
+    /// </summary>
+    public VpnExitIdentity? ExitIdentity(string? connectionId)
+    {
+        lock (_gate)
+        {
+            var profile = store.Read().Profile;
+            if (!IsLiveExitUnlocked(profile)
+                || !WireGuardProfileParser.TryParse(profile!.Conf, out var parsed, out _)
+                || parsed is null)
+            {
+                return null;
+            }
+
+            long? tunnel = null;
+            if (connectionId is not null)
+            {
+                tunnel = hub.TunnelId(connectionId);
+                if (tunnel is null)
+                {
+                    return null;
+                }
+            }
+
+            return new VpnExitIdentity(parsed.ServerKey, parsed.ServerLabel, _claim, hub.TunnelId(_ownerConnectionId!), tunnel);
         }
     }
 
@@ -816,6 +857,7 @@ public sealed class VpnSession(
     private void EndClaimUnlocked()
     {
         ClearOwnerUnlocked();
+        _claim++;
         _claimOwnerSeen = false;
         _ownerGoneSinceTimestamp = null;
         _loggedUnseenHold = false;

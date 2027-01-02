@@ -1080,7 +1080,8 @@ app.MapGet("/vpn/profile", (VpnSession session, ILogger<Program> requestLogger) 
 app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub vpnHub, HttpContext httpContext) =>
 {
     var status = session.Status(includeToken: false);
-    var egress = egressGuard.Last;
+    var egressState = egressGuard.State(session.ExitIdentity(null));
+    var egress = egressState?.Check;
     var exitStage = session.ExitStage;
     return Results.Ok(new
     {
@@ -1131,7 +1132,15 @@ app.MapGet("/vpn", (VpnSession session, VpnEgressGuard egressGuard, VpnTunnelHub
             exitDevice = egress.ExitDevice,
             error = egress.Error,
             reason = egress.Reason,
-            checkedAtUtc = egress.CheckedAtUtc
+            checkedAtUtc = egress.CheckedAtUtc,
+            // Additive: "verified", "not-checked" or "refused", and when the current exit last passed.
+            verdict = egressState!.Verdict switch
+            {
+                VpnEgressVerdict.Verified => "verified",
+                VpnEgressVerdict.Refused => "refused",
+                _ => "not-checked"
+            },
+            provenAtUtc = egressState.ProvenAtUtc
         }
     });
 }).RequireAuthorization(StreamViewerAuthorization.PolicyName);
@@ -1432,7 +1441,8 @@ static async Task<VpnEgressCheck> VerifyVpnEgressAsync(
     var guard = httpContext.RequestServices.GetRequiredService<VpnEgressGuard>();
     VpnSelfTest.TryValidateStoredConf(session, out _, out _, out var mode);
     var exitDevice = session.Status(includeToken: false).ExitDevice;
-    return await guard.VerifyAsync(connectionId, proxy.ProxyUrl, exitDevice, mode, ct).ConfigureAwait(false);
+    return await guard.VerifyAsync(connectionId, proxy.ProxyUrl, exitDevice, mode, ct, () => session.ExitIdentity(connectionId))
+        .ConfigureAwait(false);
 }
 
 static IResult VpnRefused(ILogger logger, string route, string correlationId, string remoteIp, string? reason)
