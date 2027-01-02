@@ -197,6 +197,8 @@ Applies to `POST /v2` and `GET /play`. The Client states what it wants with `X-V
 | `egress-same-network` | The exit is in this host's own country and network. |
 | `egress-not-a-provider-exit` | The provider says the address is not one of its VPN exits. |
 
+**Check sites.** The echo is read from `ifconfig.co`, and from `ipinfo.io` when the first gives no usable answer (Vardy-Party/Client#589). The two share the time one check had, and every comparison above is the same whichever answered. Play is refused as `egress-unverified` only when neither answers through the VPN. `Vpn:SelfTestProbeUrl` replaces the built-in sites; `Vpn:SelfTestFallbackProbeUrl` adds a fallback to it.
+
 `POST /vpn/self-test` reports the same verdict on its `egress.probe` hop: every hop is `{"id", "ok", "detail", "reason"}`, where `reason` is the code above on a refused egress hop and `null` otherwise. On that hop `detail` has the form `reason: text` (the five older codes always started that way; the three newest are prefixed the same way, with the unchanged text after the prefix). Unknown future codes should degrade to the generic text.
 
 **Why the exit could not open a host.** On the VPN tunnel (`/vpn/tunnel`) the exit answers `{"t":"open-failed","id":n}` when it cannot connect. It may add `"reason"`: `dns` (lookup failed), `refused`, `timeout` or `no-route`. The service puts the reason on the `[VpnProxy] open ... failed through the exit` log line. A frame with no reason (an older Client) is logged as before, and any other value is logged as `reason not recognised` without being repeated.

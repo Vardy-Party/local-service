@@ -320,6 +320,12 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     public static readonly Uri GenericProbeUri = new("https://ifconfig.co/json");
 
     /// <summary>
+    /// Asked when <see cref="GenericProbeUri"/> gives no usable answer, so that one check site which is down does not refuse play
+    /// (Vardy-Party/Client#589). Every verdict is the same whichever of the two answered.
+    /// </summary>
+    public static readonly Uri FallbackProbeUri = new("https://ipinfo.io/json");
+
+    /// <summary>
     /// Provider exit assert (only when the profile Endpoint is a Mullvad relay).
     /// Not mentioned in user-facing status text.
     /// </summary>
@@ -336,6 +342,7 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
 
     internal static readonly TimeSpan FamilyProbeConnectTimeout = TimeSpan.FromSeconds(4);
     internal static readonly TimeSpan FamilyProbeTimeout = TimeSpan.FromSeconds(8);
+    internal static readonly TimeSpan ProxiedProbeTimeout = TimeSpan.FromSeconds(20);
 
     /// <summary>One direct connection that dials only addresses of <paramref name="family"/> (TLS and the Host header stay those of the echo host).</summary>
     private static SocketsHttpHandler FamilyHandler(System.Net.Sockets.AddressFamily family) => new()
@@ -365,13 +372,43 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
         }
     };
 
+    /// <summary>
+    /// Asks the check sites in turn until one answers. The sites share the time one site used to have, so a check takes no longer
+    /// than before. When none answers, the first site's failure is returned; it says the host has no address in a family only
+    /// when every site said so, so that a site which is merely down, or has no address in that family, proves nothing.
+    /// </summary>
     private async Task<VpnSelfTestProbeResult> ProbeCoreAsync(
         Uri? proxyUrl,
         VpnEgressProbeMode mode,
         System.Net.Sockets.AddressFamily? family,
         CancellationToken cancellationToken)
     {
-        var probeUri = ResolveProbeUri(mode);
+        var sites = ResolveProbeUris(mode);
+        var timeout = (family is null ? ProxiedProbeTimeout : FamilyProbeTimeout) / sites.Count;
+        var first = await ProbeSiteAsync(sites[0], proxyUrl, mode, family, timeout, cancellationToken).ConfigureAwait(false);
+        var noAddress = first.NoAddressInFamily;
+        for (var index = 1; !first.Ok && index < sites.Count; index++)
+        {
+            var next = await ProbeSiteAsync(sites[index], proxyUrl, mode, family, timeout, cancellationToken).ConfigureAwait(false);
+            if (next.Ok)
+            {
+                return next;
+            }
+
+            noAddress &= next.NoAddressInFamily;
+        }
+
+        return first.Ok ? first : first with { NoAddressInFamily = noAddress };
+    }
+
+    private static async Task<VpnSelfTestProbeResult> ProbeSiteAsync(
+        Uri probeUri,
+        Uri? proxyUrl,
+        VpnEgressProbeMode mode,
+        System.Net.Sockets.AddressFamily? family,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
         using HttpMessageHandler handler = family is { } forced
             ? FamilyHandler(forced)
             : new HttpClientHandler
@@ -379,10 +416,7 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 UseProxy = proxyUrl is not null,
                 Proxy = proxyUrl is null ? null : new WebProxy(proxyUrl)
             };
-        using var client = new HttpClient(handler)
-        {
-            Timeout = family is null ? TimeSpan.FromSeconds(20) : FamilyProbeTimeout
-        };
+        using var client = new HttpClient(handler) { Timeout = timeout };
 
         string body;
         try
@@ -490,6 +524,9 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 }
             }
 
+            var org = root.TryGetProperty("org", out var orgText) && orgText.ValueKind == JsonValueKind.String
+                ? orgText.GetString()
+                : null;
             var asn = root.TryGetProperty("asn", out var asnEl) && asnEl.ValueKind == JsonValueKind.String
                 ? asnEl.GetString()
                 : null;
@@ -502,6 +539,18 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
             var isoCode = root.TryGetProperty("country_iso", out var isoEl) && isoEl.ValueKind == JsonValueKind.String
                 ? isoEl.GetString()
                 : null;
+            // The fallback site writes the network as one "AS64500 Name" field and the country as its two-letter code.
+            if (string.IsNullOrWhiteSpace(asn) && AsnAndName.Match(org ?? string.Empty) is { Success: true } network)
+            {
+                asn = network.Groups["asn"].Value;
+                asnOrg ??= network.Groups["name"].Value;
+            }
+
+            if (isoCode is null && country is { Length: 2 })
+            {
+                isoCode = country;
+            }
+
             string asnSource = string.IsNullOrWhiteSpace(asn) ? "none" : "echo";
 
             return new VpnSelfTestProbeResult(
@@ -563,18 +612,30 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
         _ => " directly over IPv4",
     };
 
-    private Uri ResolveProbeUri(VpnEgressProbeMode mode)
+    private static readonly System.Text.RegularExpressions.Regex AsnAndName = new(
+        @"^(?<asn>AS\d+)\s+(?<name>.+)$",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// The sites to ask, in order. A configured <c>Vpn:SelfTestProbeUrl</c> replaces the built-in ones, with
+    /// <c>Vpn:SelfTestFallbackProbeUrl</c> as its fallback if that is configured too. The provider exit assert has only the
+    /// provider to ask.
+    /// </summary>
+    private IReadOnlyList<Uri> ResolveProbeUris(VpnEgressProbeMode mode)
     {
-        var configured = configuration["Vpn:SelfTestProbeUrl"];
-        if (!string.IsNullOrWhiteSpace(configured)
-            && Uri.TryCreate(configured, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        if (Configured("Vpn:SelfTestProbeUrl") is { } configured)
         {
-            return uri;
+            return Configured("Vpn:SelfTestFallbackProbeUrl") is { } fallback ? [configured, fallback] : [configured];
         }
 
         return mode == VpnEgressProbeMode.ProviderExitAssert
-            ? ProviderExitAssertUri
-            : GenericProbeUri;
+            ? [ProviderExitAssertUri]
+            : [GenericProbeUri, FallbackProbeUri];
     }
+
+    private Uri? Configured(string key) =>
+        Uri.TryCreate(configuration[key], UriKind.Absolute, out var uri)
+        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            ? uri
+            : null;
 }
