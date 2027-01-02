@@ -101,6 +101,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     private VpnSelfTestProbeResult? _directOtherFamily;
     private DateTimeOffset _directOtherAtUtc;
     private bool _directOtherDefinitive;
+    private DateTimeOffset _directOtherFoundAtUtc; // when _directOtherFamily was last actually read
 
     /// <summary>The latest check (any connection), for status and diagnose views.</summary>
     public VpnEgressCheck? Last { get; private set; }
@@ -212,7 +213,8 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             direct.ReadAtUtc,
             direct.Stale,
             providerRequired: mode == VpnEgressProbeMode.ProviderExitAssert,
-            directOtherFamily: direct.OtherFamily);
+            directOtherFamily: direct.OtherFamily,
+            otherFamilyUnread: direct.OtherFamilyUnread);
     }
 
     /// <summary>Forget a connection's proof (its tunnel went away or changed exit).</summary>
@@ -241,7 +243,8 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         DateTimeOffset? directReadAtUtc = null,
         bool directStale = false,
         bool providerRequired = false,
-        VpnSelfTestProbeResult? directOtherFamily = null)
+        VpnSelfTestProbeResult? directOtherFamily = null,
+        bool otherFamilyUnread = false)
     {
         var ip = generic.Ok ? generic.Ip : provider?.Ok == true ? provider.Ip : null;
         VpnEgressCheck Result(bool ok, string? error, string? reason = null) => new(
@@ -307,6 +310,13 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return Result(false, "egress IP through the VPN equals this host's direct IP " + other.Ip, SameAddressReason);
         }
 
+        if (otherFamilyUnread && direct.FromFallbackSite && (OtherFamily(direct.Ip, ip) || (provider?.Ok == true && OtherFamily(direct.Ip, provider.Ip))))
+        {
+            // The host's address came from a fallback check site, which may serve one IP family only, and the host's address in the
+            // exit's family is unknown. The first site not answering must not drop that comparison (#112).
+            return Result(false, BaselineUnavailableReason + ": this host's direct egress in the VPN exit's IP family is unknown, so the VPN egress cannot be compared with it", BaselineUnavailableReason);
+        }
+
         if (!generic.Ok)
         {
             // Provider-only path: the generic echo did not run, so the country and network of the
@@ -314,9 +324,11 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return Result(false, NetworkUnknownReason + ": the generic IP echo through the VPN did not run (provider-only path), so the host network comparison could not run", NetworkUnknownReason);
         }
 
+        // When the two answers came from different check sites, their countries come from two location databases that may
+        // disagree about one address, so the network alone decides (#112).
         if (!string.IsNullOrWhiteSpace(direct.Asn)
             && string.Equals(direct.Asn, generic.Asn, StringComparison.OrdinalIgnoreCase)
-            && SameCountry(direct, generic))
+            && (direct.FromFallbackSite != generic.FromFallbackSite || SameCountry(direct, generic)))
         {
             return Result(false, "egress through the VPN is in this host's own country and network (" + direct.Country + ", " + direct.Asn + ")", SameNetworkReason);
         }
@@ -344,6 +356,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
         return Result(true, null);
     }
+
+    private static bool OtherFamily(string? a, string? b) =>
+        TryNormalize(a, out var x) && TryNormalize(b, out var y) && x.AddressFamily != y.AddressFamily;
 
     /// <summary>The same address, however it is written (IPv6 spellings, IPv4-mapped IPv6, scope ids). Text that is not an address is never "the same" as anything.</summary>
     internal static bool SameIp(string? a, string? b) =>
@@ -414,7 +429,15 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     }
 
     /// <summary>The host's direct egress used for a check, with when it was read and whether it is a reused value.</summary>
-    private sealed record DirectBaseline(VpnSelfTestProbeResult? Result, DateTimeOffset? ReadAtUtc, bool Stale, VpnSelfTestProbeResult? OtherFamily = null);
+    private sealed record DirectBaseline(
+        VpnSelfTestProbeResult? Result,
+        DateTimeOffset? ReadAtUtc,
+        bool Stale,
+        VpnSelfTestProbeResult? OtherFamily = null,
+        bool OtherFamilyUnread = false);
+
+    /// <summary>The other family was neither read nor definitively absent.</summary>
+    private bool OtherFamilyUnread => _directOtherFamily is null && !_directOtherDefinitive;
 
     /// <summary>
     /// The host's real address in the IP family the first echo did NOT answer in, or null when the host has none there (or it could not
@@ -436,7 +459,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return (result, false);
         }
 
-        return (null, !result.Ok && result.NoAddressInFamily);
+        // A baseline from a fallback site means the first site did not answer this host, so "no address in this family" may only be
+        // what is left of the list (a site with no address in the family): it proves nothing about the host (#112).
+        return (null, !direct.FromFallbackSite && !result.Ok && result.NoAddressInFamily);
     }
 
     /// <summary>
@@ -458,6 +483,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         _directOtherFamily = found.Address;
         _directOtherDefinitive = found.Definitive;
         _directOtherAtUtc = now;
+        _directOtherFoundAtUtc = now;
     }
 
     private async Task ApplyLateOtherFamilyAsync(Task<(VpnSelfTestProbeResult? Address, bool Definitive)> read, VpnSelfTestProbeResult direct)
@@ -475,6 +501,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
                 _directOtherFamily = found.Address;
                 _directOtherDefinitive = found.Definitive;
+                _directOtherFoundAtUtc = _directOtherAtUtc;
                 if (found.Address is not null)
                 {
                     // Proofs given meanwhile compared one family only: every connection is checked again, against both.
@@ -494,6 +521,11 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
     private async Task<DirectBaseline> DirectAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
+        if (_directOtherFamily is not null && now - _directOtherFoundAtUtc >= DirectMaxAge)
+        {
+            _directOtherFamily = null; // kept over failed reads for as long as a baseline may be reused, no longer
+        }
+
         if (_direct is { Ok: true } && now - _directAtUtc < DirectTtl)
         {
             if (_directOtherFamily is null && !_directOtherDefinitive && now - _directOtherAtUtc >= OtherFamilyRetryTtl && LateOtherFamilyRead.IsCompleted)
@@ -503,7 +535,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
                 await RetryOtherFamilyAsync(_direct, now, cancellationToken).ConfigureAwait(false);
             }
 
-            return new DirectBaseline(_direct, _directAtUtc, Stale: false, _directOtherFamily);
+            return new DirectBaseline(_direct, _directAtUtc, Stale: false, _directOtherFamily, OtherFamilyUnread);
         }
 
         var direct = await probe.ProbeAsync(null, VpnEgressProbeMode.Generic, cancellationToken).ConfigureAwait(false);
@@ -512,9 +544,15 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             // The other family is read BEFORE anything is cached: if that read is cancelled or throws, no fresh baseline is left behind
             // next to an old (or missing) other-family address, which would let an exit on the host's real other-family address pass.
             var otherFamily = await OtherFamilyAsync(direct, cancellationToken).ConfigureAwait(false);
+            // A read that got nothing and proves nothing does not discard the address already known in that family.
+            if (otherFamily.Address is not null || otherFamily.Definitive || !OtherFamily(_directOtherFamily?.Ip, direct.Ip))
+            {
+                _directOtherFamily = otherFamily.Address;
+                _directOtherFoundAtUtc = now;
+            }
+
             _direct = direct;
             _directAtUtc = now;
-            _directOtherFamily = otherFamily.Address;
             _directOtherDefinitive = otherFamily.Definitive;
             _directOtherAtUtc = now;
             logger.LogInformation(
@@ -523,12 +561,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
                 direct.Country ?? "?",
                 direct.Asn ?? "?",
                 direct.AsnOrg ?? "?");
-            return new DirectBaseline(direct, now, Stale: false, _directOtherFamily);
+            return new DirectBaseline(direct, now, Stale: false, _directOtherFamily, OtherFamilyUnread);
         }
 
         logger.LogWarning("Host direct egress could not be read ({Error}); VPN leak check reuses the last known value for up to {Minutes} minutes", direct.Error, (int)DirectMaxAge.TotalMinutes);
         return _direct is { Ok: true } && now - _directAtUtc < DirectMaxAge
-            ? new DirectBaseline(_direct, _directAtUtc, Stale: true, _directOtherFamily)
+            ? new DirectBaseline(_direct, _directAtUtc, Stale: true, _directOtherFamily, OtherFamilyUnread)
             : new DirectBaseline(null, null, Stale: false);
     }
 }
