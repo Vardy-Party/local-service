@@ -22,7 +22,8 @@ public sealed record VpnEgressCheck(
     string? Reason = null,
     string? City = null,
     string? Region = null,
-    TimeSpan? HeldAge = null);
+    TimeSpan? HeldAge = null,
+    string? HeldFor = null);
 
 /// <summary>
 /// What a check says about the exit. <see cref="Refused"/> takes an answer that shows the exit is wrong; everything else that did
@@ -70,6 +71,10 @@ public sealed record VpnEgressState(VpnEgressCheck Check, VpnEgressVerdict Verdi
 /// /play and the self-test record and read the same proofs (local-service #116).
 /// </para>
 /// <para>
+/// A proof's age is read from the wall clock and from the monotonic one: it is used only while both are inside the limit, so that
+/// setting the clock back does not lengthen it. A different address seen through the exit drops every proof of the old one.
+/// </para>
+/// <para>
 /// The one loosening (local-service #118): when a check ends <c>egress-unverified</c> or <c>egress-provider-unavailable</c>, a pass
 /// for this same exit that is no older than <see cref="HoldLimit"/> is held and play is allowed on it. An address that was seen
 /// must be the proven one. A refusal drops every proof, so nothing is held after one. A held pass does not renew its own age.
@@ -99,6 +104,13 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     /// <summary>How old a pass may be and still allow play while the check sites do not answer.</summary>
     public static readonly TimeSpan HoldLimit = TimeSpan.FromMinutes(15);
 
+    /// <summary>
+    /// The longest the host's own address may be read for while an earlier value can be reused, and while none can. The rest of
+    /// <see cref="CheckBudget"/> is the exit's: a slow host-side read never stops the exit being asked.
+    /// </summary>
+    internal static readonly TimeSpan DirectRefreshBudget = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DirectFirstBudget = TimeSpan.FromSeconds(10);
+
     /// <summary>The longest one check may take, all its lookups and their retries included. The Client waits 25 s for a self-test.</summary>
     public static readonly TimeSpan CheckBudget = TimeSpan.FromSeconds(20);
     public static readonly TimeSpan DirectTtl = TimeSpan.FromMinutes(30);
@@ -125,6 +137,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, Proof> _verified = new(StringComparer.Ordinal);
     private Proof? _proven; // the last pass, for status views
+    private Proof? _heldProof; // what a held Last rests on
     private VpnExitIdentity? _lastExit;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private VpnSelfTestProbeResult? _direct;
@@ -156,14 +169,18 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return null;
         }
 
-        if (check.HeldAge is not null && _time.GetUtcNow() - check.CheckedAtUtc > HoldLimit)
+        // "held" is reported only while /play would allow it: inside a proof's lifetime, or after it for the codes that are held.
+        if (check.HeldAge is not null
+            && !(_heldProof is { } held && AgeOf(held) is { } age && age <= HoldLimit
+                && (age < VerifiedTtl || IsHeldCode(check.HeldFor))))
         {
+            var reason = check.HeldFor ?? UnverifiedReason;
             check = check with
             {
                 Verified = false,
                 HeldAge = null,
-                Reason = UnverifiedReason,
-                Error = UnverifiedReason + ": the held pass is older than " + (int)HoldLimit.TotalMinutes + " minutes",
+                Reason = reason,
+                Error = reason + ": the earlier pass no longer allows play",
             };
         }
 
@@ -184,17 +201,17 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         CancellationToken cancellationToken,
         Func<VpnExitIdentity?>? exit = null)
     {
-        if (TryGetFreshProof(connectionId, exitDevice, _time.GetUtcNow(), exit, out var cached))
+        if (TryGetFreshProof(connectionId, exitDevice, exit, out var cached))
         {
-            return cached;
+            return cached.Check;
         }
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (TryGetFreshProof(connectionId, exitDevice, _time.GetUtcNow(), exit, out cached))
+            if (TryGetFreshProof(connectionId, exitDevice, exit, out cached))
             {
-                return cached;
+                return cached.Check;
             }
 
             return await CheckAndRecordAsync(connectionId, proxyUrl, exitDevice, mode, exit, cancellationToken).ConfigureAwait(false);
@@ -221,7 +238,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         try
         {
             var check = await CheckAndRecordAsync(connectionId, proxyUrl, exitDevice, mode, exit, cancellationToken).ConfigureAwait(false);
-            return !check.Verified && TryGetFreshProof(connectionId, exitDevice, _time.GetUtcNow(), exit, out var proof)
+            return !check.Verified && TryGetFreshProof(connectionId, exitDevice, exit, out var proof)
                 ? Hold(connectionId, proof, check)
                 : check;
         }
@@ -232,12 +249,14 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     }
 
     /// <summary>Reports the pass <paramref name="proof"/> as held in place of <paramref name="unanswered"/>. Called with the gate held.</summary>
-    private VpnEgressCheck Hold(string connectionId, VpnEgressCheck proof, VpnEgressCheck unanswered)
+    private VpnEgressCheck Hold(string connectionId, Proof standing, VpnEgressCheck unanswered)
     {
-        var age = _time.GetUtcNow() - proof.CheckedAtUtc;
-        var held = proof with { HeldAge = age };
+        var proof = standing.Check;
+        var age = AgeOf(standing) ?? TimeSpan.Zero;
+        var held = proof with { HeldAge = age, HeldFor = unanswered.Reason };
         Last = held;
-        _lastExit = _verified[connectionId].Exit?.Exit;
+        _heldProof = standing;
+        _lastExit = standing.Exit?.Exit;
         logger.LogWarning(
             "VPN EGRESS HELD for connection {Connection} via exit device {ExitDevice}: the check got no usable answer ({Error}). Play is allowed on the pass from {Age}s ago (limit {Limit} minutes)",
             connectionId,
@@ -257,11 +276,14 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         CancellationToken cancellationToken)
     {
         var before = exit?.Invoke();
+        var stamp = _time.GetTimestamp();
         var check = await CheckCoreAsync(proxyUrl, exitDevice, mode, _time.GetUtcNow(), cancellationToken).ConfigureAwait(false);
         var after = exit?.Invoke();
-        if (check.Verified && before != after)
+        // An exit that cannot be named is not an unchanged one.
+        var sameExit = exit is null || (before is not null && before == after);
+        if (check.Verified && !sameExit)
         {
-            const string changed = UnverifiedReason + ": the VPN exit changed while it was being checked";
+            const string changed = UnverifiedReason + ": the VPN exit changed, or was not live, while it was being checked";
             check = check with { Verified = false, Error = changed, Reason = UnverifiedReason };
         }
 
@@ -269,9 +291,23 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         _lastExit = after?.Exit;
         var directAge = check.DirectAgeSeconds is { } age ? age + "s" : "?";
         var directStale = check.DirectStale ? " STALE (reused after a failed re-read)" : string.Empty;
+        // There is one exit: an address seen through it that is not a proof's address makes that proof stale, whoever holds it.
+        if (check.Ip is not null)
+        {
+            foreach (var other in _verified.Where(p => !SameIp(p.Value.Check.Ip, check.Ip)).ToArray())
+            {
+                _verified.TryRemove(other);
+            }
+
+            if (_proven is not null && !SameIp(_proven.Check.Ip, check.Ip))
+            {
+                _proven = null;
+            }
+        }
+
         if (check.Verified)
         {
-            var proof = new Proof(check, after);
+            var proof = new Proof(check, after, stamp);
             _verified[connectionId] = proof;
             _proven = proof;
             logger.LogInformation(
@@ -298,16 +334,11 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             _verified.Clear();
             _proven = null;
         }
-        else if (check.Ip is not null && _verified.TryGetValue(connectionId, out var held) && !SameIp(held.Check.Ip, check.Ip))
-        {
-            // An answer, and not the proven address: the proof is not about what is seen now.
-            _verified.TryRemove(connectionId, out _);
-        }
 
         // Only an unanswered lookup is held over, and only for an exit that stayed the same while it was checked.
-        if (before == after
-            && check.Reason is UnverifiedReason or ProviderUnavailableReason
-            && TryGetProof(connectionId, exitDevice, HoldLimit, _time.GetUtcNow(), exit, out var standing))
+        if (sameExit
+            && IsHeldCode(check.Reason)
+            && TryGetProof(connectionId, exitDevice, HoldLimit, exit, out var standing))
         {
             return Hold(connectionId, standing, check);
         }
@@ -347,18 +378,26 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
     private async Task<VpnEgressCheck> CheckCoreAsync(string proxyUrl, string? exitDevice, VpnEgressProbeMode mode, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        using var budget = new CancellationTokenSource(CheckBudget, _time);
-        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
+        // The host's own address has a bounded share of the time, and the exit what is left: never less than its own share.
+        var started = _time.GetTimestamp();
+        var directBudget = _direct is { Ok: true } && now - _directAtUtc < DirectMaxAge ? DirectRefreshBudget : DirectFirstBudget;
         DirectBaseline direct;
-        try
+        using (var hostLimit = new CancellationTokenSource(directBudget, _time))
+        using (var hostToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLimit.Token))
         {
-            direct = await DirectAsync(now, bounded.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            direct = ReusableDirect(now);
+            try
+            {
+                direct = await DirectAsync(now, hostToken.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (hostLimit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                direct = ReusableDirect(now);
+            }
         }
 
+        var left = CheckBudget - _time.GetElapsedTime(started);
+        using var budget = new CancellationTokenSource(left > CheckBudget - directBudget ? left : CheckBudget - directBudget, _time);
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
         var proxy = new Uri(proxyUrl);
 
         async Task<VpnSelfTestProbeResult> ExitAsync(VpnEgressProbeMode asked)
@@ -395,12 +434,30 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     /// <summary>Forget a connection's proof (its tunnel went away or changed exit).</summary>
     public void Forget(string connectionId) => _verified.TryRemove(connectionId, out _);
 
+    private static bool IsHeldCode(string? reason) => reason is UnverifiedReason or ProviderUnavailableReason;
+
+    /// <summary>
+    /// How old a proof is: the longer of the wall clock's answer and the monotonic one's (which stops while a machine sleeps). Null
+    /// when the wall clock is before the check, which is no age to act on.
+    /// </summary>
+    private TimeSpan? AgeOf(Proof proof)
+    {
+        var wall = _time.GetUtcNow() - proof.Check.CheckedAtUtc;
+        if (wall < TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        var elapsed = _time.GetElapsedTime(proof.Stamp);
+        return elapsed > wall ? elapsed : wall;
+    }
+
     /// <summary>A proof young enough to be used without checking.</summary>
-    private bool TryGetFreshProof(string connectionId, string? exitDevice, DateTimeOffset now, Func<VpnExitIdentity?>? exit, out VpnEgressCheck proof) =>
-        TryGetProof(connectionId, exitDevice, VerifiedTtl, now, exit, out proof) && now - proof.CheckedAtUtc < VerifiedTtl;
+    private bool TryGetFreshProof(string connectionId, string? exitDevice, Func<VpnExitIdentity?>? exit, out Proof proof) =>
+        TryGetProof(connectionId, exitDevice, VerifiedTtl, exit, out proof) && AgeOf(proof) < VerifiedTtl;
 
     /// <summary>The connection's proof for the current exit, no older than <paramref name="limit"/>. One for another exit is dropped.</summary>
-    private bool TryGetProof(string connectionId, string? exitDevice, TimeSpan limit, DateTimeOffset now, Func<VpnExitIdentity?>? exit, out VpnEgressCheck proof)
+    private bool TryGetProof(string connectionId, string? exitDevice, TimeSpan limit, Func<VpnExitIdentity?>? exit, out Proof proof)
     {
         proof = null!;
         if (!_verified.TryGetValue(connectionId, out var held))
@@ -414,12 +471,12 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return false;
         }
 
-        if (now - held.Check.CheckedAtUtc > limit || !string.Equals(held.Check.ExitDevice, exitDevice, StringComparison.Ordinal))
+        if (AgeOf(held) is not { } age || age > limit || !string.Equals(held.Check.ExitDevice, exitDevice, StringComparison.Ordinal))
         {
             return false;
         }
 
-        proof = held.Check;
+        proof = held;
         return true;
     }
 
@@ -763,5 +820,5 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         return ReusableDirect(now);
     }
 
-    private sealed record Proof(VpnEgressCheck Check, VpnExitIdentity? Exit);
+    private sealed record Proof(VpnEgressCheck Check, VpnExitIdentity? Exit, long Stamp);
 }

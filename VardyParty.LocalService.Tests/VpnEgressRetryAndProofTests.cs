@@ -162,7 +162,7 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
         var running = Guard(probe, clock).VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
         var endedEarly = running.IsCompleted;
 
-        // Act
+        // Act — the exit has all of the check's time, the host's address having taken none.
         clock.Expire(VpnEgressGuard.CheckBudget);
         var check = await running.WaitAsync(TimeSpan.FromSeconds(10));
 
@@ -398,6 +398,192 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
         Assert.False(state.Check.Verified);
     }
 
+    // A slow or silent host-side read never stops the exit being asked
+
+    [Theory]
+    [InlineData(ExitIp, null)]
+    [InlineData(HostIp, VpnEgressGuard.SameAddressReason)]
+    public async Task AHangingHostRead_WithAReusableAddress_StillAsksTheExit(string exitShows, string? refusal)
+    {
+        // Arrange — a pass, then the host-side read stops answering while the tunnel answers.
+        var clock = new BudgetClock();
+        var probe = new ScriptedProbe();
+        var guard = Guard(probe, clock);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        probe.HostHangs = true;
+        probe.Exit = exitShows;
+        clock.Now += VpnEgressGuard.DirectTtl + TimeSpan.FromMinutes(1);
+        var running = guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Act
+        clock.Expire(VpnEgressGuard.DirectRefreshBudget);
+        var check = await running.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal(refusal, check.Reason);
+        Assert.Equal(refusal is null, check.Verified);
+        Assert.Null(check.HeldAge);
+        Assert.True(clock.Has(VpnEgressGuard.CheckBudget - VpnEgressGuard.DirectRefreshBudget));
+    }
+
+    [Fact]
+    public async Task AHangingHostRead_WithNothingToReuse_StillAsksTheExit()
+    {
+        // Arrange
+        var clock = new BudgetClock();
+        var probe = new ScriptedProbe { HostHangs = true };
+        var running = Guard(probe, clock).VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Act
+        clock.Expire(VpnEgressGuard.DirectFirstBudget);
+        var check = await running.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal(1, probe.ExitReads);
+        Assert.Equal(VpnEgressGuard.BaselineUnavailableReason, check.Reason);
+    }
+
+    // Business rule: an address seen through the one exit counts for every connection
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnotherAddressSeenByOneConnection_DropsTheOthersPass(bool secondPasses)
+    {
+        // Arrange
+        var clock = new ManualClock();
+        var probe = new ScriptedProbe();
+        var guard = Guard(probe, clock);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        probe.Exit = "203.0.113.77";
+        probe.ExitNetwork = secondPasses ? "AS64501" : null;
+        probe.HostNetworkUnknown = !secondPasses;
+        clock.Now += secondPasses ? TimeSpan.Zero : VpnEgressGuard.DirectTtl;
+        await guard.SelfTestAsync("conn-2", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        probe.ExitDown = true;
+        probe.HostNetworkUnknown = false;
+        clock.Now = DateTimeOffset.UnixEpoch + VpnEgressGuard.VerifiedTtl;
+
+        // Act
+        var play = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.False(play.Verified);
+    }
+
+    // Business rule: the clock
+
+    [Theory]
+    [InlineData(-60, 0)]
+    [InlineData(-1, 0)]
+    [InlineData(1, 16)]
+    [InlineData(6, 16)]
+    public async Task ChangingTheClock_DoesNotLengthenAPass(int wallMinutes, int elapsedMinutes)
+    {
+        // Arrange
+        var clock = new BudgetClock();
+        var probe = new ScriptedProbe();
+        var guard = Guard(probe, clock);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        probe.ExitDown = true;
+        clock.Now += TimeSpan.FromMinutes(wallMinutes);
+        clock.Expire(TimeSpan.FromMinutes(elapsedMinutes));
+
+        // Act
+        var play = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        var selfTest = await guard.SelfTestAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.False(play.Verified);
+        Assert.False(selfTest.Verified);
+    }
+
+    // Unit: an exit that cannot be named
+
+    [Fact]
+    public async Task AnExitThatCannotBeNamed_IsNotProven()
+    {
+        // Arrange
+        var guard = Guard(new ScriptedProbe());
+
+        // Act
+        var check = await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None, () => null);
+
+        // Assert
+        Assert.False(check.Verified);
+        Assert.Equal(VpnEgressGuard.UnverifiedReason, check.Reason);
+        Assert.Null(guard.State(null)!.ProvenAtUtc);
+    }
+
+    // Unit: a pass dropped by another request while the self-test reads it
+
+    [Fact]
+    public async Task APassDroppedWhileTheSelfTestReadsIt_DoesNotFailTheSelfTest()
+    {
+        // Arrange — the third time the self-test names the exit, a play for another exit drops the pass.
+        var identity = new VpnExitIdentity("key", "192.0.2.10:51820", 1, 10, 20);
+        var probe = new HoldProbe();
+        var guard = Guard(probe);
+        const VpnEgressProbeMode Mode = VpnEgressProbeMode.ProviderExitAssert;
+        await guard.VerifyAsync("conn-1", Proxy, "TV", Mode, CancellationToken.None, () => identity);
+        probe.Failure = "generic-unanswered";
+        var asks = 0;
+        Task? play = null;
+        using var stop = new CancellationTokenSource();
+        VpnExitIdentity? Named()
+        {
+            if (++asks == 3)
+            {
+                play = guard.VerifyAsync("conn-1", Proxy, "TV", Mode, stop.Token, () => identity with { Claim = 2 });
+            }
+
+            return identity;
+        }
+
+        // Act
+        var selfTest = await guard.SelfTestAsync("conn-1", Proxy, "TV", Mode, CancellationToken.None, Named);
+
+        // Assert
+        Assert.NotNull(selfTest.HeldAge);
+        Assert.NotNull(play);
+        await play;
+    }
+
+    // Business rule: held is reported only while play would allow it
+
+    [Theory]
+    [InlineData("baseline", VpnEgressProbeMode.Generic, VpnEgressGuard.BaselineUnavailableReason)]
+    [InlineData("generic-unanswered", VpnEgressProbeMode.ProviderExitAssert, VpnEgressGuard.NetworkUnknownReason)]
+    public async Task AHeldSelfTestForACodePlayNeverHolds_IsNotHeldAfterTheProofsLifetime(string failure, VpnEgressProbeMode mode, string reason)
+    {
+        // Arrange
+        var clock = new ManualClock();
+        var probe = new HoldProbe();
+        var guard = Guard(probe, clock);
+        probe.Failure = null;
+        await guard.VerifyAsync("conn-1", Proxy, "TV", mode, CancellationToken.None);
+        probe.Failure = failure;
+        if (failure == "baseline")
+        {
+            clock.Now += VpnEgressGuard.DirectMaxAge - TimeSpan.FromMinutes(1);
+            await guard.VerifyAsync("conn-1", Proxy, "TV", mode, CancellationToken.None);
+            clock.Now += TimeSpan.FromMinutes(2);
+        }
+
+        var selfTest = await guard.SelfTestAsync("conn-1", Proxy, "TV", mode, CancellationToken.None);
+        var inside = guard.State(null)!.Verdict;
+
+        // Act
+        clock.Now += VpnEgressGuard.VerifiedTtl;
+        var after = guard.State(null)!;
+
+        // Assert
+        Assert.NotNull(selfTest.HeldAge);
+        Assert.Equal(VpnEgressVerdict.Held, inside);
+        Assert.Equal(VpnEgressVerdict.NotChecked, after.Verdict);
+        Assert.Equal(reason, after.Check.Reason);
+    }
+
     // Business rule: exit change
 
     [Theory]
@@ -616,6 +802,41 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ThroughTheHost_NotReadyAndReadyAgain_EndsThePass()
+    {
+        // Arrange
+        var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
+        var probe = new ScriptedProbe();
+        var connection = "ready-" + Guid.NewGuid().ToString("N");
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(connection, probe, clock: clock);
+        await using var host = factory;
+        using var tunnel = socket;
+        var session = (VpnSession)factory.Services.GetService(typeof(VpnSession))!;
+        var token = session.Status(includeToken: true).TunnelToken!;
+
+        async Task<HttpStatusCode> SendAsync(HttpMethod method, string path, object? body = null)
+        {
+            using var content = body is null ? null : System.Net.Http.Json.JsonContent.Create(body);
+            using var request = RealHostVpnFixture.Request(method, path, connection, content);
+            request.Headers.TryAddWithoutValidation(VpnSession.TunnelTokenHeader, token);
+            using var response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+            return response.StatusCode;
+        }
+
+        var passed = await SendAsync(HttpMethod.Post, "/vpn/self-test");
+        probe.ExitDown = true;
+
+        // Act
+        await SendAsync(HttpMethod.Post, "/vpn/ready", new { ready = false });
+        await SendAsync(HttpMethod.Post, "/vpn/ready", new { ready = true });
+        var play = await SendAsync(HttpMethod.Get, "/play/https%3A%2F%2Fexample.test%2Fpage");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, passed);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, play);
+    }
+
+    [Fact]
     public async Task TheRealHostsExitIdentity_NamesTheProfilesKeyAndEndpoint_AndEndsWithTheClaim()
     {
         // Arrange
@@ -677,15 +898,31 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
 
         public bool Hang { get; set; }
 
+        public bool HostHangs { get; set; }
+
+        public bool HostNetworkUnknown { get; set; }
+
+        public string? ExitNetwork { get; set; } = "AS64501";
+
+        public int ExitReads { get; private set; }
+
         public string Exit { get; set; } = ExitIp;
 
         public async Task<VpnSelfTestProbeResult> ProbeAsync(Uri? proxyUrl, VpnEgressProbeMode mode, CancellationToken cancellationToken)
         {
             if (proxyUrl is null)
             {
-                return new VpnSelfTestProbeResult(true, false, HostIp, null, null, "Hostland", null, Asn: "AS64500", CountryIso: "HL");
+                if (HostHangs)
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+
+                return new VpnSelfTestProbeResult(
+                    true, false, HostIp, null, null, "Hostland", null, Asn: HostNetworkUnknown ? null : "AS64500", CountryIso: "HL");
             }
 
+            ExitReads++;
+            cancellationToken.ThrowIfCancellationRequested();
             if (Hang)
             {
                 await Task.Delay(Timeout.Infinite, cancellationToken);
@@ -693,7 +930,7 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
 
             return ExitDown
                 ? NoAnswer("no answer")
-                : new VpnSelfTestProbeResult(true, true, Exit, null, null, "Exitland", null, Asn: "AS64501", CountryIso: "XL");
+                : new VpnSelfTestProbeResult(true, true, Exit, null, null, "Exitland", null, Asn: ExitNetwork, CountryIso: "XL");
         }
     }
 
@@ -780,6 +1017,23 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
     private sealed class BudgetClock : TimeProvider
     {
         private readonly List<(TimeSpan Due, TimerCallback Callback, object? State)> _timers = [];
+        private TimeSpan _elapsed;
+
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
+
+        public override DateTimeOffset GetUtcNow() => Now;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _elapsed.Ticks;
+
+        public bool Has(TimeSpan due)
+        {
+            lock (_timers)
+            {
+                return _timers.Any(t => t.Due == due);
+            }
+        }
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
@@ -797,7 +1051,10 @@ public sealed class VpnEgressRetryAndProofTests : IAsyncDisposable
             lock (_timers)
             {
                 ready = _timers.Where(t => t.Due == due).ToArray();
+                _timers.RemoveAll(t => t.Due == due);
             }
+
+            _elapsed += due;
 
             foreach (var timer in ready)
             {

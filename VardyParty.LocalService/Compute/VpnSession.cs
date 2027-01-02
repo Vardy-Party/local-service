@@ -849,6 +849,11 @@ public sealed class VpnSession(
     /// <summary>Forgets the owner's tunnel, keeping the per-claim "seen" and grace-clock state.</summary>
     private void ClearOwnerUnlocked()
     {
+        if (_exitReady || _ownerConnectionId is not null)
+        {
+            _claim++; // not ready and ready again is not an unchanged exit
+        }
+
         _exitReady = false;
         _ownerConnectionId = null;
     }
