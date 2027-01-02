@@ -87,7 +87,9 @@ public sealed record VpnSelfTestProbeResult(
     /// A forced-family direct probe only: the host definitively has no usable address in that family (no DNS answer for it, no route,
     /// or the connection was refused). A timeout or a 5xx is NOT definitive and leaves this false (local-service #56).
     /// </summary>
-    bool NoAddressInFamily = false);
+    bool NoAddressInFamily = false,
+    /// <summary>The answer came from a check site further down the list, because the sites before it gave none.</summary>
+    bool FromFallbackSite = false);
 
 /// <summary>
 /// Walks each hop LocalService needs before /play and /v2 can leave through
@@ -373,7 +375,9 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     };
 
     /// <summary>
-    /// Asks the check sites in turn until one answers. The sites share the time one site used to have, so a check takes no longer
+    /// Asks the check sites in turn until one answers. A site that refused the exit has answered: no later site is asked, so a
+    /// refusal is never replaced. Every site is reached the same way (the proxy through the tunnel, or direct for the host's own
+    /// address), so a tunnel that drops between sites fails the next one and never sends it direct. The sites share the time one site used to have, so a check takes no longer
     /// than before. When none answers, the first site's failure is returned; it says the host has no address in a family only
     /// when every site said so, so that a site which is merely down, or has no address in that family, proves nothing.
     /// </summary>
@@ -387,19 +391,27 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
         var timeout = (family is null ? ProxiedProbeTimeout : FamilyProbeTimeout) / sites.Count;
         var first = await ProbeSiteAsync(sites[0], proxyUrl, mode, family, timeout, cancellationToken).ConfigureAwait(false);
         var noAddress = first.NoAddressInFamily;
-        for (var index = 1; !first.Ok && index < sites.Count; index++)
+        if (Answered(first))
+        {
+            return first;
+        }
+
+        for (var index = 1; index < sites.Count; index++)
         {
             var next = await ProbeSiteAsync(sites[index], proxyUrl, mode, family, timeout, cancellationToken).ConfigureAwait(false);
-            if (next.Ok)
+            if (Answered(next))
             {
-                return next;
+                return next with { FromFallbackSite = true };
             }
 
             noAddress &= next.NoAddressInFamily;
         }
 
-        return first.Ok ? first : first with { NoAddressInFamily = noAddress };
+        return first with { NoAddressInFamily = noAddress };
     }
+
+    /// <summary>The site said which address it saw, whether or not that address is accepted.</summary>
+    private static bool Answered(VpnSelfTestProbeResult result) => result.Ok || result.Ip is not null;
 
     private static async Task<VpnSelfTestProbeResult> ProbeSiteAsync(
         Uri probeUri,
@@ -567,8 +579,9 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
                 CountryIso: isoCode,
                 AsnSource: asnSource);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
+            // InvalidOperationException: JSON of another shape (not an object, or a field that is not text).
             return new VpnSelfTestProbeResult(
                 false,
                 proxyUrl is not null,
