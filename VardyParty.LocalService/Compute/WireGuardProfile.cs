@@ -11,7 +11,8 @@ public sealed record WireGuardProfile(
     string Raw,
     string DeviceName,
     string ServerLabel,
-    string Dns)
+    string Dns,
+    string ServerKey = "")
 {
     public string Describe() => $"{DeviceName} {ServerLabel}";
 
@@ -189,7 +190,7 @@ public static class WireGuardProfileParser
         }
 
         var name = string.IsNullOrWhiteSpace(device) ? "WireGuard" : device;
-        profile = new WireGuardProfile(text, name!, endpoint!, dns!);
+        profile = new WireGuardProfile(text, name!, endpoint!, dns!, publicKey!);
         return true;
     }
 

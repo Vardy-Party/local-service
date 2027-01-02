@@ -23,7 +23,9 @@ public sealed record VpnSelfTestReport(
     string? City,
     string? Region,
     string? Country,
-    IReadOnlyList<VpnSelfTestHop> Hops);
+    IReadOnlyList<VpnSelfTestHop> Hops,
+    /// <summary>Age of the earlier pass this answer rests on, when the check just run got no usable answer; otherwise null.</summary>
+    int? HeldAgeSeconds = null);
 
 /// <summary>
 /// Which public check to run for <c>egress.probe</c>. Provider-specific checks
@@ -183,9 +185,10 @@ public static class VpnSelfTest
 
             hops.Add(Pass(HopProxyOpen, proxy.ProxyUrl));
 
-            // The same verdict /play and /v2 use (Judge, via EvaluateAsync), without touching the guard's proof cache or its Last result.
+            // One answer with /play and /v2: this check is recorded as theirs is, and answers as they would.
             var exitDevice = session.Status(includeToken: false).ExitDevice;
-            var check = await guard.EvaluateAsync(proxy.ProxyUrl, exitDevice, probeMode, cancellationToken)
+            var check = await guard.SelfTestAsync(
+                    connectionId, proxy.ProxyUrl, exitDevice, probeMode, cancellationToken, () => session.ExitIdentity(connectionId))
                 .ConfigureAwait(false);
             if (!check.Verified)
             {
@@ -193,7 +196,14 @@ public static class VpnSelfTest
                 return Report(hops, viaVpn: true);
             }
 
-            hops.Add(Pass(HopEgressProbe, FormatLocation(check)));
+            var detail = FormatLocation(check);
+            var heldAge = check.HeldAge is { } age ? (int?)age.TotalSeconds : null;
+            if (heldAge is not null)
+            {
+                detail += "; held: verified " + heldAge + " s ago, the check just now got no usable answer";
+            }
+
+            hops.Add(Pass(HopEgressProbe, detail));
             return new VpnSelfTestReport(
                 true,
                 true,
@@ -203,7 +213,8 @@ public static class VpnSelfTest
                 check.City,
                 check.Region,
                 check.Country,
-                hops);
+                hops,
+                heldAge);
         }
         finally
         {
@@ -316,8 +327,17 @@ public static class VpnSelfTest
         return string.IsNullOrWhiteSpace(check.ExitHostname) ? text : text + "; exit " + check.ExitHostname;
     }
 }
-public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSelfTestProbe
+public sealed class HttpVpnSelfTestProbe(IConfiguration configuration, TimeProvider? time = null) : IVpnSelfTestProbe
 {
+    /// <summary>The pause before the check sites are asked again.</summary>
+    internal static readonly TimeSpan RetryPause = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>How often the generic sites are each asked, and the provider check (which has no substitute) is tried.</summary>
+    internal const int GenericRounds = 2;
+    internal const int ProviderTries = 3;
+
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
+
     /// <summary>Generic IP/geo JSON — any WireGuard exit.</summary>
     public static readonly Uri GenericProbeUri = new("https://ifconfig.co/json");
 
@@ -345,6 +365,13 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     internal static readonly TimeSpan FamilyProbeConnectTimeout = TimeSpan.FromSeconds(4);
     internal static readonly TimeSpan FamilyProbeTimeout = TimeSpan.FromSeconds(8);
     internal static readonly TimeSpan ProxiedProbeTimeout = TimeSpan.FromSeconds(20);
+    /// <summary>
+    /// The host's own read through the generic sites: what leaves room, inside one check's 20 s, for the read of the other IP family
+    /// that follows it (<see cref="FamilyProbeTimeout"/>).
+    /// </summary>
+    internal static readonly TimeSpan HostProbeTimeout = TimeSpan.FromSeconds(11);
+    /// <summary>The part of the time the first round of tries shares, so that a slow answer still gets a long try.</summary>
+    internal const double FirstRoundShare = 0.8;
 
     /// <summary>One direct connection that dials only addresses of <paramref name="family"/> (TLS and the Host header stay those of the echo host).</summary>
     private static SocketsHttpHandler FamilyHandler(System.Net.Sockets.AddressFamily family) => new()
@@ -375,41 +402,72 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     };
 
     /// <summary>
-    /// Asks the check sites in turn until one answers. A site that refused the exit has answered: no later site is asked, so a
-    /// refusal is never replaced. Every site is reached the same way (the proxy through the tunnel, or direct for the host's own
-    /// address), so a tunnel that drops between sites fails the next one and never sends it direct. The sites share the time one site used to have, so a check takes no longer
-    /// than before. When none answers, the first site's failure is returned; it says the host has no address in a family only
-    /// when every site said so, so that a site which is merely down, or has no address in that family, proves nothing.
+    /// Asks the check sites until one answers. Each is asked in turn, then, after a short pause, all of them again; the provider check
+    /// is tried <see cref="ProviderTries"/> times. A forced-family read asks each once. Every site is reached the same way (the proxy
+    /// through the tunnel, or direct for the host's own address), so a tunnel that drops between tries fails the next one and never
+    /// sends it direct. All the tries share the time one check has.
     /// </summary>
-    private async Task<VpnSelfTestProbeResult> ProbeCoreAsync(
+    private Task<VpnSelfTestProbeResult> ProbeCoreAsync(
         Uri? proxyUrl,
         VpnEgressProbeMode mode,
         System.Net.Sockets.AddressFamily? family,
+        CancellationToken cancellationToken) =>
+        AskSitesAsync(
+            ResolveProbeUris(mode, family),
+            family is not null ? 1 : mode == VpnEgressProbeMode.ProviderExitAssert ? ProviderTries : GenericRounds,
+            family is not null ? FamilyProbeTimeout : proxyUrl is null ? HostProbeTimeout : ProxiedProbeTimeout,
+            _time,
+            (site, timeout, token) => ProbeSiteAsync(site, proxyUrl, mode, family, timeout, token),
+            cancellationToken);
+
+    /// <summary>
+    /// The order and the time limit of the tries, apart from the HTTP. A site that showed an address has answered: nothing more is
+    /// asked, so a refusal is never replaced. The first round's tries share <see cref="FirstRoundShare"/>
+    /// of the time and the retries what is left, so a quick failure leaves its time to the later ones. When none answers, the first site's failure is returned; it says the host has no address in a family
+    /// only when every try said so, so that a site which is merely down, or has no address in that family, proves nothing.
+    /// </summary>
+    internal static async Task<VpnSelfTestProbeResult> AskSitesAsync(
+        IReadOnlyList<Uri> sites,
+        int rounds,
+        TimeSpan budget,
+        TimeProvider time,
+        Func<Uri, TimeSpan, CancellationToken, Task<VpnSelfTestProbeResult>> ask,
         CancellationToken cancellationToken)
     {
-        var sites = ResolveProbeUris(mode, family);
-        var timeout = (family is null ? ProxiedProbeTimeout : FamilyProbeTimeout) / sites.Count;
-        var first = await ProbeSiteAsync(sites[0], proxyUrl, mode, family, timeout, cancellationToken).ConfigureAwait(false);
-        var noAddress = first.NoAddressInFamily;
-        if (Answered(first))
+        var started = time.GetTimestamp();
+        var triesLeft = sites.Count * rounds;
+        VpnSelfTestProbeResult? first = null;
+        var noAddress = true;
+        for (var round = 0; round < rounds; round++)
         {
-            return first;
-        }
-
-        for (var index = 1; index < sites.Count; index++)
-        {
-            var next = await ProbeSiteAsync(sites[index], proxyUrl, mode, family, timeout, cancellationToken).ConfigureAwait(false);
-            if (Answered(next))
+            if (round > 0)
             {
-                return next with { FromFallbackSite = true };
+                await Task.Delay(RetryPause, time, cancellationToken).ConfigureAwait(false);
             }
 
-            noAddress &= next.NoAddressInFamily;
+            for (var index = 0; index < sites.Count; index++, triesLeft--)
+            {
+                var left = budget - time.GetElapsedTime(started) - RetryPause * (rounds - 1 - round);
+                if (first is not null && left <= TimeSpan.Zero)
+                {
+                    return first with { NoAddressInFamily = noAddress };
+                }
+
+                var firstRound = budget * FirstRoundShare - time.GetElapsedTime(started);
+                var timeout = round == 0 && rounds > 1 && firstRound > TimeSpan.Zero ? firstRound / (sites.Count - index) : left / triesLeft;
+                var result = await ask(sites[index], timeout, cancellationToken).ConfigureAwait(false);
+                if (Answered(result))
+                {
+                    return index == 0 ? result : result with { FromFallbackSite = true };
+                }
+
+                first ??= result;
+                noAddress &= result.NoAddressInFamily;
+            }
         }
 
-        return first with { NoAddressInFamily = noAddress };
+        return first! with { NoAddressInFamily = noAddress };
     }
-
     /// <summary>The site said which address it saw, whether or not that address is accepted.</summary>
     private static bool Answered(VpnSelfTestProbeResult result) => result.Ok || result.Ip is not null;
 

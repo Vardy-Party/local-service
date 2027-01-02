@@ -202,7 +202,8 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
         // Assert
         Assert.False(result.Ok);
         Assert.Null(result.Ip);
-        Assert.Equal([HttpVpnSelfTestProbe.GenericProbeUri.Host, HttpVpnSelfTestProbe.FallbackProbeUri.Host], opened);
+        var round = new[] { HttpVpnSelfTestProbe.GenericProbeUri.Host, HttpVpnSelfTestProbe.FallbackProbeUri.Host };
+        Assert.Equal(round.Concat(round), opened);
     }
 
     [Fact]
