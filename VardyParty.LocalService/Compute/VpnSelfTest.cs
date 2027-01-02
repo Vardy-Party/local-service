@@ -387,7 +387,7 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
         System.Net.Sockets.AddressFamily? family,
         CancellationToken cancellationToken)
     {
-        var sites = ResolveProbeUris(mode);
+        var sites = ResolveProbeUris(mode, family);
         var timeout = (family is null ? ProxiedProbeTimeout : FamilyProbeTimeout) / sites.Count;
         var first = await ProbeSiteAsync(sites[0], proxyUrl, mode, family, timeout, cancellationToken).ConfigureAwait(false);
         var noAddress = first.NoAddressInFamily;
@@ -632,18 +632,22 @@ public sealed class HttpVpnSelfTestProbe(IConfiguration configuration) : IVpnSel
     /// <summary>
     /// The sites to ask, in order. A configured <c>Vpn:SelfTestProbeUrl</c> replaces the built-in ones, with
     /// <c>Vpn:SelfTestFallbackProbeUrl</c> as its fallback if that is configured too. The provider exit assert has only the
-    /// provider to ask.
+    /// provider to ask. The built-in fallback has no IPv6 address, so a forced-IPv6 read does not ask it: it could only fail, and
+    /// would take half of the time the first site has.
     /// </summary>
-    private IReadOnlyList<Uri> ResolveProbeUris(VpnEgressProbeMode mode)
+    internal IReadOnlyList<Uri> ResolveProbeUris(VpnEgressProbeMode mode, System.Net.Sockets.AddressFamily? family)
     {
         if (Configured("Vpn:SelfTestProbeUrl") is { } configured)
         {
             return Configured("Vpn:SelfTestFallbackProbeUrl") is { } fallback ? [configured, fallback] : [configured];
         }
 
-        return mode == VpnEgressProbeMode.ProviderExitAssert
-            ? [ProviderExitAssertUri]
-            : [GenericProbeUri, FallbackProbeUri];
+        if (mode == VpnEgressProbeMode.ProviderExitAssert)
+        {
+            return [ProviderExitAssertUri];
+        }
+
+        return family == System.Net.Sockets.AddressFamily.InterNetworkV6 ? [GenericProbeUri] : [GenericProbeUri, FallbackProbeUri];
     }
 
     private Uri? Configured(string key) =>

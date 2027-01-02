@@ -101,6 +101,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
     private VpnSelfTestProbeResult? _directOtherFamily;
     private DateTimeOffset _directOtherAtUtc;
     private bool _directOtherDefinitive;
+    private DateTimeOffset _directOtherFoundAtUtc; // when _directOtherFamily was last actually read
 
     /// <summary>The latest check (any connection), for status and diagnose views.</summary>
     public VpnEgressCheck? Last { get; private set; }
@@ -323,9 +324,11 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return Result(false, NetworkUnknownReason + ": the generic IP echo through the VPN did not run (provider-only path), so the host network comparison could not run", NetworkUnknownReason);
         }
 
+        // When the two answers came from different check sites, their countries come from two location databases that may
+        // disagree about one address, so the network alone decides (#112).
         if (!string.IsNullOrWhiteSpace(direct.Asn)
             && string.Equals(direct.Asn, generic.Asn, StringComparison.OrdinalIgnoreCase)
-            && SameCountry(direct, generic))
+            && (direct.FromFallbackSite != generic.FromFallbackSite || SameCountry(direct, generic)))
         {
             return Result(false, "egress through the VPN is in this host's own country and network (" + direct.Country + ", " + direct.Asn + ")", SameNetworkReason);
         }
@@ -456,7 +459,9 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             return (result, false);
         }
 
-        return (null, !result.Ok && result.NoAddressInFamily);
+        // A baseline from a fallback site means the first site did not answer this host, so "no address in this family" may only be
+        // what is left of the list (a site with no address in the family): it proves nothing about the host (#112).
+        return (null, !direct.FromFallbackSite && !result.Ok && result.NoAddressInFamily);
     }
 
     /// <summary>
@@ -478,6 +483,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
         _directOtherFamily = found.Address;
         _directOtherDefinitive = found.Definitive;
         _directOtherAtUtc = now;
+        _directOtherFoundAtUtc = now;
     }
 
     private async Task ApplyLateOtherFamilyAsync(Task<(VpnSelfTestProbeResult? Address, bool Definitive)> read, VpnSelfTestProbeResult direct)
@@ -495,6 +501,7 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
                 _directOtherFamily = found.Address;
                 _directOtherDefinitive = found.Definitive;
+                _directOtherFoundAtUtc = _directOtherAtUtc;
                 if (found.Address is not null)
                 {
                     // Proofs given meanwhile compared one family only: every connection is checked again, against both.
@@ -514,6 +521,11 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
 
     private async Task<DirectBaseline> DirectAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
+        if (_directOtherFamily is not null && now - _directOtherFoundAtUtc >= DirectMaxAge)
+        {
+            _directOtherFamily = null; // kept over failed reads for as long as a baseline may be reused, no longer
+        }
+
         if (_direct is { Ok: true } && now - _directAtUtc < DirectTtl)
         {
             if (_directOtherFamily is null && !_directOtherDefinitive && now - _directOtherAtUtc >= OtherFamilyRetryTtl && LateOtherFamilyRead.IsCompleted)
@@ -532,9 +544,15 @@ public sealed class VpnEgressGuard(IVpnSelfTestProbe probe, ILogger<VpnEgressGua
             // The other family is read BEFORE anything is cached: if that read is cancelled or throws, no fresh baseline is left behind
             // next to an old (or missing) other-family address, which would let an exit on the host's real other-family address pass.
             var otherFamily = await OtherFamilyAsync(direct, cancellationToken).ConfigureAwait(false);
+            // A read that got nothing and proves nothing does not discard the address already known in that family.
+            if (otherFamily.Address is not null || otherFamily.Definitive || !OtherFamily(_directOtherFamily?.Ip, direct.Ip))
+            {
+                _directOtherFamily = otherFamily.Address;
+                _directOtherFoundAtUtc = now;
+            }
+
             _direct = direct;
             _directAtUtc = now;
-            _directOtherFamily = otherFamily.Address;
             _directOtherDefinitive = otherFamily.Definitive;
             _directOtherAtUtc = now;
             logger.LogInformation(

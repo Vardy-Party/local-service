@@ -35,6 +35,8 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
     private const string HostBody = """{"ip":"198.51.100.7","country":"Hostland","country_iso":"HL","asn":"AS64500"}""";
     private const string ExitBody = """{"ip":"203.0.113.9","city":"Testville","country":"XL","org":"AS64501 Example Transit"}""";
 
+    private const string IPv6ExitBody = """{"ip":"2001:db8::9","country":"XL","org":"AS64501 Example Transit"}""";
+
     // Unit: the second site's shape
     [Fact]
     public async Task TheFallbackSitesShape_GivesTheNetworkAndTheCountryCode()
@@ -225,9 +227,9 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    public async Task AHostAddressFromTheFallbackSite_WithTheExitsFamilyUnread_RefusesThatExit(bool noAddressInFamily, bool verified)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHostAddressFromTheFallbackSite_WithTheExitsFamilyUnread_RefusesThatExit(bool noAddressInFamily)
     {
         // Arrange — the host answers on IPv4 from the fallback site, the exit on IPv6.
         var probe = new FallbackBaselineProbe(noAddressInFamily);
@@ -237,8 +239,71 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
         var check = await guard.VerifyAsync("conn-1", _tunnel.ProxyUrl, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
 
         // Assert
-        Assert.Equal(verified, check.Verified);
-        Assert.Equal(verified ? null : VpnEgressGuard.BaselineUnavailableReason, check.Reason);
+        Assert.False(check.Verified);
+        Assert.Equal(VpnEgressGuard.BaselineUnavailableReason, check.Reason);
+    }
+
+    // Unit: which sites each read asks
+    [Theory]
+    [InlineData(null, 2)]
+    [InlineData(System.Net.Sockets.AddressFamily.InterNetwork, 2)]
+    [InlineData(System.Net.Sockets.AddressFamily.InterNetworkV6, 1)]
+    public void TheBuiltInFallback_IsNotAskedForAnIPv6Read(System.Net.Sockets.AddressFamily? family, int sites)
+    {
+        // Arrange
+        var probe = new HttpVpnSelfTestProbe(new ConfigurationBuilder().Build());
+
+        // Act
+        var asked = probe.ResolveProbeUris(VpnEgressProbeMode.Generic, family);
+
+        // Assert
+        Assert.Equal(sites, asked.Count);
+        Assert.Equal(HttpVpnSelfTestProbe.GenericProbeUri, asked[0]);
+    }
+
+    // Business rule, through the real probe: both sites are IPv4 addresses here, so the forced-IPv6 read finds "no address".
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheFirstSiteDown_ANoIPv6AddressAnswer_DoesNotLetAnIPv6ExitPass(bool connectionRefused)
+    {
+        // Arrange
+        var bodies = new Queue<string>([HostBody, IPv6ExitBody]);
+        var (app, url) = await StartAsync(map => map.MapGet("/down", () => Results.StatusCode(503)), () => bodies.Dequeue());
+        await using var _ = app;
+        var first = connectionRefused ? $"http://127.0.0.1:{ClosedPort()}/json" : url + "/down";
+        var guard = new VpnEgressGuard(
+            new ThroughTunnel(ProbeFor(first, url + "/echo"), new Uri(_tunnel.ProxyUrl)), NullLogger<VpnEgressGuard>.Instance);
+
+        // Act
+        var check = await guard.VerifyAsync("conn-1", _tunnel.ProxyUrl, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.False(check.Verified);
+        Assert.Equal(VpnEgressGuard.BaselineUnavailableReason, check.Reason);
+    }
+
+    // E2E: the same through the real host and /vpn/self-test
+    [Fact]
+    public async Task TheSelfTest_WithTheFirstSiteDown_RefusesAnIPv6ExitWhoseHostFamilyIsUnknown()
+    {
+        // Arrange
+        var bodies = new Queue<string>([HostBody, IPv6ExitBody]);
+        var (app, url) = await StartAsync(map => map.MapGet("/down", () => Results.StatusCode(503)), () => bodies.Dequeue());
+        await using var _ = app;
+        var connection = "check-site-" + Guid.NewGuid().ToString("N");
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(
+            connection, new ThroughTunnel(ProbeFor(url + "/down", url + "/echo"), new Uri(_tunnel.ProxyUrl)));
+        await using var host = factory;
+        using var tunnel = socket;
+        using var request = RealHostVpnFixture.Request(HttpMethod.Post, "/vpn/self-test", connection);
+
+        // Act
+        using var response = await client.SendAsync(request);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+        Assert.Contains(VpnEgressGuard.BaselineUnavailableReason, await response.Content.ReadAsStringAsync());
     }
 
     // E2E: the real host, the real /vpn/self-test and the real probe
@@ -265,6 +330,89 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
         Assert.Equal(expected, response.StatusCode);
     }
 
+    // Unit: two location databases
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public void TheHostsNetworkInAnotherCountry_PassesOnlyWhenOneSiteAnsweredBoth(bool hostFromFallback, bool exitFromFallback, bool verified)
+    {
+        // Arrange
+        var host = new VpnSelfTestProbeResult(true, false, "198.51.100.7", null, null, "HL", null, Asn: "AS64500", CountryIso: "HL", FromFallbackSite: hostFromFallback);
+        var exit = new VpnSelfTestProbeResult(true, true, "203.0.113.9", null, null, "XL", null, Asn: "AS64500", CountryIso: "XL", FromFallbackSite: exitFromFallback);
+
+        // Act
+        var check = VpnEgressGuard.Judge(exit, null, host, "TV", DateTimeOffset.UnixEpoch);
+
+        // Assert
+        Assert.Equal(verified, check.Verified);
+        Assert.Equal(verified ? null : VpnEgressGuard.SameNetworkReason, check.Reason);
+    }
+
+    // Business rule, through the real probe: the host is read from the second site, the exit from the first
+    [Fact]
+    public async Task AnExitOnTheHostsNetwork_ThatTheOtherSitePlacesElsewhere_IsRefused()
+    {
+        // Arrange
+        var (app, url) = await StartSameNetworkAsync();
+        await using var _ = app;
+        var guard = new VpnEgressGuard(
+            new ThroughTunnel(ProbeFor(url + "/once-down", url + "/echo"), new Uri(_tunnel.ProxyUrl)), NullLogger<VpnEgressGuard>.Instance);
+
+        // Act
+        var check = await guard.VerifyAsync("conn-1", _tunnel.ProxyUrl, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.False(check.Verified);
+        Assert.Equal(VpnEgressGuard.SameNetworkReason, check.Reason);
+    }
+
+    // E2E: the same through the real host and /vpn/self-test
+    [Fact]
+    public async Task TheSelfTest_RefusesAnExitOnTheHostsNetwork_ThatTheOtherSitePlacesElsewhere()
+    {
+        // Arrange
+        var (app, url) = await StartSameNetworkAsync();
+        await using var _ = app;
+        var connection = "check-site-" + Guid.NewGuid().ToString("N");
+        var (factory, client, socket, _) = await RealHostVpnFixture.StartAsync(
+            connection, new ThroughTunnel(ProbeFor(url + "/once-down", url + "/echo"), new Uri(_tunnel.ProxyUrl)));
+        await using var host = factory;
+        using var tunnel = socket;
+        using var request = RealHostVpnFixture.Request(HttpMethod.Post, "/vpn/self-test", connection);
+
+        // Act
+        using var response = await client.SendAsync(request);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+        Assert.Contains(VpnEgressGuard.SameNetworkReason, await response.Content.ReadAsStringAsync());
+    }
+
+    // Business rule: the host's IPv6 address stays known over a refresh that cannot read it, for as long as a baseline is reused
+    [Theory]
+    [InlineData(31, "2001:db8::7", VpnEgressGuard.SameAddressReason)]
+    [InlineData(31, "2001:db8::9", null)]
+    [InlineData(61, "2001:db8::9", VpnEgressGuard.BaselineUnavailableReason)]
+    public async Task TheKnownOtherFamilyAddress_IsKeptOverAReadThatGetsNothing(int minutesLater, string exitIp, string? reason)
+    {
+        // Arrange
+        var clock = new ManualClock();
+        var probe = new RefreshProbe(exitIp);
+        var guard = new VpnEgressGuard(probe, NullLogger<VpnEgressGuard>.Instance, clock);
+        await guard.VerifyAsync("conn-1", Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        probe.FirstSiteDown = true;
+        clock.Now += TimeSpan.FromMinutes(31);
+        await guard.EvaluateAsync(Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+        clock.Now += TimeSpan.FromMinutes(minutesLater - 31);
+
+        // Act
+        var check = await guard.EvaluateAsync(Proxy, "TV", VpnEgressProbeMode.Generic, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(reason, check.Reason);
+    }
+
     // E2E: the first site is not listening at all, as a site that cannot be opened through an exit
     [Fact]
     public async Task ACheckSiteThatCannotBeOpened_DoesNotRefusePlay()
@@ -273,10 +421,7 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
         var bodies = new Queue<string>([HostBody, ExitBody]);
         var (app, url) = await StartAsync(_ => { }, () => bodies.Dequeue());
         await using var _ = app;
-        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var closedPort = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
+        var closedPort = ClosedPort();
 
         // Act
         var check = await GuardFor($"http://127.0.0.1:{closedPort}/json", url + "/echo")
@@ -285,6 +430,15 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
         // Assert
         Assert.True(check.Verified);
         Assert.Equal("Testville", check.City);
+    }
+
+    private static int ClosedPort()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
     }
 
     public ValueTask DisposeAsync() => _tunnel.DisposeAsync();
@@ -297,6 +451,42 @@ public sealed class VpnEgressCheckSiteFallbackTests : IAsyncDisposable
 
         public Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken) =>
             probe.ProbeDirectAsync(family, cancellationToken);
+    }
+
+    private const string Proxy = "http://127.0.0.1:3128";
+
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
+
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    /// <summary>A dual-stack host whose first site then stops answering it, on both families.</summary>
+    private sealed class RefreshProbe(string exitIp) : IVpnSelfTestProbe
+    {
+        public bool FirstSiteDown { get; set; }
+
+        public Task<VpnSelfTestProbeResult> ProbeAsync(Uri? proxyUrl, VpnEgressProbeMode mode, CancellationToken cancellationToken) =>
+            Task.FromResult(proxyUrl is null
+                ? new VpnSelfTestProbeResult(true, false, "198.51.100.7", null, null, "HL", null, Asn: "AS64500", CountryIso: "HL", FromFallbackSite: FirstSiteDown)
+                : new VpnSelfTestProbeResult(true, true, exitIp, null, null, "XL", null, Asn: "AS64501", CountryIso: "XL"));
+
+        public Task<VpnSelfTestProbeResult> ProbeDirectAsync(System.Net.Sockets.AddressFamily family, CancellationToken cancellationToken) =>
+            Task.FromResult(FirstSiteDown
+                ? new VpnSelfTestProbeResult(false, false, null, null, null, null, "no answer")
+                : new VpnSelfTestProbeResult(true, false, "2001:db8::7", null, null, "HL", null));
+    }
+
+    /// <summary>The first site fails once (the host's read), then answers the exit; the second places the host's network elsewhere.</summary>
+    private static Task<(WebApplication App, string Base)> StartSameNetworkAsync()
+    {
+        var asks = 0;
+        return StartAsync(
+            map => map.MapGet("/once-down", () => Interlocked.Increment(ref asks) == 1
+                ? Results.StatusCode(503)
+                : Results.Content("""{"ip":"203.0.113.9","country":"Testland","country_iso":"XL","asn":"AS64500"}""", "application/json")),
+            () => HostBody);
     }
 
     private sealed class FallbackBaselineProbe(bool noAddressInFamily) : IVpnSelfTestProbe
